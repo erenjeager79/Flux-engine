@@ -1,3 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "Initializing FLUX Engine Android project"
+
+mkdir -p Flux/app/src/main/java/com/flux/engine
+mkdir -p Flux/app/src/test/java/com/flux/engine
+
+cd Flux
+
+cat > settings.gradle <<'EOF'
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = 'FluxEngine'
+include ':app'
+EOF
+
+cat > build.gradle <<'EOF'
+plugins {
+    id 'com.android.application' version '8.5.2' apply false
+    id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+}
+EOF
+
+cat > gradle.properties <<'EOF'
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx3072m
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+EOF
+
+cat > app/build.gradle <<'EOF'
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.flux.engine'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.flux.engine'
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+}
+EOF
+
+cat > app/src/main/AndroidManifest.xml <<'EOF'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET"/>
+
+    <application
+        android:label="FLUX Engine"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name="com.flux.engine.MainActivity"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+
+        </activity>
+
+    </application>
+
+</manifest>
+EOF
+
+test -s settings.gradle
+test -s build.gradle
+test -s gradle.properties
+test -s app/build.gradle
+test -s app/src/main/AndroidManifest.xml
+
+echo "Android project initialization successful" 
 # ============================================================
 # FLUX ENGINE V0.2 - PARALLEL CORE
 # ============================================================
