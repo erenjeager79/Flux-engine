@@ -2114,3 +2114,888 @@ echo "Version: 0.2.0"
 echo "========================================"
 
 find app/src -type f
+# ============================================================
+# FLUX ENGINE V0.2.1 - INTEGRITY AND DIAGNOSTICS
+# ============================================================
+
+echo "Applying FLUX Engine V0.2.1"
+
+set -euo pipefail
+
+SRC="app/src/main/java/com/flux/engine"
+TEST="app/src/test/java/com/flux/engine"
+
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/MainActivity.kt"
+
+sed -i \
+    -e 's/versionCode 2$/versionCode 3/' \
+    -e "s/versionName '0.2.0'/versionName '0.2.1'/" \
+    -e "s/applicationId 'com.flux.engine.parallel'/applicationId 'com.flux.engine.integrity'/" \
+    app/build.gradle
+
+sed -i \
+    's/android:label="FLUX Parallel"/android:label="FLUX Integrity"/' \
+    app/src/main/AndroidManifest.xml
+
+cat > "$SRC/FluxGuard.kt" <<'EOF'
+package com.flux.engine
+
+import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
+import java.util.Locale
+
+data class IntegrityResult(
+    val bytes: Long,
+    val sha256: String,
+    val signature: String
+)
+
+object FluxGuard {
+
+    private const val BUFFER = 262144
+    private const val HEADER = 4096
+
+    private val hex =
+        "0123456789abcdef".toCharArray()
+
+    private fun hashString(bytes: ByteArray): String {
+
+        val result = StringBuilder(bytes.size * 2)
+
+        for (b in bytes) {
+
+            val value = b.toInt() and 255
+
+            result.append(hex[value ushr 4])
+            result.append(hex[value and 15])
+        }
+
+        return result.toString()
+    }
+
+    fun validHash(value: String): Boolean {
+        return value.matches(
+            Regex("[a-fA-F0-9]{64}")
+        )
+    }
+
+    fun identify(
+        header: ByteArray,
+        length: Int,
+        filename: String
+    ): String {
+
+        if (length == 0) {
+            throw IOException("Empty downloaded file")
+        }
+
+        val text = String(
+            header,
+            0,
+            length,
+            Charsets.UTF_8
+        ).removePrefix("\uFEFF")
+            .trimStart()
+            .lowercase(Locale.US)
+
+        val html =
+            text.startsWith("<!doctype html") ||
+            text.startsWith("<html") ||
+            text.startsWith("<head>") ||
+            text.startsWith("<body>") ||
+            text.startsWith("<script")
+
+        if (html) {
+            throw IOException(
+                "HTML webpage received instead of file"
+            )
+        }
+
+        val extension = filename
+            .substringAfterLast('.', "")
+            .lowercase(Locale.US)
+
+        val mp4 = length >= 12 &&
+            String(
+                header,
+                4,
+                4,
+                Charsets.US_ASCII
+            ) == "ftyp"
+
+        val zip = length >= 4 &&
+            header[0] == 0x50.toByte() &&
+            header[1] == 0x4B.toByte()
+
+        val pdf = length >= 5 &&
+            String(
+                header,
+                0,
+                5,
+                Charsets.US_ASCII
+            ) == "%PDF-"
+
+        val jpeg = length >= 3 &&
+            header[0] == 0xFF.toByte() &&
+            header[1] == 0xD8.toByte() &&
+            header[2] == 0xFF.toByte()
+
+        val png = length >= 8 &&
+            header[0] == 0x89.toByte() &&
+            header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() &&
+            header[3] == 0x47.toByte() &&
+            header[4] == 0x0D.toByte() &&
+            header[5] == 0x0A.toByte() &&
+            header[6] == 0x1A.toByte() &&
+            header[7] == 0x0A.toByte()
+
+        val webm = length >= 4 &&
+            header[0] == 0x1A.toByte() &&
+            header[1] == 0x45.toByte() &&
+            header[2] == 0xDF.toByte() &&
+            header[3] == 0xA3.toByte()
+
+        if (
+            extension in setOf("mp4", "m4v", "m4a") &&
+            !mp4
+        ) {
+            throw IOException(
+                "Missing expected MP4 signature"
+            )
+        }
+
+        if (extension == "apk" && !zip) {
+            throw IOException(
+                "Missing expected APK signature"
+            )
+        }
+
+        return when {
+            mp4 -> "ISO BMFF / MP4 family"
+            zip -> "ZIP family"
+            pdf -> "PDF"
+            jpeg -> "JPEG"
+            png -> "PNG"
+            webm -> "WebM / Matroska family"
+            else -> "Unrecognized / generic binary"
+        }
+    }
+
+    fun verify(
+        input: InputStream,
+        filename: String,
+        expectedSize: Long,
+        expectedHash: String,
+        cancelled: () -> Boolean
+    ): IntegrityResult {
+
+        val digest =
+            MessageDigest.getInstance("SHA-256")
+
+        val buffer = ByteArray(BUFFER)
+        val header = ByteArray(HEADER)
+
+        var bytes = 0L
+        var headerSize = 0
+
+        while (true) {
+
+            if (cancelled()) {
+                throw IOException("Cancelled")
+            }
+
+            val count = input.read(buffer)
+
+            if (count == -1) break
+            if (count == 0) continue
+
+            if (headerSize < HEADER) {
+
+                val amount = minOf(
+                    HEADER - headerSize,
+                    count
+                )
+
+                System.arraycopy(
+                    buffer,
+                    0,
+                    header,
+                    headerSize,
+                    amount
+                )
+
+                headerSize += amount
+            }
+
+            digest.update(buffer, 0, count)
+
+            bytes += count
+
+            if (
+                expectedSize >= 0 &&
+                bytes > expectedSize
+            ) {
+                throw IOException(
+                    "Unexpected extra stored bytes"
+                )
+            }
+        }
+
+        if (bytes != expectedSize) {
+            throw IOException(
+                "Integrity failure: incorrect file size"
+            )
+        }
+
+        val signature = identify(
+            header,
+            headerSize,
+            filename
+        )
+
+        val hash = hashString(digest.digest())
+
+        if (
+            expectedHash.isNotEmpty() &&
+            !hash.equals(expectedHash, true)
+        ) {
+            throw IOException(
+                "SHA-256 mismatch: file rejected"
+            )
+        }
+
+        return IntegrityResult(
+            bytes,
+            hash,
+            signature
+        )
+    }
+}
+EOF
+
+python3 <<'PY'
+from pathlib import Path
+
+root = Path("app/src/main/java/com/flux/engine")
+
+activity = root / "MainActivity.kt"
+engine = root / "FluxEngine.kt"
+
+a = activity.read_text()
+e = engine.read_text()
+
+def replace_once(text, old, new):
+    count = text.count(old)
+    if count != 1:
+        raise RuntimeError(
+            "Patch location mismatch: " +
+            repr(old[:80]) +
+            " matches=" + str(count)
+        )
+    return text.replace(old, new, 1)
+
+a = replace_once(
+    a,
+    "PARALLEL ENGINE  •  V0.2",
+    "INTEGRITY ENGINE  •  V0.2.1"
+)
+
+a = replace_once(
+    a,
+    "private lateinit var input: EditText",
+    """private lateinit var input: EditText
+    private lateinit var expectedHashInput: EditText
+    private lateinit var diagnostics: TextView
+    private lateinit var hashDisplay: TextView
+    private lateinit var copyHash: Button
+
+    private var lastHash = ""
+    private var verifying = false"""
+)
+
+a = replace_once(
+    a,
+    "        root.addView(input)",
+    """        root.addView(input)
+
+        expectedHashInput = EditText(this).apply {
+
+            hint = "Expected SHA-256 (optional)"
+            setSingleLine(true)
+
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+
+            textSize = 13f
+
+            setBackgroundColor(
+                Color.parseColor("#151922")
+            )
+
+            setPadding(
+                dp(14),
+                dp(14),
+                dp(14),
+                dp(14)
+            )
+        }
+
+        val hashLayout =
+            LinearLayout.LayoutParams(-1, -2)
+
+        hashLayout.topMargin = dp(10)
+
+        root.addView(
+            expectedHashInput,
+            hashLayout
+        )"""
+)
+
+a = replace_once(
+    a,
+    """        paste.setOnClickListener {""",
+    """        diagnostics = label(
+            "Diagnostics: Ready",
+            14f,
+            "#97A5BC"
+        )
+
+        diagnostics.setTextIsSelectable(true)
+
+        hashDisplay = label(
+            "SHA-256: --",
+            13f,
+            "#42D6A4"
+        )
+
+        hashDisplay.setTextIsSelectable(true)
+
+        copyHash = button(
+            "Copy SHA-256",
+            "#24395B"
+        )
+
+        copyHash.isEnabled = false
+
+        copyHash.setOnClickListener {
+
+            if (lastHash.isNotEmpty()) {
+
+                val clipboard = getSystemService(
+                    Context.CLIPBOARD_SERVICE
+                ) as ClipboardManager
+
+                clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText(
+                        "SHA-256",
+                        lastHash
+                    )
+                )
+
+                Toast.makeText(
+                    this,
+                    "SHA-256 copied",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        paste.setOnClickListener {"""
+)
+
+a = replace_once(
+    a,
+    """            val task = engine ?: return""",
+    """            val task = engine ?: return
+
+            if (verifying) return"""
+)
+
+a = replace_once(
+    a,
+    """        val request = Request.Builder()""",
+    """        val expectedHash = expectedHashInput
+            .text.toString()
+            .trim()
+
+        if (
+            expectedHash.isNotEmpty() &&
+            !FluxGuard.validHash(expectedHash)
+        ) {
+            status.text = "Invalid SHA-256: expected 64 hex characters"
+            return
+        }
+
+        val request = Request.Builder()"""
+)
+
+a = replace_once(
+    a,
+    """        engine = task""",
+    """        engine = task
+
+        verifying = false
+
+        lastHash = ""
+
+        expectedHashInput.isEnabled = false
+
+        copyHash.isEnabled = false
+
+        hashDisplay.text = "SHA-256: Pending"
+
+        diagnostics.text = "Diagnostics: Connecting" """
+)
+
+a = replace_once(
+    a,
+    """                val displayName = name""",
+    r"""                val displayName = name
+
+                val protocol = response.protocol.toString()
+
+                val httpCode = response.code
+
+                val serverHost = response.request.url.host
+
+                val responseTag = response.header("ETag")
+
+                val validator = when {
+
+                    responseTag == null -> "Missing"
+
+                    responseTag.startsWith("W/", true) ->
+                        "Weak ETag"
+
+                    else -> "ETag present"
+                }
+
+                var redirects = 0
+
+                var prior = response.priorResponse
+
+                while (prior != null) {
+
+                    if (prior.isRedirect) {
+                        redirects++
+                    }
+
+                    prior = prior.priorResponse
+                }
+
+                val networkInfo =
+                    "Host: $serverHost\n" +
+                    "HTTP: $httpCode | $protocol\n" +
+                    "MIME: $mime\n" +
+                    "Redirects: $redirects\n" +
+                    "Validator: $validator\n" +
+                    "Expected bytes: $total" """
+)
+
+a = replace_once(
+    a,
+    """                        status.text = displayName""",
+    """                        status.text = displayName
+
+                        diagnostics.text = networkInfo"""
+)
+
+a = replace_once(
+    a,
+    """                val publish = ContentValues().apply {""",
+    r"""                val transferFinished =
+                    SystemClock.elapsedRealtime()
+
+                runOnUiThread {
+
+                    if (
+                        engine === task &&
+                        !task.isCancelled()
+                    ) {
+
+                        verifying = true
+
+                        handler.removeCallbacks(monitor)
+
+                        status.text = "Verifying stored file..."
+
+                        engineMode.text =
+                            "Engine: SHA-256 verification"
+
+                        workers.text = "Active workers: 0"
+
+                        bar.isIndeterminate = true
+                    }
+                }
+
+                val verificationStart =
+                    SystemClock.elapsedRealtime()
+
+                val integrity = contentResolver
+                    .openInputStream(uri)
+                    ?.use { inputStream ->
+
+                        FluxGuard.verify(
+                            inputStream,
+                            actualName,
+                            result.bytes,
+                            expectedHash
+                        ) {
+                            task.isCancelled()
+                        }
+
+                    } ?: error("Cannot read stored file")
+
+                val verificationTime =
+                    SystemClock.elapsedRealtime() -
+                    verificationStart
+
+                if (task.isCancelled()) {
+                    error("Cancelled")
+                }
+
+                val publish = ContentValues().apply {"""
+)
+
+a = replace_once(
+    a,
+    """                    status.text = "Download completed" """.rstrip(),
+    r"""                    verifying = false
+
+                    status.text = if (expectedHash.isNotEmpty()) {
+                        "Completed • SHA-256 matched"
+                    } else {
+                        "Completed • Size checked"
+                    }
+
+                    lastHash = integrity.sha256
+
+                    hashDisplay.text =
+                        "SHA-256:\n" + integrity.sha256
+
+                    copyHash.isEnabled = true
+
+                    val transferElapsed =
+                        (transferFinished - started)
+                            .coerceAtLeast(1L)
+
+                    val transferSpeed =
+                        result.bytes * 1000.0 / transferElapsed
+
+                    val hashStatus =
+                        if (expectedHash.isNotEmpty()) {
+                            "Matched expected checksum"
+                        } else {
+                            "Calculated; no reference supplied"
+                        }
+
+                    diagnostics.append(
+                        "\nStored bytes: ${integrity.bytes}" +
+                        "\nSignature: ${integrity.signature}" +
+                        "\nSHA-256: $hashStatus" +
+                        "\nVerification: ${verificationTime} ms" +
+                        "\nBefore verification: " +
+                        rate(transferSpeed) +
+                        "\nEnd-to-end: " +
+                        rate(finalSpeed)
+                    )"""
+)
+
+a = replace_once(
+    a,
+    """                    status.text = message""",
+    r"""                    verifying = false
+
+                    status.text = message
+
+                    hashDisplay.text =
+                        "SHA-256: Not confirmed"
+
+                    diagnostics.append(
+                        "\nFailure: " +
+                        e.javaClass.simpleName +
+                        "\nReason: " + message +
+                        "\nReceived bytes: " +
+                        task.downloaded.get() +
+                        "\nExpected bytes: " +
+                        task.total +
+                        "\nMode: " +
+                        task.mode
+                    )"""
+)
+
+a = replace_once(
+    a,
+    """                    input.isEnabled = true""",
+    """                    input.isEnabled = true
+
+                    expectedHashInput.isEnabled = true
+
+                    verifying = false"""
+)
+
+e = replace_once(
+    e,
+    """    private fun validateType(response: Response) {""",
+    r"""    private fun httpError(response: Response): Nothing {
+
+        val host = response.request.url.host
+
+        val reason = when (response.code) {
+
+            400 -> "Invalid request"
+
+            401 -> "Authentication required"
+
+            403 -> "Server denied access"
+
+            404 -> "File not found"
+
+            405 -> "Method not permitted"
+
+            408 -> "Request timeout"
+
+            410 -> "File no longer available"
+
+            416 -> "Requested range unavailable"
+
+            429 -> "Server rate limit"
+
+            500 -> "Server internal error"
+
+            502 -> "Bad gateway"
+
+            503 -> "Server temporarily unavailable"
+
+            504 -> "Gateway timeout"
+
+            in 300..399 -> "Redirect not completed"
+
+            else -> "Unexpected HTTP response"
+        }
+
+        val retry = response.header("Retry-After")
+
+        val suffix = if (retry != null) {
+            " | Retry-After: $retry"
+        } else {
+            ""
+        }
+
+        throw IOException(
+            "HTTP ${response.code}: $reason | $host$suffix"
+        )
+    }
+
+    private fun validateType(response: Response) {"""
+)
+
+e = e.replace(
+    'error("HTTP ${response.code}")',
+    'httpError(response)'
+)
+
+e = e.replace(
+    'throw IOException("Worker HTTP ${response.code}")',
+    'httpError(response)'
+)
+
+e = e.replace(
+    'error("Not a direct download link")',
+    'throw IOException("Webpage returned instead of file | ${response.request.url.host} | $mime")'
+)
+
+a = replace_once(
+    a,
+    """        .followSslRedirects(false)""",
+    """        .followRedirects(true)
+        .followSslRedirects(false)"""
+)
+
+a = replace_once(
+    a,
+    """            .header("Accept-Encoding", "identity")""",
+    """            .header("Accept-Encoding", "identity")
+            .header("Accept", "*/*")
+            .header("User-Agent", "FLUX-Engine/0.2.1 (Android)")"""
+)
+
+activity.write_text(a)
+engine.write_text(e)
+
+print("Integrity and diagnostics patches applied successfully")
+PY
+
+cat > "$TEST/FluxGuardTest.kt" <<'EOF'
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
+
+class FluxGuardTest {
+
+    @Test
+    fun knownSHA256Matches() {
+
+        val data = "abc".toByteArray()
+
+        val expected =
+            "ba7816bf8f01cfea414140de5dae2223" +
+            "b00361a396177a9cb410ff61f20015ad"
+
+        val result = FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "fixture.bin",
+            3L,
+            expected
+        ) { false }
+
+        assertEquals(expected, result.sha256)
+        assertEquals(3L, result.bytes)
+    }
+
+    @Test(expected = IOException::class)
+    fun wrongChecksumRejected() {
+
+        val data = "abc".toByteArray()
+
+        FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "fixture.bin",
+            3L,
+            "0".repeat(64)
+        ) { false }
+    }
+
+    @Test(expected = IOException::class)
+    fun webpageRejected() {
+
+        val data =
+            "<!DOCTYPE html><html>Error</html>".toByteArray()
+
+        FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "movie.mp4",
+            data.size.toLong(),
+            ""
+        ) { false }
+    }
+
+    @Test(expected = IOException::class)
+    fun fakeMP4Rejected() {
+
+        val data =
+            "not a video file".toByteArray()
+
+        FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "movie.mp4",
+            data.size.toLong(),
+            ""
+        ) { false }
+    }
+
+    @Test
+    fun mp4HeaderRecognized() {
+
+        val data = byteArrayOf(
+            0, 0, 0, 20,
+            102, 116, 121, 112,
+            105, 115, 111, 109,
+            0, 0, 0, 0,
+            105, 115, 111, 109
+        )
+
+        val result = FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "video.mp4",
+            data.size.toLong(),
+            ""
+        ) { false }
+
+        assertTrue(
+            result.signature.contains("MP4")
+        )
+    }
+
+    @Test(expected = IOException::class)
+    fun truncatedFileRejected() {
+
+        val data = "abc".toByteArray()
+
+        FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "file.bin",
+            500L,
+            ""
+        ) { false }
+    }
+
+    @Test(expected = IOException::class)
+    fun emptyFileRejected() {
+
+        FluxGuard.verify(
+            ByteArrayInputStream(ByteArray(0)),
+            "empty.bin",
+            0L,
+            ""
+        ) { false }
+    }
+
+    @Test(expected = IOException::class)
+    fun cancelledVerificationStops() {
+
+        val data = ByteArray(1024)
+
+        FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "file.bin",
+            data.size.toLong(),
+            ""
+        ) { true }
+    }
+
+    @Test
+    fun hashFormatValidation() {
+
+        assertTrue(
+            FluxGuard.validHash("a".repeat(64))
+        )
+
+        assertFalse(
+            FluxGuard.validHash("a".repeat(63))
+        )
+
+        assertFalse(
+            FluxGuard.validHash("z".repeat(64))
+        )
+    }
+}
+EOF
+
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/MainActivity.kt"
+test -s "$TEST/FluxGuardTest.kt"
+test -s "$TEST/FluxEngineTest.kt"
+
+grep -Fq "versionName '0.2.1'" app/build.gradle
+grep -Fq "FluxGuard.verify" "$SRC/MainActivity.kt"
+grep -Fq "httpError(response)" "$SRC/FluxEngine.kt"
+
+echo "========================================"
+echo "FLUX ENGINE V0.2.1"
+echo "Integrity module generated"
+echo "SHA-256 verification included"
+echo "File signature checks included"
+echo "HTTP diagnostics included"
+echo "20 automated tests defined"
+echo "Awaiting Gradle compilation and tests"
+echo "========================================"
