@@ -1,8 +1,9 @@
-name: FLUX Engine APK Builder
+name: FLUX APK Builder
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -10,16 +11,23 @@ permissions:
 
 jobs:
   build:
-    name: Generate FLUX Engine APK
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
-      - name: Setup Java
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Configure Android SDK
         shell: bash
@@ -28,50 +36,112 @@ jobs:
 
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
-          echo "Android SDK: $SDK"
-
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
 
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER=$(command -v sdkmanager || true)
+          if [ ! -x "$MANAGER" ]; then
+            MANAGER="$(command -v sdkmanager)"
           fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found"
-            exit 1
-          fi
-
-          echo "SDK Manager: $SDKMANAGER"
 
           if [ ! -f "$SDK/platforms/android-34/android.jar" ]; then
-            "$SDKMANAGER" --sdk_root="$SDK" \
-              "platforms;android-34"
-          else
-            echo "Android platform 34 already installed"
+            "$MANAGER" "platforms;android-34"
           fi
 
           if [ ! -x "$SDK/build-tools/34.0.0/apksigner" ]; then
-            "$SDKMANAGER" --sdk_root="$SDK" \
-              "build-tools;34.0.0"
-          else
-            echo "Build tools 34.0.0 already installed"
+            "$MANAGER" "build-tools;34.0.0"
           fi
 
           test -f "$SDK/platforms/android-34/android.jar"
           test -x "$SDK/build-tools/34.0.0/apksigner"
 
-          echo "Android SDK configuration successful"
+          echo "Android SDK ready"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Create project directories
+      - name: Generate Android project
+        shell: bash
         run: |
-          mkdir -p Flux/app/src/main/java/com/flux/engine
-          mkdir -p Flux/app/src/main/res/values
+          set -euo pipefail
+
+          if [ ! -f generate.sh ]; then
+            echo "::error::Missing generate.sh in repository root"
+            exit 1
+          fi
+
+          sed -i 's/\r$//' generate.sh
+          bash -n generate.sh
+          bash generate.sh
+
+          test -d Flux/app/src/main
+          test -f Flux/app/src/main/AndroidManifest.xml
+
+      - name: Generate Gradle Wrapper
+        working-directory: Flux
+        run: |
+          gradle wrapper --gradle-version 8.7
+          chmod +x gradlew
+
+      - name: Build Debug APK
+        working-directory: Flux
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace --no-daemon
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
           mkdir -p output
+
+          APK="Flux/app/build/outputs/apk/debug/app-debug.apk"
+
+          test -s "$APK"
+
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+
+          cp "$APK" output/Flux-Engine-debug.apk
+
+          cd output
+
+          sha256sum Flux-Engine-debug.apk > SHA256.txt
+
+          ls -lh
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLUX-APK
+          path: |
+            output/Flux-Engine-debug.apk
+            output/SHA256.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Archive source code
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p output
+
+          if [ -d Flux ]; then
+            zip -qr output/Flux-Source.zip Flux \
+              -x 'Flux/.gradle/*' \
+                 'Flux/app/build/*' \
+                 'Flux/build/*'
+          fi
+
+      - name: Upload source code
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLUX-Source
+          path: output/Flux-Source.zip
+          if-no-files-found: warn
+          retention-days: 90
+
+      - name: Build summary
+        run: |
+          echo "## FLUX Engine" >> "$GITHUB_STEP_SUMMARY"
+          echo "APK compiled and signature verified." >> "$GITHUB_STEP_SUMMARY"
+          echo "Download FLUX-APK under Artifacts." >> "$GITHUB_STEP_SUMMARY"
+          cat output/SHA256.txt >> "$GITHUB_STEP_SUMMARY"
