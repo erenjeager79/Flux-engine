@@ -4389,3 +4389,2351 @@ echo "Per-chunk partial retry: Generated"
 echo "HTTP/2 stream cap: Generated"
 echo "MediaStore unique fallback: Generated"
 echo "========================================"
+# ============================================================
+# FLUX ENGINE V0.4 - ADAPTIVE PERFORMANCE CORE
+# ============================================================
+
+set -euo pipefail
+
+echo "Applying FLUX Engine V0.4"
+
+SRC="app/src/main/java/com/flux/engine"
+TEST="app/src/test/java/com/flux/engine"
+
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/MainActivity.kt"
+
+sed -i \
+    -e 's/versionCode 4$/versionCode 5/' \
+    -e "s/versionName '0.3.0'/versionName '0.4.0'/" \
+    -e "s/applicationId 'com.flux.engine.adaptive'/applicationId 'com.flux.engine.performance'/" \
+    app/build.gradle
+
+sed -i \
+    's/android:label="FLUX Adaptive"/android:label="FLUX Performance"/' \
+    app/src/main/AndroidManifest.xml
+
+cat > "$SRC/FluxCore.kt" <<'EOF'
+package com.flux.engine
+
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.EventListener
+import okhttp3.Protocol
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
+import java.util.Collections
+import java.util.IdentityHashMap
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+class FluxController {
+
+    companion object {
+        private val ids = AtomicLong(0)
+    }
+
+    val generation = ids.incrementAndGet()
+
+    private val state = AtomicInteger(0)
+
+    fun cancel(): Boolean =
+        state.compareAndSet(0, 1)
+
+    fun cancelled(): Boolean =
+        state.get() == 1
+
+    fun check() {
+        if (cancelled()) {
+            throw CancellationException("Cancelled")
+        }
+    }
+
+    fun beginPublish() {
+        if (!state.compareAndSet(0, 2)) {
+            throw CancellationException(
+                "Publication cancelled"
+            )
+        }
+    }
+
+    fun finish() {
+        state.set(3)
+    }
+}
+
+object FluxBuffers {
+
+    private const val SIZE = 131072
+
+    private val available =
+        ArrayBlockingQueue<ByteArray>(20)
+
+    fun acquire(): ByteArray {
+        return available.poll() ?: ByteArray(SIZE)
+    }
+
+    fun release(buffer: ByteArray) {
+        if (buffer.size == SIZE) {
+            available.offer(buffer)
+        }
+    }
+}
+
+object FluxRetry {
+
+    fun delay(
+        value: String?,
+        attempt: Int,
+        now: Long = System.currentTimeMillis()
+    ): Long {
+
+        if (!value.isNullOrBlank()) {
+
+            val seconds = value.trim().toLongOrNull()
+
+            if (seconds != null && seconds >= 0) {
+
+                if (seconds > 120L) {
+                    throw IOException(
+                        "Server requested retry after $seconds seconds"
+                    )
+                }
+
+                return seconds * 1000L
+            }
+
+            val date = runCatching {
+
+                val parser = SimpleDateFormat(
+                    "EEE, dd MMM yyyy HH:mm:ss zzz",
+                    Locale.US
+                )
+
+                parser.timeZone =
+                    TimeZone.getTimeZone("GMT")
+
+                parser.isLenient = false
+
+                parser.parse(value)?.time
+
+            }.getOrNull()
+
+            if (date != null) {
+
+                val delay =
+                    (date - now).coerceAtLeast(0L)
+
+                if (delay > 120000L) {
+                    throw IOException(
+                        "Server requested a long retry delay"
+                    )
+                }
+
+                return delay
+            }
+        }
+
+        val base =
+            400L * (1L shl attempt.coerceIn(0, 4))
+
+        return base + java.util.concurrent
+            .ThreadLocalRandom.current()
+            .nextLong(200L)
+    }
+}
+
+class FluxHttpException(
+    val status: Int,
+    val retryAfter: String?
+) : IOException("HTTP $status")
+
+class FluxStorageException(
+    cause: IOException
+) : IOException(
+    cause.message ?: "Storage write failed",
+    cause
+)
+
+class FluxTransportStats : EventListener() {
+
+    val connections = AtomicInteger(0)
+    val acquisitions = AtomicInteger(0)
+
+    private val seen =
+        Collections.synchronizedSet(
+            Collections.newSetFromMap(
+                IdentityHashMap<Connection, Boolean>()
+            )
+        )
+
+    @Volatile
+    var protocol = "--"
+
+    @Volatile
+    var firstHeadersMs = -1L
+
+    private val started = System.nanoTime()
+
+    override fun connectStart(
+        call: Call,
+        inetSocketAddress: InetSocketAddress,
+        proxy: Proxy
+    ) {
+        connections.incrementAndGet()
+    }
+
+    override fun connectionAcquired(
+        call: Call,
+        connection: Connection
+    ) {
+
+        acquisitions.incrementAndGet()
+
+        seen.add(connection)
+
+        protocol = connection.protocol().toString()
+    }
+
+    override fun responseHeadersStart(call: Call) {
+
+        if (firstHeadersMs < 0) {
+
+            synchronized(this) {
+
+                if (firstHeadersMs < 0) {
+                    firstHeadersMs =
+                        (System.nanoTime() - started) /
+                        1_000_000L
+                }
+            }
+        }
+    }
+
+    fun report(): String {
+
+        val reused =
+            (acquisitions.get() - seen.size)
+                .coerceAtLeast(0)
+
+        return "Protocol: $protocol" +
+            "\nConnections observed: ${seen.size}" +
+            "\nConnection attempts: ${connections.get()}" +
+            "\nReused acquisitions: $reused" +
+            "\nFirst headers: $firstHeadersMs ms"
+    }
+}
+
+class FluxLease(
+    val id: Long,
+    val owner: Int,
+    var cursor: Long,
+    var end: Long,
+    var attempts: Int = 0
+) {
+    var rate = 0.0
+    var lastTime = System.nanoTime()
+    var sampledBytes = 0L
+
+    val remaining: Long
+        get() = end - cursor
+}
+
+class FluxScheduler(
+    start: Long,
+    private val endExclusive: Long,
+    initialWorkers: Int,
+    private val maximum: Int,
+    private val adaptive: Boolean
+) {
+
+    private val gate = Object()
+
+    private val active =
+        mutableMapOf<Int, FluxLease>()
+
+    private val pending =
+        ArrayDeque<FluxLease>()
+
+    private var nextId = 0L
+    private var cursor = start
+
+    private var stopped = false
+
+    private var target = initialWorkers
+    private var peak = initialWorkers
+
+    private var lastTune = System.nanoTime()
+    private var lastBytes = 0L
+    private var previousRate = 0.0
+    private var smoothed = 0.0
+
+    private var retryUntil = 0L
+
+    private var fixedPlan = false
+
+    private var chunk = when {
+
+        endExclusive - start >= 128L * 1024 * 1024 ->
+            4L * 1024 * 1024
+
+        else -> 2L * 1024 * 1024
+    }
+
+    val splits = AtomicInteger(0)
+
+    init {
+
+        require(start >= 0)
+        require(endExclusive > start)
+        require(initialWorkers in 1..maximum)
+        require(maximum <= 16)
+
+        if (
+            endExclusive - start <=
+            maximum * 4L * 1024 * 1024
+        ) {
+
+            fixedPlan =
+                endExclusive - start < 8L * 1024 * 1024
+
+            FluxSplitter.split(
+                start,
+                endExclusive,
+                maximum
+            ).forEach { range ->
+
+                pending.addLast(
+                    FluxLease(
+                        ++nextId,
+                        -1,
+                        range.start,
+                        range.endExclusive
+                    )
+                )
+            }
+
+            cursor = endExclusive
+        }
+    }
+
+    fun workerTarget(): Int =
+        synchronized(gate) { target }
+
+    fun peakTarget(): Int =
+        synchronized(gate) { peak }
+
+    fun stop() {
+        synchronized(gate) {
+            stopped = true
+            gate.notifyAll()
+        }
+    }
+
+    fun wake() {
+        synchronized(gate) {
+            gate.notifyAll()
+        }
+    }
+
+    fun backoff(durationMs: Long) {
+
+        synchronized(gate) {
+
+            retryUntil = maxOf(
+                retryUntil,
+                System.nanoTime() +
+                    durationMs * 1_000_000L
+            )
+
+            if (adaptive && target > 2) {
+                target = maxOf(2, target / 2)
+            }
+
+            lastTune = System.nanoTime()
+
+            gate.notifyAll()
+        }
+    }
+
+    fun awaitPermission() {
+
+        synchronized(gate) {
+
+            while (!stopped) {
+
+                val left =
+                    retryUntil - System.nanoTime()
+
+                if (left <= 0) return
+
+                gate.wait(
+                    (left / 1_000_000L)
+                        .coerceAtLeast(1L)
+                )
+            }
+
+            throw CancellationException(
+                "Scheduler stopped"
+            )
+        }
+    }
+
+    fun acquire(worker: Int): FluxLease? {
+
+        synchronized(gate) {
+
+            while (!stopped) {
+
+                if (
+                    pending.isEmpty() &&
+                    cursor >= endExclusive &&
+                    active.isEmpty()
+                ) {
+                    return null
+                }
+
+                val wait = retryUntil - System.nanoTime()
+
+                if (wait > 0L) {
+
+                    gate.wait(
+                        (wait / 1_000_000L)
+                            .coerceAtLeast(1L)
+                    )
+
+                    continue
+                }
+
+                if (worker >= target) {
+
+                    gate.wait()
+                    continue
+                }
+
+                val queued = pending.pollFirst()
+
+                if (queued != null) {
+
+                    val lease = FluxLease(
+                        queued.id,
+                        worker,
+                        queued.cursor,
+                        queued.end,
+                        queued.attempts
+                    )
+
+                    active[worker] = lease
+                    return lease
+                }
+
+                if (cursor < endExclusive) {
+
+                    val length = minOf(
+                        chunk,
+                        endExclusive - cursor
+                    )
+
+                    val lease = FluxLease(
+                        ++nextId,
+                        worker,
+                        cursor,
+                        cursor + length
+                    )
+
+                    cursor += length
+
+                    active[worker] = lease
+
+                    return lease
+                }
+
+                if (!fixedPlan) {
+
+                    val candidate = active.values
+                        .filter {
+                            it.remaining >=
+                                2L * 1024 * 1024 &&
+                            it.attempts == 0
+                        }
+                        .maxByOrNull {
+
+                            if (it.rate > 0.0) {
+                                it.remaining /
+                                    it.rate.coerceAtLeast(1.0)
+                            } else {
+                                it.remaining / 1_000_000.0
+                            }
+                        }
+
+                    if (candidate != null) {
+
+                        val oldEnd = candidate.end
+
+                        val midpoint =
+                            candidate.cursor +
+                            candidate.remaining / 2
+
+                        candidate.end = midpoint
+
+                        val lease = FluxLease(
+                            ++nextId,
+                            worker,
+                            midpoint,
+                            oldEnd
+                        )
+
+                        active[worker] = lease
+
+                        splits.incrementAndGet()
+
+                        return lease
+                    }
+                }
+
+                gate.wait()
+            }
+
+            return null
+        }
+    }
+
+    fun bounds(lease: FluxLease): Pair<Long, Long> {
+
+        synchronized(gate) {
+
+            if (
+                stopped ||
+                active[lease.owner] !== lease
+            ) {
+                throw CancellationException(
+                    "Stale range ownership"
+                )
+            }
+
+            return lease.cursor to lease.end
+        }
+    }
+
+    fun reserve(
+        lease: FluxLease,
+        requested: Int
+    ): Pair<Long, Int> {
+
+        synchronized(gate) {
+
+            if (
+                stopped ||
+                active[lease.owner] !== lease
+            ) {
+                throw CancellationException(
+                    "Stale range ownership"
+                )
+            }
+
+            val amount = minOf(
+                requested.toLong(),
+                lease.remaining
+            ).toInt()
+
+            val position = lease.cursor
+
+            lease.cursor += amount
+
+            return position to amount
+        }
+    }
+
+    fun committed(
+        lease: FluxLease,
+        amount: Int,
+        totalBytes: Long
+    ) {
+
+        synchronized(gate) {
+
+            if (stopped) return
+
+            lease.sampledBytes += amount
+
+            val now = System.nanoTime()
+
+            val interval = now - lease.lastTime
+
+            if (interval >= 400_000_000L) {
+
+                val measured =
+                    lease.sampledBytes *
+                    1_000_000_000.0 / interval
+
+                lease.rate = if (lease.rate == 0.0) {
+                    measured
+                } else {
+                    lease.rate * 0.65 +
+                    measured * 0.35
+                }
+
+                lease.lastTime = now
+                lease.sampledBytes = 0L
+            }
+
+            if (!adaptive) return
+
+            val elapsed = now - lastTune
+
+            if (elapsed < 2_000_000_000L) return
+
+            val rate =
+                (totalBytes - lastBytes)
+                    .coerceAtLeast(0L) *
+                    1_000_000_000.0 / elapsed
+
+            smoothed = if (smoothed <= 0.0) {
+                rate
+            } else {
+                smoothed * 0.6 + rate * 0.4
+            }
+
+            if (previousRate > 0.0) {
+
+                if (
+                    smoothed >= previousRate * 1.07 &&
+                    target < maximum &&
+                    cursor < endExclusive
+                ) {
+                    target++
+                } else if (
+                    smoothed < previousRate * 0.76 &&
+                    target > 2
+                ) {
+                    target--
+                }
+            } else if (
+                target < maximum &&
+                cursor < endExclusive
+            ) {
+                target++
+            }
+
+            peak = maxOf(peak, target)
+
+            chunk = (
+                smoothed /
+                target.coerceAtLeast(1) *
+                2.0
+            ).toLong().coerceIn(
+                1024L * 1024,
+                8L * 1024 * 1024
+            )
+
+            previousRate = smoothed
+            lastBytes = totalBytes
+            lastTune = now
+
+            gate.notifyAll()
+        }
+    }
+
+    fun complete(lease: FluxLease) {
+
+        synchronized(gate) {
+
+            if (stopped) {
+                throw CancellationException(
+                    "Scheduler stopped"
+                )
+            }
+
+            check(active[lease.owner] === lease)
+
+            check(lease.cursor == lease.end) {
+                "Range coverage incomplete"
+            }
+
+            active.remove(lease.owner)
+
+            gate.notifyAll()
+        }
+    }
+}
+EOF
+
+cat > "$SRC/FluxLearning.kt" <<'EOF'
+package com.flux.engine
+
+import android.content.Context
+import java.security.MessageDigest
+
+class FluxLearning(context: Context) {
+
+    private val preferences =
+        context.getSharedPreferences(
+            "flux_performance_v4",
+            Context.MODE_PRIVATE
+        )
+
+    private fun key(
+        host: String,
+        transport: Int
+    ): String {
+
+        val value = "$host|$transport"
+
+        return MessageDigest
+            .getInstance("SHA-256")
+            .digest(value.toByteArray())
+            .joinToString("") {
+                "%02x".format(it.toInt() and 255)
+            }
+    }
+
+    fun recommendation(
+        host: String,
+        transport: Int
+    ): Int {
+
+        val prefix = key(host, transport)
+
+        val timestamp =
+            preferences.getLong("$prefix.time", 0L)
+
+        val count =
+            preferences.getInt("$prefix.count", 0)
+
+        if (
+            count < 3 ||
+            System.currentTimeMillis() - timestamp >
+            7L * 24 * 60 * 60 * 1000
+        ) {
+            return 4
+        }
+
+        return preferences.getInt(
+            "$prefix.workers",
+            4
+        ).coerceIn(2, 8)
+    }
+
+    @Synchronized
+    fun record(
+        host: String,
+        transport: Int,
+        workers: Int,
+        bytes: Long,
+        speed: Double,
+        retries: Int
+    ) {
+
+        if (
+            bytes < 8_000_000L ||
+            workers < 2 ||
+            speed <= 0.0
+        ) return
+
+        val prefix = key(host, transport)
+
+        val count =
+            preferences.getInt("$prefix.count", 0)
+
+        val oldSpeed =
+            preferences.getFloat(
+                "$prefix.speed",
+                0f
+            ).toDouble()
+
+        val oldWorkers =
+            preferences.getInt(
+                "$prefix.workers",
+                4
+            )
+
+        val selected = when {
+
+            retries >= 2 ->
+                maxOf(2, workers / 2)
+
+            oldSpeed <= 0.0 ||
+                speed > oldSpeed * 1.05 ->
+                workers
+
+            else -> oldWorkers
+        }
+
+        val average = if (oldSpeed == 0.0) {
+            speed
+        } else {
+            oldSpeed * 0.75 + speed * 0.25
+        }
+
+        preferences.edit()
+            .putInt(
+                "$prefix.count",
+                (count + 1).coerceAtMost(1000)
+            )
+            .putInt(
+                "$prefix.workers",
+                selected.coerceIn(2, 8)
+            )
+            .putFloat(
+                "$prefix.speed",
+                average.toFloat()
+            )
+            .putLong(
+                "$prefix.time",
+                System.currentTimeMillis()
+            )
+            .apply()
+    }
+
+    fun clear() {
+        preferences.edit().clear().apply()
+    }
+}
+EOF
+
+echo "V0.4 controller and scheduler generated"
+# ============================================================
+# FLUX ENGINE V0.4 - TRANSFER CORE
+# ============================================================
+
+python3 <<'PY'
+from pathlib import Path
+
+path = Path("app/src/main/java/com/flux/engine/FluxEngine.kt")
+s = path.read_text()
+
+def one(old, new):
+    global s
+    if s.count(old) != 1:
+        raise RuntimeError(
+            "V0.4 engine patch mismatch: " + repr(old[:80])
+        )
+    s = s.replace(old, new, 1)
+
+one(
+    """class FluxEngine(
+    private val client: OkHttpClient
+) {""",
+    """class FluxEngine(
+    private val client: OkHttpClient,
+    private val learnedWorkers: Int = 4
+) {
+
+    val controller = FluxController()
+
+    val tailSplits = AtomicInteger(0)
+
+    @Volatile
+    private var scheduler: FluxScheduler? = null
+
+    private val startedOnce = AtomicBoolean(false)
+
+    fun beginPublish() {
+        controller.beginPublish()
+    }
+
+    fun finish() {
+        controller.finish()
+    }"""
+)
+
+one(
+    """    fun cancel() {
+        cancelled.set(true)
+
+        synchronized(lock) {
+            calls.forEach { it.cancel() }
+        }
+    }""",
+    """    fun cancel() {
+
+        if (!controller.cancel()) return
+
+        cancelled.set(true)
+
+        scheduler?.stop()
+
+        val current = synchronized(lock) {
+            calls.toList()
+        }
+
+        current.forEach { it.cancel() }
+    }"""
+)
+
+one(
+    """    private fun stopGroup() {
+        synchronized(lock) {
+            abortGroup = true
+            calls.forEach { it.cancel() }
+        }
+    }""",
+    """    private fun stopGroup() {
+
+        val current = synchronized(lock) {
+            abortGroup = true
+            calls.toList()
+        }
+
+        current.forEach { it.cancel() }
+    }"""
+)
+
+one(
+    """        val buffer = ByteArray(BUFFER)
+
+        var received = 0L
+
+        body.byteStream().use { source ->""",
+    """        val buffer = FluxBuffers.acquire()
+
+        var received = 0L
+
+        try {
+
+        body.byteStream().use { source ->"""
+)
+
+one(
+    """        checkRunning()
+
+        return received
+    }
+
+    private fun singleResponse""",
+    """        checkRunning()
+
+        return received
+
+        } finally {
+            FluxBuffers.release(buffer)
+        }
+    }
+
+    private fun singleResponse"""
+)
+
+start = s.index("    private fun buildChunks(")
+end = s.index("    fun download(", start)
+
+replacement = r'''
+    private fun transferLease(
+        request: Request,
+        lease: FluxLease,
+        size: Long,
+        etag: String,
+        channel: FileChannel,
+        schedule: FluxScheduler,
+        buffer: ByteArray
+    ) {
+
+        checkRunning()
+
+        val bounds = schedule.bounds(lease)
+
+        val start = bounds.first
+        val end = bounds.second
+
+        if (start >= end) return
+
+        val rangeRequest = request.newBuilder()
+            .header(
+                "Range",
+                "bytes=$start-${end - 1}"
+            )
+            .header("If-Range", etag)
+            .build()
+
+        execute(rangeRequest) { response ->
+
+            when (response.code) {
+
+                200, 416 ->
+                    throw RangeRejected(
+                        "Resource or range changed"
+                    )
+
+                206 -> Unit
+
+                else ->
+                    throw FluxHttpException(
+                        response.code,
+                        response.header("Retry-After")
+                    )
+            }
+
+            validateType(response)
+
+            if (response.request.url != request.url) {
+                throw RangeRejected(
+                    "Worker URL changed"
+                )
+            }
+
+            if (response.header("ETag") != etag) {
+                throw RangeRejected(
+                    "Resource validator changed"
+                )
+            }
+
+            val range = parseRange(response)
+                ?: throw RangeRejected(
+                    "Invalid Content-Range"
+                )
+
+            if (
+                range.first != start ||
+                range.second != end - 1 ||
+                range.third != size
+            ) {
+                throw RangeRejected(
+                    "Unexpected range boundaries"
+                )
+            }
+
+            val body = response.body
+                ?: throw IOException(
+                    "Missing response body"
+                )
+
+            val declared = body.contentLength()
+
+            if (
+                declared >= 0 &&
+                declared != end - start
+            ) {
+                throw java.io.EOFException(
+                    "Incorrect response length"
+                )
+            }
+
+            body.byteStream().use { source ->
+
+                while (true) {
+
+                    checkRunning()
+
+                    val current = schedule.bounds(lease)
+
+                    val remaining =
+                        current.second - current.first
+
+                    if (remaining <= 0L) break
+
+                    val wanted = minOf(
+                        remaining,
+                        buffer.size.toLong()
+                    ).toInt()
+
+                    val count = source.read(
+                        buffer,
+                        0,
+                        wanted
+                    )
+
+                    if (count == -1) {
+                        throw java.io.EOFException(
+                            "Incomplete range response"
+                        )
+                    }
+
+                    if (count == 0) continue
+
+                    val reservation =
+                        schedule.reserve(lease, count)
+
+                    val amount = reservation.second
+
+                    if (amount <= 0) break
+
+                    try {
+
+                        write(
+                            channel,
+                            buffer,
+                            amount,
+                            reservation.first
+                        )
+
+                    } catch (e: IOException) {
+                        throw FluxStorageException(e)
+                    }
+
+                    val successful =
+                        downloaded.addAndGet(
+                            amount.toLong()
+                        )
+
+                    schedule.committed(
+                        lease,
+                        amount,
+                        successful
+                    )
+
+                    workerLimit = schedule.workerTarget()
+
+                    tailSplits.set(
+                        schedule.splits.get()
+                    )
+
+                    if (amount < count) break
+                }
+            }
+        }
+    }
+
+    private fun retryable(e: IOException): Boolean {
+
+        if (
+            e is RangeRejected ||
+            e is FluxStorageException ||
+            e is StorageWriteException
+        ) return false
+
+        if (e is FluxHttpException) {
+            return e.status in setOf(
+                408, 429, 500, 502, 503, 504
+            )
+        }
+
+        if (
+            e is javax.net.ssl.SSLHandshakeException ||
+            e is javax.net.ssl.SSLPeerUnverifiedException
+        ) return false
+
+        return true
+    }
+
+    private fun parallel(
+        request: Request,
+        firstLength: Long,
+        size: Long,
+        etag: String,
+        channel: FileChannel,
+        initialWorkers: Int,
+        maxWorkers: Int,
+        adaptive: Boolean
+    ): Int {
+
+        val schedule = FluxScheduler(
+            firstLength,
+            size,
+            initialWorkers,
+            maxWorkers,
+            adaptive
+        )
+
+        scheduler = schedule
+
+        if (isCancelled()) {
+            schedule.stop()
+            checkRunning()
+        }
+
+        val failure =
+            java.util.concurrent.atomic.AtomicReference<Throwable?>(
+                null
+            )
+
+        val pool = Executors.newFixedThreadPool(
+            maxWorkers
+        )
+
+        val futures =
+            mutableListOf<java.util.concurrent.Future<Unit>>()
+
+        try {
+
+            for (worker in 0 until maxWorkers) {
+
+                val future = pool.submit(Callable<Unit> {
+
+                    val buffer = FluxBuffers.acquire()
+
+                    try {
+
+                        while (true) {
+
+                            checkRunning()
+
+                            if (failure.get() != null) break
+
+                            val lease =
+                                schedule.acquire(worker)
+                                    ?: break
+
+                            while (true) {
+
+                                checkRunning()
+
+                                schedule.awaitPermission()
+
+                                try {
+
+                                    transferLease(
+                                        request,
+                                        lease,
+                                        size,
+                                        etag,
+                                        channel,
+                                        schedule,
+                                        buffer
+                                    )
+
+                                    schedule.complete(lease)
+
+                                    break
+
+                                } catch (e: IOException) {
+
+                                    checkRunning()
+
+                                    if (failure.get() != null) {
+                                        return@Callable Unit
+                                    }
+
+                                    if (
+                                        !retryable(e) ||
+                                        lease.attempts >=
+                                            MAX_CHUNK_RETRIES
+                                    ) {
+                                        throw e
+                                    }
+
+                                    val delay = FluxRetry.delay(
+                                        (e as? FluxHttpException)
+                                            ?.retryAfter,
+                                        lease.attempts
+                                    )
+
+                                    lease.attempts++
+
+                                    retries.incrementAndGet()
+
+                                    mode =
+                                        "Recovery: retry ${lease.attempts}"
+
+                                    schedule.backoff(delay)
+                                }
+                            }
+
+                            mode = if (adaptive) {
+                                "Adaptive: ${schedule.workerTarget()} workers"
+                            } else {
+                                "Parallel: ${schedule.workerTarget()} workers"
+                            }
+                        }
+
+                    } catch (t: Throwable) {
+
+                        if (
+                            failure.compareAndSet(
+                                null,
+                                t
+                            )
+                        ) {
+                            schedule.stop()
+                            stopGroup()
+                        }
+
+                    } finally {
+                        FluxBuffers.release(buffer)
+                    }
+
+                    Unit
+                })
+
+                futures.add(future)
+            }
+
+            futures.forEach { it.get() }
+
+            checkRunning()
+
+            failure.get()?.let { throw it }
+
+            if (downloaded.get() != size) {
+                throw IOException(
+                    "Incomplete range coverage"
+                )
+            }
+
+            tailSplits.set(schedule.splits.get())
+
+            return schedule.peakTarget()
+
+        } finally {
+
+            schedule.stop()
+
+            stopGroup()
+
+            pool.shutdown()
+
+            var interrupted = false
+
+            while (!pool.isTerminated) {
+
+                try {
+
+                    pool.awaitTermination(
+                        1,
+                        TimeUnit.SECONDS
+                    )
+
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+
+            scheduler = null
+
+            if (interrupted) {
+
+                Thread.currentThread().interrupt()
+
+                throw CancellationException(
+                    "Interrupted"
+                )
+            }
+        }
+    }
+
+    private fun waitRetry(delay: Long) {
+
+        val deadline =
+            System.nanoTime() + delay * 1_000_000L
+
+        while (true) {
+
+            checkRunning()
+
+            val left = deadline - System.nanoTime()
+
+            if (left <= 0) return
+
+            Thread.sleep(
+                minOf(
+                    50L,
+                    (left / 1_000_000L)
+                        .coerceAtLeast(1L)
+                )
+            )
+        }
+    }
+
+    private fun <T> withHttpRetry(
+        operation: () -> T
+    ): T {
+
+        var attempt = 0
+
+        while (true) {
+
+            checkRunning()
+
+            try {
+                return operation()
+            } catch (e: FluxHttpException) {
+
+                if (!retryable(e) || attempt >= 3) {
+                    throw e
+                }
+
+                val delay = FluxRetry.delay(
+                    e.retryAfter,
+                    attempt
+                )
+
+                retries.incrementAndGet()
+
+                mode = "Server retry: ${attempt + 1}"
+
+                attempt++
+
+                waitRetry(delay)
+            }
+        }
+    }
+
+'''
+
+s = s[:start] + replacement + s[end:]
+
+one(
+    """        require(requestedWorkers in setOf(0, 1, 2, 4, 8, 16))""",
+    """        require(requestedWorkers in setOf(0, 1, 2, 4, 8, 16))
+
+        check(startedOnce.compareAndSet(false, true)) {
+            "Engine generation already used"
+        }"""
+)
+
+one(
+    """        return execute(request) { response ->
+            singleResponse(response, open, reason)
+        }""",
+    """        return withHttpRetry {
+            execute(request) { response ->
+                singleResponse(response, open, reason)
+            }
+        }"""
+)
+
+one(
+    """    private fun httpError(response: Response): Nothing {
+
+        val host""",
+    """    private fun httpError(response: Response): Nothing {
+
+        if (
+            response.code in setOf(
+                408, 429, 500, 502, 503, 504
+            )
+        ) {
+            throw FluxHttpException(
+                response.code,
+                response.header("Retry-After")
+            )
+        }
+
+        val host"""
+)
+
+one(
+    """        val immediate = execute<FluxResult?>(probe) { response ->""",
+    """        val immediate = withHttpRetry {
+            execute<FluxResult?>(probe) { response ->"""
+)
+
+one(
+    """        if (immediate != null) return immediate""",
+    """        }
+
+        if (immediate != null) return immediate"""
+)
+
+one(
+    """                val autoCap = if (isH2 || size < 16_000_000L) 4L else 8L
+                maxWorkers = minOf(autoCap, available).toInt()
+                initialWorkers = minOf(4, maxWorkers)""",
+    """                val autoCap = when {
+                    size < 16_000_000L -> 4L
+                    isH2 -> 6L
+                    else -> 8L
+                }
+
+                maxWorkers = minOf(
+                    autoCap,
+                    available
+                ).toInt()
+
+                initialWorkers = minOf(
+                    learnedWorkers.coerceIn(2, 8),
+                    maxWorkers
+                )"""
+)
+
+one(
+    """                isAdaptive && maxWorkers > initialWorkers""",
+    """                isAdaptive"""
+)
+
+one(
+    """            retries.set(0)
+            generation++""",
+    """            generation++"""
+)
+
+path.write_text(s)
+
+print("V0.4 adaptive engine integrated")
+PY
+
+echo "V0.4 transfer engine generated"
+# ============================================================
+# FLUX ENGINE V0.4 - ANDROID PERFORMANCE INTEGRATION
+# ============================================================
+
+python3 <<'PY'
+from pathlib import Path
+
+root = Path("app/src/main/java/com/flux/engine")
+
+activity = root / "MainActivity.kt"
+guard = root / "FluxGuard.kt"
+
+a = activity.read_text()
+g = guard.read_text()
+
+def one(text, old, new):
+    if text.count(old) != 1:
+        raise RuntimeError(
+            "V0.4 patch mismatch: " +
+            repr(old[:90]) +
+            " matches=" +
+            str(text.count(old))
+        )
+    return text.replace(old, new, 1)
+
+g = one(
+    g,
+    """        expectedHash: String,
+        cancelled: () -> Boolean""",
+    """        expectedHash: String,
+        output: java.io.OutputStream? = null,
+        cancelled: () -> Boolean"""
+)
+
+g = one(
+    g,
+    """            digest.update(buffer, 0, count)""",
+    """            output?.write(buffer, 0, count)
+
+            digest.update(buffer, 0, count)"""
+)
+
+guard.write_text(g)
+
+a = one(
+    a,
+    "ADAPTIVE ENGINE  •  V0.3.0",
+    "PERFORMANCE CORE  •  V0.4.0"
+)
+
+a = one(
+    a,
+    """    private val handler = Handler(Looper.getMainLooper())""",
+    """    private val h1Client by lazy {
+
+        client.newBuilder()
+            .protocols(
+                listOf(okhttp3.Protocol.HTTP_1_1)
+            )
+            .connectionPool(
+                okhttp3.ConnectionPool(
+                    16,
+                    5,
+                    TimeUnit.MINUTES
+                )
+            )
+            .build()
+    }
+
+    private val learning by lazy {
+        FluxLearning(applicationContext)
+    }
+
+    private lateinit var transport: Spinner
+    private lateinit var clearLearning: Button
+
+    private val handler = Handler(Looper.getMainLooper())"""
+)
+
+a = one(
+    a,
+    """        root.addView(selector, -1, dp(52))""",
+    """        root.addView(selector, -1, dp(52))
+
+        label(
+            "Network transport",
+            15f,
+            "#97A5BC"
+        )
+
+        transport = Spinner(this)
+
+        val transportAdapter = ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_spinner_item,
+            arrayOf(
+                "Auto — HTTP/2 or HTTP/1.1",
+                "HTTP/1.1 — Multi-socket pool"
+            )
+        )
+
+        transportAdapter.setDropDownViewResource(
+            android.R.layout.simple_spinner_dropdown_item
+        )
+
+        transport.adapter = transportAdapter
+
+        root.addView(transport, -1, dp(52))"""
+)
+
+a = one(
+    a,
+    """        copyHash.isEnabled = false
+
+        copyHash.setOnClickListener""",
+    """        copyHash.isEnabled = false
+
+        clearLearning = button(
+            "Reset performance learning",
+            "#24395B"
+        )
+
+        clearLearning.setOnClickListener {
+
+            learning.clear()
+
+            Toast.makeText(
+                this,
+                "Local performance history cleared",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        copyHash.setOnClickListener"""
+)
+
+a = one(
+    a,
+    """        val task = FluxEngine(client)""",
+    """        val transportMode =
+            transport.selectedItemPosition
+                .coerceAtLeast(0)
+
+        val networkStats = FluxTransportStats()
+
+        val selectedClient = if (
+            transportMode == 1
+        ) {
+            h1Client
+        } else {
+            client
+        }
+
+        val transferClient =
+            selectedClient.newBuilder()
+                .eventListener(networkStats)
+                .build()
+
+        val learned = learning.recommendation(
+            url.host,
+            transportMode
+        )
+
+        val task = FluxEngine(
+            transferClient,
+            learned
+        )"""
+)
+
+a = one(
+    a,
+    """        selector.isEnabled = false""",
+    """        selector.isEnabled = false
+        transport.isEnabled = false
+        clearLearning.isEnabled = false"""
+)
+
+a = one(
+    a,
+    """                    selector.isEnabled = true""",
+    """                    selector.isEnabled = true
+                    transport.isEnabled = true
+                    clearLearning.isEnabled = true"""
+)
+
+a = one(
+    a,
+    """            var pending: Uri? = null""",
+    """            var stage: java.io.File? = null
+
+            var stageOutput: FileOutputStream? = null
+
+            var stageResponse: Response? = null
+
+            var stageSize = -1L
+
+            var stageStart = 0L
+
+            var pending: Uri? = null"""
+)
+
+a = one(
+    a,
+    """            try {
+
+                val result = task.download(
+                    request,
+                    selected,
+                    ::openDestination
+                )
+
+                output?.close()
+                output = null""",
+    """            try {
+
+                stageStart = SystemClock.elapsedRealtime()
+
+                val stageDirectory =
+                    java.io.File(
+                        noBackupFilesDir,
+                        "transfer-stage"
+                    )
+
+                if (
+                    !stageDirectory.exists() &&
+                    !stageDirectory.mkdirs()
+                ) {
+                    error("Cannot create staging directory")
+                }
+
+                val stageFile =
+                    java.io.File.createTempFile(
+                        "flux_${task.controller.generation}_",
+                        ".partial",
+                        stageDirectory
+                    )
+
+                stage = stageFile
+
+                val result = task.download(
+                    request,
+                    selected
+                ) { response, expected ->
+
+                    stageOutput?.close()
+
+                    if (expected > 0L) {
+
+                        val available =
+                            stageDirectory.usableSpace
+
+                        val reserve =
+                            16L * 1024 * 1024
+
+                        if (
+                            available > 0L &&
+                            expected >
+                            (available - reserve) / 2L
+                        ) {
+                            error(
+                                "Insufficient staging and publication space"
+                            )
+                        }
+                    }
+
+                    stageResponse = response
+
+                    stageSize = expected
+
+                    val stream =
+                        FileOutputStream(stageFile, false)
+
+                    stageOutput = stream
+
+                    val host = response.request.url.host
+
+                    val protocol =
+                        response.protocol.toString()
+
+                    runOnUiThread {
+
+                        if (
+                            engine === task &&
+                            !task.isCancelled()
+                        ) {
+
+                            status.text =
+                                "Downloading to private stage"
+
+                            diagnostics.text =
+                                "Host: $host" +
+                                "\\nProtocol: $protocol" +
+                                "\\nExpected bytes: $expected" +
+                                "\\nLearned start: $learned workers" +
+                                "\\nGeneration: ${task.controller.generation}"
+                        }
+                    }
+
+                    stream.channel
+                }
+
+                stageOutput?.close()
+                stageOutput = null
+
+                val transferFinished =
+                    SystemClock.elapsedRealtime()
+
+                if (stageFile.length() != result.bytes) {
+                    error("Staging size mismatch")
+                }
+
+                if (task.isCancelled()) {
+                    error("Cancelled")
+                }
+
+                val metadata = stageResponse
+                    ?: error("Missing response metadata")
+
+                openDestination(metadata, stageSize)
+
+                val publicationOutput = output
+                    ?: error("Cannot open publication stream")"""
+)
+
+start = a.index(
+    """                val stored = contentResolver"""
+)
+
+end = a.index(
+    """                val publish = ContentValues().apply {""",
+    start
+)
+
+a = a[:start] + r'''
+                var actualName = contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+
+                    if (cursor.moveToFirst()) {
+                        cursor.getString(0)
+                    } else {
+                        null
+                    }
+
+                } ?: name
+
+                runOnUiThread {
+
+                    if (
+                        engine === task &&
+                        !task.isCancelled()
+                    ) {
+
+                        verifying = true
+
+                        handler.removeCallbacks(monitor)
+
+                        status.text =
+                            "Verifying and publishing..."
+
+                        engineMode.text =
+                            "Engine: Sequential copy + SHA-256"
+
+                        workers.text =
+                            "Active workers: 0"
+
+                        bar.isIndeterminate = true
+                    }
+                }
+
+                val verificationStart =
+                    SystemClock.elapsedRealtime()
+
+                val integrity =
+                    java.io.FileInputStream(
+                        stageFile
+                    ).use { stagedInput ->
+
+                        FluxGuard.verify(
+                            stagedInput,
+                            actualName,
+                            result.bytes,
+                            expectedHash,
+                            publicationOutput
+                        ) {
+                            task.isCancelled()
+                        }
+                    }
+
+                publicationOutput.flush()
+
+                publicationOutput.channel.force(false)
+
+                publicationOutput.close()
+
+                output = null
+
+                val stored = contentResolver
+                    .openFileDescriptor(uri, "r")
+                    ?.use { it.statSize }
+                    ?: error("Cannot verify publication")
+
+                if (stored != result.bytes) {
+                    error("Published storage size mismatch")
+                }
+
+                val verificationTime =
+                    SystemClock.elapsedRealtime() -
+                    verificationStart
+
+                if (task.isCancelled()) {
+                    error("Cancelled")
+                }
+
+                task.beginPublish()
+
+''' + a[end:]
+
+a = one(
+    a,
+    """                pending = null
+
+                val elapsed =""",
+    """                pending = null
+
+                task.finish()
+
+                val elapsed ="""
+)
+
+a = one(
+    a,
+    """                val duration = String.format(""",
+    """                if (selected == 0) {
+
+                    learning.record(
+                        url.host,
+                        transportMode,
+                        result.workers,
+                        result.bytes,
+                        finalSpeed,
+                        task.retries.get()
+                    )
+                }
+
+                val duration = String.format("""
+)
+
+a = one(
+    a,
+    r'''                        "\nEnd-to-end: " +
+                        rate(finalSpeed)''',
+    r'''                        "\nEnd-to-end: " +
+                        rate(finalSpeed) +
+                        "\nPeak worker target: ${result.workers}" +
+                        "\nRetries: ${task.retries.get()}" +
+                        "\nLive tail splits: ${task.tailSplits.get()}" +
+                        "\nLearned start: $learned" +
+                        "\nGeneration: ${task.controller.generation}" +
+                        "\nStaging transfer: " +
+                        (transferFinished - stageStart) +
+                        " ms" +
+                        "\nPublication copy + SHA-256: " +
+                        verificationTime + " ms" +
+                        "\nTotal duration: $duration s" +
+                        "\n" + networkStats.report()'''
+)
+
+a = one(
+    a,
+    """            } finally {
+
+                runOnUiThread {
+
+                    handler.removeCallbacks(monitor)""",
+    """            } finally {
+
+                runCatching {
+                    stageOutput?.close()
+                }
+
+                runCatching {
+                    stage?.delete()
+                }
+
+                runOnUiThread {
+
+                    handler.removeCallbacks(monitor)"""
+)
+
+a = one(
+    a,
+    """            engineMode.text = "Engine: " + task.mode""",
+    """            engineMode.text =
+                "Engine: " + task.mode +
+                " | Splits: " +
+                task.tailSplits.get()"""
+)
+
+a = one(
+    a,
+    """        cancel.setOnClickListener {
+
+            engine?.cancel()
+
+            cancel.isEnabled = false
+
+            status.text = "Cancelling..."
+        }""",
+    """        cancel.setOnClickListener {
+
+            val current = engine
+
+            current?.cancel()
+
+            cancel.isEnabled = false
+
+            status.text = if (
+                current?.isCancelled() == true
+            ) {
+                "Cancelling..."
+            } else {
+                "Finalizing publication..."
+            }
+        }"""
+)
+
+a = a.replace(
+    "Workers used: ${result.workers}",
+    "Peak target: ${result.workers}"
+)
+
+a = a.replace(
+    "Performance — 8 workers",
+    "Performance — up to 8 workers"
+)
+
+a = a.replace(
+    "Maximum — 16 workers",
+    "Maximum — up to 16 workers"
+)
+
+activity.write_text(a)
+
+print("Android V0.4 integration complete")
+PY
+
+cat > "$TEST/FluxCoreTest.kt" <<'EOF'
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.util.concurrent.CancellationException
+
+class FluxCoreTest {
+
+    @Test
+    fun controllerIdsAreUnique() {
+
+        val first = FluxController()
+        val second = FluxController()
+
+        assertTrue(
+            second.generation > first.generation
+        )
+    }
+
+    @Test
+    fun repeatedCancellationIsSafe() {
+
+        val controller = FluxController()
+
+        assertTrue(controller.cancel())
+        assertFalse(controller.cancel())
+        assertTrue(controller.cancelled())
+    }
+
+    @Test(expected = CancellationException::class)
+    fun cancelledGenerationCannotPublish() {
+
+        val controller = FluxController()
+
+        controller.cancel()
+
+        controller.beginPublish()
+    }
+
+    @Test
+    fun publicationCannotBeCancelledHalfway() {
+
+        val controller = FluxController()
+
+        controller.beginPublish()
+
+        assertFalse(controller.cancel())
+
+        controller.finish()
+    }
+
+    @Test
+    fun retryAfterSeconds() {
+
+        assertEquals(
+            5000L,
+            FluxRetry.delay("5", 0)
+        )
+    }
+
+    @Test
+    fun retryAfterZero() {
+
+        assertEquals(
+            0L,
+            FluxRetry.delay("0", 0)
+        )
+    }
+
+    @Test
+    fun retryAfterHttpDate() {
+
+        val value = FluxRetry.delay(
+            "Thu, 01 Jan 1970 00:00:10 GMT",
+            0,
+            0L
+        )
+
+        assertEquals(10000L, value)
+    }
+
+    @Test(expected = IOException::class)
+    fun excessiveRetryDelayStopsTransfer() {
+
+        FluxRetry.delay("900", 0)
+    }
+
+    @Test
+    fun bufferPoolReturnsCorrectSize() {
+
+        val buffer = FluxBuffers.acquire()
+
+        assertEquals(131072, buffer.size)
+
+        FluxBuffers.release(buffer)
+    }
+
+    @Test
+    fun legalLiveSplitHasNoOverlap() {
+
+        val scheduler = FluxScheduler(
+            0L,
+            12L * 1024 * 1024,
+            4,
+            4,
+            false
+        )
+
+        val a = scheduler.acquire(0)!!
+        val b = scheduler.acquire(1)!!
+        val c = scheduler.acquire(2)!!
+        val d = scheduler.acquire(3)!!
+
+        val end = d.end
+
+        scheduler.reserve(
+            d,
+            d.remaining.toInt()
+        )
+
+        scheduler.complete(d)
+
+        val tail = scheduler.acquire(3)
+
+        assertNotNull(tail)
+
+        val ranges = listOf(
+            a.cursor to a.end,
+            b.cursor to b.end,
+            c.cursor to c.end,
+            tail!!.cursor to tail.end
+        ).sortedBy { it.first }
+
+        ranges.zipWithNext().forEach {
+
+            assertEquals(
+                it.first.second,
+                it.second.first
+            )
+        }
+
+        assertEquals(
+            0L,
+            ranges.first().first
+        )
+
+        assertEquals(
+            9L * 1024 * 1024,
+            ranges.last().second
+        )
+
+        assertEquals(
+            12L * 1024 * 1024,
+            end
+        )
+
+        assertEquals(
+            1,
+            scheduler.splits.get()
+        )
+
+        scheduler.stop()
+    }
+
+    @Test
+    fun reservationCannotExceedRange() {
+
+        val scheduler = FluxScheduler(
+            0L,
+            1000L,
+            1,
+            1,
+            false
+        )
+
+        val lease = scheduler.acquire(0)!!
+
+        val result = scheduler.reserve(
+            lease,
+            5000
+        )
+
+        assertEquals(1000, result.second)
+        assertEquals(1000L, lease.cursor)
+
+        scheduler.complete(lease)
+
+        assertTrue(
+            scheduler.acquire(0) == null
+        )
+    }
+
+    @Test(expected = CancellationException::class)
+    fun staleLeaseCannotWrite() {
+
+        val scheduler = FluxScheduler(
+            0L,
+            1024L,
+            1,
+            1,
+            false
+        )
+
+        val lease = scheduler.acquire(0)!!
+
+        scheduler.stop()
+
+        scheduler.reserve(lease, 10)
+    }
+
+    @Test
+    fun stagingCopyMatchesOriginal() {
+
+        val bytes = ByteArray(
+            1048576 + 329
+        ) { index ->
+            (index % 251).toByte()
+        }
+
+        val destination = ByteArrayOutputStream()
+
+        val result = FluxGuard.verify(
+            ByteArrayInputStream(bytes),
+            "fixture.bin",
+            bytes.size.toLong(),
+            "",
+            destination
+        ) { false }
+
+        assertEquals(
+            bytes.size.toLong(),
+            result.bytes
+        )
+
+        org.junit.Assert.assertArrayEquals(
+            bytes,
+            destination.toByteArray()
+        )
+
+        assertEquals(
+            64,
+            result.sha256.length
+        )
+    }
+}
+EOF
+
+# Ensure old worker-count tests do not depend on
+# HTTP request count for dynamically segmented downloads.
+
+python3 <<'PY'
+from pathlib import Path
+
+p = Path(
+    "app/src/test/java/com/flux/engine/FluxEngineTest.kt"
+)
+
+s = p.read_text()
+
+old = """                assertEquals(
+                    result.workers,
+                    segmentRequests.get()
+                )"""
+
+new = """                assertTrue(
+                    segmentRequests.get() >= result.workers
+                )"""
+
+if old not in s:
+    raise RuntimeError(
+        "Original engine request-count test missing"
+    )
+
+s = s.replace(old, new, 1)
+
+p.write_text(s)
+PY
+
+test -s "$SRC/FluxCore.kt"
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/FluxLearning.kt"
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/MainActivity.kt"
+test -s "$TEST/FluxCoreTest.kt"
+
+grep -Fq "versionName '0.4.0'" app/build.gradle
+
+grep -Fq \
+    "applicationId 'com.flux.engine.performance'" \
+    app/build.gradle
+
+grep -Fq \
+    "FluxScheduler" \
+    "$SRC/FluxEngine.kt"
+
+grep -Fq \
+    "HTTP_1_1" \
+    "$SRC/MainActivity.kt"
+
+grep -Fq \
+    "task.beginPublish()" \
+    "$SRC/MainActivity.kt"
+
+grep -Fq \
+    "transfer-stage" \
+    "$SRC/MainActivity.kt"
+
+echo "========================================"
+echo "FLUX PERFORMANCE CORE V0.4"
+echo "Adaptive scheduler generated"
+echo "Live tail splitting generated"
+echo "Transport selector generated"
+echo "Private staging generated"
+echo "SHA-256 publication copy generated"
+echo "Per-host learning generated"
+echo "Automated tests generated"
+echo "Awaiting compilation and test execution"
+echo "========================================"
+
+find app/src -type f
