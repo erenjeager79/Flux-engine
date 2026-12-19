@@ -6737,3 +6737,1680 @@ echo "Awaiting compilation and test execution"
 echo "========================================"
 
 find app/src -type f
+# ============================================================
+# FLUX ENGINE V0.5 - INTELLIGENT TRANSPORT
+# ============================================================
+
+set -euo pipefail
+
+echo "Applying FLUX V0.5 Intelligent Acceleration"
+
+SRC="app/src/main/java/com/flux/engine"
+TEST="app/src/test/java/com/flux/engine"
+
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/FluxCore.kt"
+test -s "$SRC/FluxLearning.kt"
+test -s "$SRC/MainActivity.kt"
+
+sed -i \
+    -e 's/versionCode 5$/versionCode 6/' \
+    -e "s/versionName '0.4.0'/versionName '0.5.0'/" \
+    -e "s/applicationId 'com.flux.engine.performance'/applicationId 'com.flux.engine.intelligent'/" \
+    app/build.gradle
+
+sed -i \
+    's/android:label="FLUX Performance"/android:label="FLUX Intelligent"/' \
+    app/src/main/AndroidManifest.xml
+
+sed -i \
+    '/<uses-permission android:name="android.permission.INTERNET"\/>/a\    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>' \
+    app/src/main/AndroidManifest.xml
+
+cat > "$SRC/FluxIntelligence.kt" <<'EOF'
+package com.flux.engine
+
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ConcurrentHashMap
+import okhttp3.Call
+
+data class FluxDecision(
+    val transport: Int,
+    val workers: Int,
+    val reason: String,
+    val confidence: Int
+)
+
+data class FluxProfile(
+    val transport: Int,
+    val workers: Int,
+    val speed: Double,
+    val samples: Int,
+    val failures: Int,
+    val retries: Double
+)
+
+object FluxPolicy {
+
+    fun score(profile: FluxProfile): Double {
+
+        if (
+            profile.speed <= 0.0 ||
+            profile.samples <= 0
+        ) {
+            return 0.0
+        }
+
+        val success =
+            (profile.samples + 2.0) /
+            (profile.samples + profile.failures + 2.0)
+
+        val retryPenalty =
+            1.0 / (1.0 + profile.retries * 0.12)
+
+        val confidence =
+            0.75 + 0.25 *
+            (profile.samples / 5.0)
+                .coerceAtMost(1.0)
+
+        return profile.speed *
+            success *
+            retryPenalty *
+            confidence
+    }
+
+    fun choose(
+        profiles: List<FluxProfile>,
+        requestedTransport: Int,
+        requestedWorkers: Int
+    ): FluxDecision {
+
+        val allowed = profiles.filter {
+
+            val transportAllowed =
+                requestedTransport == 0 ||
+                requestedTransport == it.transport
+
+            val workersAllowed =
+                requestedWorkers == 0 ||
+                requestedWorkers == it.workers
+
+            transportAllowed &&
+                workersAllowed &&
+                it.samples >= 2 &&
+                it.speed > 0.0
+        }
+
+        val selected =
+            allowed.maxByOrNull { score(it) }
+
+        if (selected != null) {
+
+            val confidence =
+                (
+                    selected.samples * 100.0 /
+                    (
+                        selected.samples +
+                        selected.failures + 3
+                    )
+                ).toInt().coerceIn(0, 100)
+
+            return FluxDecision(
+                selected.transport,
+                if (requestedWorkers == 0) {
+                    selected.workers.coerceIn(1, 8)
+                } else {
+                    requestedWorkers
+                },
+                "Measured host performance",
+                confidence
+            )
+        }
+
+        val transport = when (requestedTransport) {
+            1 -> 1
+            2 -> 2
+            else -> 1
+        }
+
+        val workers = if (requestedWorkers == 0) {
+            4
+        } else {
+            requestedWorkers
+        }
+
+        return FluxDecision(
+            transport,
+            workers,
+            if (requestedTransport == 0) {
+                "Cold start: HTTP/1.1 Balanced"
+            } else {
+                "Manual transport selection"
+            },
+            0
+        )
+    }
+}
+
+class FluxMetrics {
+
+    private val started = System.nanoTime()
+
+    val rangeRequests = AtomicInteger(0)
+    val stalls = AtomicInteger(0)
+    val rescued = AtomicInteger(0)
+
+    val payloadBytes = AtomicLong(0L)
+
+    val longestStall = AtomicLong(0L)
+
+    private val half = AtomicLong(-1)
+    private val eightyFive = AtomicLong(-1)
+    private val ninetyFive = AtomicLong(-1)
+
+    private val actualPeak = AtomicInteger(0)
+
+    fun elapsed(): Long {
+        return (System.nanoTime() - started) /
+            1_000_000L
+    }
+
+    fun observeWorkers(count: Int) {
+
+        while (true) {
+
+            val old = actualPeak.get()
+
+            if (old >= count) return
+
+            if (
+                actualPeak.compareAndSet(old, count)
+            ) return
+        }
+    }
+
+    fun progress(done: Long, total: Long) {
+
+        if (total <= 0) return
+
+        val fraction =
+            done.toDouble() / total.toDouble()
+
+        val now = elapsed()
+
+        if (fraction >= 0.50) {
+            half.compareAndSet(-1, now)
+        }
+
+        if (fraction >= 0.85) {
+            eightyFive.compareAndSet(-1, now)
+        }
+
+        if (fraction >= 0.95) {
+            ninetyFive.compareAndSet(-1, now)
+        }
+    }
+
+    fun recordStall(duration: Long) {
+
+        stalls.incrementAndGet()
+
+        while (true) {
+
+            val old = longestStall.get()
+
+            if (old >= duration) return
+
+            if (
+                longestStall.compareAndSet(
+                    old,
+                    duration
+                )
+            ) return
+        }
+    }
+
+    private fun duration(value: Long): String {
+
+        return if (value < 0L) {
+            "--"
+        } else {
+            "$value ms"
+        }
+    }
+
+    fun report(
+        usefulBytes: Long,
+        transferMs: Long
+    ): String {
+
+        val p85 = eightyFive.get()
+        val p95 = ninetyFive.get()
+
+        val final15 = if (p85 >= 0) {
+            (transferMs - p85).coerceAtLeast(0)
+        } else {
+            -1
+        }
+
+        val final5 = if (p95 >= 0) {
+            (transferMs - p95).coerceAtLeast(0)
+        } else {
+            -1
+        }
+
+        val extra =
+            (payloadBytes.get() - usefulBytes)
+                .coerceAtLeast(0L)
+
+        return "Peak active calls: ${actualPeak.get()}" +
+            "\nRange requests: ${rangeRequests.get()}" +
+            "\nPayload bytes read: ${payloadBytes.get()}" +
+            "\nExcess payload read: $extra" +
+            "\n50% reached: ${duration(half.get())}" +
+            "\n85% reached: ${duration(p85)}" +
+            "\n95% reached: ${duration(p95)}" +
+            "\nFinal 15%: ${duration(final15)}" +
+            "\nFinal 5%: ${duration(final5)}" +
+            "\nDetected stalls: ${stalls.get()}" +
+            "\nLongest stall: ${longestStall.get()} ms" +
+            "\nWatchdog cancellations: ${rescued.get()}"
+    }
+}
+
+class FluxWatchdog(
+    private val metrics: FluxMetrics
+) {
+
+    private class Entry(
+        val call: Call
+    ) {
+        @Volatile
+        var lastProgress = System.nanoTime()
+
+        @Volatile
+        var closed = false
+
+        @Volatile
+        var cancelled = false
+    }
+
+    private val entries =
+        ConcurrentHashMap<Call, Entry>()
+
+    fun register(call: Call) {
+        entries[call] = Entry(call)
+    }
+
+    fun progress(call: Call) {
+
+        val entry = entries[call] ?: return
+
+        synchronized(entry) {
+
+            if (!entry.closed) {
+                entry.lastProgress = System.nanoTime()
+            }
+        }
+    }
+
+    fun remove(call: Call) {
+
+        val entry = entries.remove(call) ?: return
+
+        synchronized(entry) {
+            entry.closed = true
+        }
+    }
+
+    fun inspect(
+        done: Long,
+        total: Long
+    ) {
+
+        val now = System.nanoTime()
+
+        val peersMoving = entries.values.any {
+            !it.closed &&
+                !it.cancelled &&
+                now - it.lastProgress <
+                1_500_000_000L
+        }
+
+        val tail =
+            total > 0 &&
+            done.toDouble() / total >= 0.85
+
+        val threshold = when {
+            tail && peersMoving -> 6000L
+            tail -> 10000L
+            peersMoving -> 9000L
+            else -> 18000L
+        }
+
+        for (entry in entries.values) {
+
+            synchronized(entry) {
+
+                val age = (
+                    now - entry.lastProgress
+                ) / 1_000_000L
+
+                if (
+                    !entry.closed &&
+                    !entry.cancelled &&
+                    age >= threshold
+                ) {
+
+                    entry.cancelled = true
+
+                    metrics.recordStall(age)
+
+                    metrics.rescued.incrementAndGet()
+
+                    entry.call.cancel()
+                }
+            }
+        }
+    }
+}
+EOF
+
+cat > "$SRC/FluxLearning.kt" <<'EOF'
+package com.flux.engine
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import java.security.MessageDigest
+
+class FluxLearning(
+    private val context: Context
+) {
+
+    private val preferences =
+        context.getSharedPreferences(
+            "flux_intelligence_v5",
+            Context.MODE_PRIVATE
+        )
+
+    private val lifetime =
+        7L * 24 * 60 * 60 * 1000
+
+    fun network(): String {
+
+        return runCatching {
+
+            val manager =
+                context.getSystemService(
+                    Context.CONNECTIVITY_SERVICE
+                ) as ConnectivityManager
+
+            val active = manager.activeNetwork
+
+            val caps =
+                manager.getNetworkCapabilities(active)
+
+            when {
+
+                caps == null -> "unknown"
+
+                caps.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN
+                ) -> "vpn"
+
+                caps.hasTransport(
+                    NetworkCapabilities.TRANSPORT_WIFI
+                ) -> "wifi"
+
+                caps.hasTransport(
+                    NetworkCapabilities.TRANSPORT_CELLULAR
+                ) -> "mobile"
+
+                caps.hasTransport(
+                    NetworkCapabilities.TRANSPORT_ETHERNET
+                ) -> "ethernet"
+
+                else -> "other"
+            }
+
+        }.getOrDefault("unknown")
+    }
+
+    private fun prefix(
+        host: String,
+        network: String,
+        transport: Int,
+        workers: Int
+    ): String {
+
+        val value =
+            "$host|$network|$transport|$workers"
+
+        return MessageDigest
+            .getInstance("SHA-256")
+            .digest(value.toByteArray())
+            .joinToString("") {
+                "%02x".format(it.toInt() and 255)
+            }
+    }
+
+    private fun read(
+        host: String,
+        network: String,
+        transport: Int,
+        workers: Int
+    ): FluxProfile {
+
+        val p = prefix(
+            host,
+            network,
+            transport,
+            workers
+        )
+
+        val timestamp =
+            preferences.getLong("$p.time", 0L)
+
+        if (
+            timestamp <= 0L ||
+            System.currentTimeMillis() - timestamp >
+            lifetime
+        ) {
+            return FluxProfile(
+                transport,
+                workers,
+                0.0,
+                0,
+                0,
+                0.0
+            )
+        }
+
+        return FluxProfile(
+            transport,
+            workers,
+            preferences.getFloat(
+                "$p.speed",
+                0f
+            ).toDouble(),
+            preferences.getInt("$p.count", 0),
+            preferences.getInt("$p.fail", 0),
+            preferences.getFloat(
+                "$p.retry",
+                0f
+            ).toDouble()
+        )
+    }
+
+    fun decide(
+        host: String,
+        network: String,
+        requestedTransport: Int,
+        requestedWorkers: Int
+    ): FluxDecision {
+
+        val profiles = mutableListOf<FluxProfile>()
+
+        for (transport in listOf(1, 2)) {
+
+            for (workers in 1..16) {
+
+                // Auto is limited to eight workers.
+                if (
+                    requestedWorkers == 0 &&
+                    workers > 8
+                ) continue
+
+                profiles.add(
+                    read(
+                        host,
+                        network,
+                        transport,
+                        workers
+                    )
+                )
+            }
+        }
+
+        return FluxPolicy.choose(
+            profiles,
+            requestedTransport,
+            requestedWorkers
+        )
+    }
+
+    @Synchronized
+    fun record(
+        host: String,
+        network: String,
+        transport: Int,
+        workers: Int,
+        bytes: Long,
+        speed: Double,
+        retries: Int
+    ) {
+
+        if (
+            bytes < 8_000_000L ||
+            workers !in 1..16 ||
+            speed <= 0.0
+        ) return
+
+        if (network != network()) return
+
+        val old = read(
+            host,
+            network,
+            transport,
+            workers
+        )
+
+        val key = prefix(
+            host,
+            network,
+            transport,
+            workers
+        )
+
+        val alpha = when {
+            old.samples == 0 -> 1.0
+            old.samples < 4 -> 0.40
+            else -> 0.22
+        }
+
+        val average =
+            old.speed * (1.0 - alpha) +
+            speed * alpha
+
+        val retryAverage =
+            old.retries * (1.0 - alpha) +
+            retries * alpha
+
+        preferences.edit()
+            .putFloat(
+                "$key.speed",
+                average.toFloat()
+            )
+            .putFloat(
+                "$key.retry",
+                retryAverage.toFloat()
+            )
+            .putInt(
+                "$key.count",
+                (old.samples + 1)
+                    .coerceAtMost(100)
+            )
+            .putInt(
+                "$key.fail",
+                (old.failures - 1)
+                    .coerceAtLeast(0)
+            )
+            .putLong(
+                "$key.time",
+                System.currentTimeMillis()
+            )
+            .apply()
+    }
+
+    @Synchronized
+    fun failure(
+        host: String,
+        network: String,
+        transport: Int,
+        workers: Int
+    ) {
+
+        if (workers !in 1..16) return
+
+        val old = read(
+            host,
+            network,
+            transport,
+            workers
+        )
+
+        val key = prefix(
+            host,
+            network,
+            transport,
+            workers
+        )
+
+        preferences.edit()
+            .putInt(
+                "$key.fail",
+                (old.failures + 1)
+                    .coerceAtMost(20)
+            )
+            .putLong(
+                "$key.time",
+                System.currentTimeMillis()
+            )
+            .apply()
+    }
+
+    fun clear() {
+        preferences.edit().clear().apply()
+    }
+}
+EOF
+
+echo "V0.5 intelligence generated"
+# ============================================================
+# FLUX V0.5 - ADAPTIVE V2 AND FINISHER
+# ============================================================
+
+python3 <<'PY'
+from pathlib import Path
+
+root = Path("app/src/main/java/com/flux/engine")
+
+core = root / "FluxCore.kt"
+engine = root / "FluxEngine.kt"
+
+c = core.read_text()
+e = engine.read_text()
+
+def one(text, old, new):
+
+    count = text.count(old)
+
+    if count != 1:
+        raise RuntimeError(
+            "V0.5 patch mismatch: " +
+            repr(old[:100]) +
+            " matches=" + str(count)
+        )
+
+    return text.replace(old, new, 1)
+
+c = one(
+    c,
+    """    private var smoothed = 0.0""",
+    """    private var smoothed = 0.0
+
+    private var baseline = 0.0
+
+    private var trialWorkers = 0
+
+    private var cooldownUntil = 0L
+
+    private var stableWindows = 0
+
+    private var rollbackCount = 0"""
+)
+
+c = one(
+    c,
+    """        endExclusive - start >= 128L * 1024 * 1024 ->
+            4L * 1024 * 1024
+
+        else -> 2L * 1024 * 1024""",
+    """        endExclusive - start >= 512L * 1024 * 1024 ->
+            8L * 1024 * 1024
+
+        endExclusive - start >= 64L * 1024 * 1024 ->
+            4L * 1024 * 1024
+
+        else -> 3L * 1024 * 1024"""
+)
+
+c = one(
+    c,
+    """    fun peakTarget(): Int =
+        synchronized(gate) { peak }""",
+    """    fun peakTarget(): Int =
+        synchronized(gate) { peak }
+
+    fun rollbacks(): Int =
+        synchronized(gate) { rollbackCount }
+
+    fun currentChunk(): Long =
+        synchronized(gate) { chunk }
+
+    fun individualFailure() {
+
+        synchronized(gate) {
+
+            val now = System.nanoTime()
+
+            if (
+                adaptive &&
+                target > 2 &&
+                now >= cooldownUntil
+            ) {
+
+                target--
+
+                trialWorkers = 0
+
+                cooldownUntil =
+                    now + 6_000_000_000L
+            }
+
+            gate.notifyAll()
+        }
+    }"""
+)
+
+c = one(
+    c,
+    """                            it.remaining >=
+                                2L * 1024 * 1024 &&
+                            it.attempts == 0""",
+    """                            val estimatedRemaining =
+                                active.values.sumOf { a ->
+                                    a.remaining
+                                }
+
+                            val tail =
+                                estimatedRemaining <=
+                                endExclusive * 0.15
+
+                            val threshold = if (tail) {
+                                768L * 1024
+                            } else {
+                                2L * 1024 * 1024
+                            }
+
+                            it.remaining >= threshold &&
+                                it.attempts == 0"""
+)
+
+start = c.index(
+    "            if (elapsed < 2_000_000_000L) return"
+)
+
+end = c.index(
+    "            gate.notifyAll()",
+    start
+)
+
+c = c[:start] + r'''
+            if (elapsed < 3_000_000_000L) return
+
+            val rate =
+                (totalBytes - lastBytes)
+                    .coerceAtLeast(0L) *
+                    1_000_000_000.0 / elapsed
+
+            lastBytes = totalBytes
+            lastTune = now
+
+            if (rate <= 0.0) return
+
+            smoothed = if (smoothed <= 0.0) {
+                rate
+            } else {
+                smoothed * 0.65 + rate * 0.35
+            }
+
+            val fraction =
+                totalBytes.toDouble() / endExclusive
+
+            if (fraction >= 0.80) {
+
+                chunk = 2L * 1024 * 1024
+
+                trialWorkers = 0
+
+                previousRate = smoothed
+
+                gate.notifyAll()
+
+                return
+            }
+
+            if (fraction >= 0.65) {
+
+                chunk = 3L * 1024 * 1024
+
+            } else if (
+                endExclusive >= 128L * 1024 * 1024
+            ) {
+
+                chunk = when {
+
+                    smoothed >= 12_000_000.0 ->
+                        8L * 1024 * 1024
+
+                    smoothed >= 6_000_000.0 ->
+                        6L * 1024 * 1024
+
+                    else ->
+                        4L * 1024 * 1024
+                }
+
+            } else {
+
+                chunk = 3L * 1024 * 1024
+            }
+
+            if (trialWorkers > 0) {
+
+                if (rate < baseline * 1.06) {
+
+                    target = trialWorkers
+
+                    rollbackCount++
+
+                    cooldownUntil =
+                        now + 12_000_000_000L
+
+                } else {
+
+                    cooldownUntil =
+                        now + 6_000_000_000L
+                }
+
+                trialWorkers = 0
+                stableWindows = 0
+
+            } else if (
+                previousRate > 0.0 &&
+                now >= cooldownUntil
+            ) {
+
+                val ratio = rate / previousRate
+
+                if (ratio in 0.85..1.15) {
+                    stableWindows++
+                } else {
+                    stableWindows = 0
+                }
+
+                if (
+                    stableWindows >= 2 &&
+                    target < maximum &&
+                    cursor < endExclusive &&
+                    fraction < 0.60
+                ) {
+
+                    baseline = smoothed
+
+                    trialWorkers = target
+
+                    target++
+
+                    peak = maxOf(peak, target)
+
+                    stableWindows = 0
+
+                } else if (
+                    ratio < 0.60 &&
+                    target > 2
+                ) {
+
+                    target--
+
+                    cooldownUntil =
+                        now + 8_000_000_000L
+
+                    stableWindows = 0
+                }
+            }
+
+            previousRate = smoothed
+
+''' + c[end:]
+
+core.write_text(c)
+
+e = one(
+    e,
+    """    val controller = FluxController()""",
+    """    val controller = FluxController()
+
+    val metrics = FluxMetrics()
+
+    private val watchdog = FluxWatchdog(metrics)
+
+    private val workerCall =
+        ThreadLocal<Call>()
+
+    @Volatile
+    var rollbacks = 0
+        private set
+
+    @Volatile
+    var finalTarget = 1
+        private set
+
+    @Volatile
+    var finalChunk = 0L
+        private set"""
+)
+
+e = one(
+    e,
+    """        activeWorkers.incrementAndGet()
+
+        try {
+            return call.execute().use { response ->""",
+    """        val active = activeWorkers.incrementAndGet()
+
+        metrics.observeWorkers(active)
+
+        val rangeRequest =
+            request.header("Range") != null
+
+        val parallelRequest =
+            request.header("If-Range") != null
+
+        if (rangeRequest) {
+            metrics.rangeRequests.incrementAndGet()
+        }
+
+        if (parallelRequest) {
+            workerCall.set(call)
+            watchdog.register(call)
+        }
+
+        try {
+            return call.execute().use { response ->"""
+)
+
+e = one(
+    e,
+    """            activeWorkers.decrementAndGet()
+
+            synchronized(lock)""",
+    """            if (parallelRequest) {
+
+                watchdog.remove(call)
+
+                workerCall.remove()
+            }
+
+            activeWorkers.decrementAndGet()
+
+            synchronized(lock)"""
+)
+
+e = one(
+    e,
+    """                downloaded.addAndGet(count.toLong())
+
+                onProgress?.invoke(received)""",
+    """                metrics.payloadBytes.addAndGet(
+                    count.toLong()
+                )
+
+                val successful =
+                    downloaded.addAndGet(count.toLong())
+
+                metrics.progress(successful, total)
+
+                onProgress?.invoke(received)"""
+)
+
+e = one(
+    e,
+    """                    val reservation =
+                        schedule.reserve(lease, count)""",
+    """                    metrics.payloadBytes.addAndGet(
+                        count.toLong()
+                    )
+
+                    workerCall.get()?.let {
+                        watchdog.progress(it)
+                    }
+
+                    val reservation =
+                        schedule.reserve(lease, count)"""
+)
+
+e = one(
+    e,
+    """                    schedule.committed(
+                        lease,
+                        amount,
+                        successful
+                    )""",
+    """                    metrics.progress(
+                        successful,
+                        size
+                    )
+
+                    schedule.committed(
+                        lease,
+                        amount,
+                        successful
+                    )"""
+)
+
+e = one(
+    e,
+    """        val futures =
+            mutableListOf<java.util.concurrent.Future<Unit>>()""",
+    """        val futures =
+            mutableListOf<java.util.concurrent.Future<Unit>>()
+
+        val monitor =
+            Executors.newSingleThreadScheduledExecutor()
+
+        monitor.scheduleWithFixedDelay(
+            {
+                if (!isCancelled()) {
+
+                    watchdog.inspect(
+                        downloaded.get(),
+                        size
+                    )
+                }
+            },
+            500L,
+            500L,
+            TimeUnit.MILLISECONDS
+        )"""
+)
+
+e = one(
+    e,
+    """                                    schedule.backoff(delay)""",
+    """                                    if (
+                                        e is FluxHttpException &&
+                                        (
+                                            e.status == 429 ||
+                                            e.status == 503 ||
+                                            e.retryAfter != null
+                                        )
+                                    ) {
+
+                                        schedule.backoff(delay)
+
+                                    } else {
+
+                                        schedule.individualFailure()
+
+                                        waitRetry(delay)
+                                    }"""
+)
+
+e = one(
+    e,
+    """            tailSplits.set(schedule.splits.get())
+
+            return schedule.peakTarget()""",
+    """            tailSplits.set(schedule.splits.get())
+
+            rollbacks = schedule.rollbacks()
+
+            finalTarget = schedule.workerTarget()
+
+            finalChunk = schedule.currentChunk()
+
+            return schedule.peakTarget()"""
+)
+
+e = one(
+    e,
+    """            schedule.stop()
+
+            stopGroup()
+
+            pool.shutdown()""",
+    """            monitor.shutdownNow()
+
+            schedule.stop()
+
+            stopGroup()
+
+            pool.shutdown()"""
+)
+
+e = one(
+    e,
+    """                    size < 16_000_000L -> 4L
+                    isH2 -> 6L
+                    else -> 8L""",
+    """                    size < 16_000_000L -> 4L
+                    isH2 -> 4L
+                    size < 64_000_000L -> 4L
+                    else -> 8L"""
+)
+
+e = one(
+    e,
+    """        if (requestedWorkers == 1) {""",
+    """        if (
+            requestedWorkers == 1 ||
+            (
+                requestedWorkers == 0 &&
+                learnedWorkers == 1
+            )
+        ) {"""
+)
+
+engine.write_text(e)
+
+print("V0.5 adaptive scheduler integrated")
+print("V0.5 isolated recovery integrated")
+print("V0.5 watchdog integrated")
+PY
+
+echo "V0.5 adaptive transfer engine generated"
+# ============================================================
+# FLUX V0.5 - UI, DIAGNOSTICS AND TESTS
+# ============================================================
+
+python3 <<'PY'
+from pathlib import Path
+
+root = Path("app/src/main/java/com/flux/engine")
+
+activity = root / "MainActivity.kt"
+
+a = activity.read_text()
+
+def one(text, old, new):
+
+    count = text.count(old)
+
+    if count != 1:
+        raise RuntimeError(
+            "V0.5 Activity patch mismatch: " +
+            repr(old[:100]) +
+            " matches=" + str(count)
+        )
+
+    return text.replace(old, new, 1)
+
+a = one(
+    a,
+    "PERFORMANCE CORE  •  V0.4.0",
+    "INTELLIGENT CORE  •  V0.5.0"
+)
+
+a = one(
+    a,
+    '"Auto — adaptive workers"',
+    '"Intelligent Auto — learned workers"'
+)
+
+a = one(
+    a,
+    '''                "Auto — HTTP/2 or HTTP/1.1",
+                "HTTP/1.1 — Multi-socket pool"''',
+    '''                "Intelligent Auto — learned transport",
+                "HTTP/1.1 — Multi-socket pool",
+                "Negotiated — HTTP/2 preferred"'''
+)
+
+start = a.index(
+    """        val transportMode ="""
+)
+
+end = a.index(
+    """        engine = task""",
+    start
+)
+
+a = a[:start] + r'''
+        val requestedTransport =
+            transport.selectedItemPosition
+                .coerceAtLeast(0)
+
+        val networkType = learning.network()
+
+        val decision = learning.decide(
+            url.host,
+            networkType,
+            requestedTransport,
+            selected
+        )
+
+        val transportMode = decision.transport
+
+        val learned = decision.workers
+
+        val networkStats = FluxTransportStats()
+
+        val selectedClient = when (transportMode) {
+            1 -> h1Client
+            else -> client
+        }
+
+        val transferClient =
+            selectedClient.newBuilder()
+                .eventListener(networkStats)
+                .build()
+
+        val task = FluxEngine(
+            transferClient,
+            learned
+        )
+
+        val selectedProtocol =
+            if (transportMode == 1) {
+                "HTTP/1.1 multi-socket"
+            } else {
+                "Negotiated HTTP/2 preferred"
+            }
+
+''' + a[end:]
+
+a = one(
+    a,
+    '''        diagnostics.text = "Diagnostics: Connecting"''',
+    r'''        diagnostics.text =
+            "Transport: $selectedProtocol" +
+            "\nNetwork: $networkType" +
+            "\nSelection: ${decision.reason}" +
+            "\nConfidence: ${decision.confidence}%" +
+            "\nInitial workers: $learned"'''
+)
+
+a = one(
+    a,
+    '''                if (selected == 0) {
+
+                    learning.record(
+                        url.host,
+                        transportMode,
+                        result.workers,
+                        result.bytes,
+                        finalSpeed,
+                        task.retries.get()
+                    )
+                }''',
+    '''                val recordedWorkers =
+                    if (result.workers == 1) {
+                        1
+                    } else if (selected == 0) {
+                        minOf(
+                            learned,
+                            result.workers
+                        )
+                    } else {
+                        result.workers
+                    }
+
+                runCatching {
+
+                    learning.record(
+                        url.host,
+                        networkType,
+                        transportMode,
+                        recordedWorkers,
+                        result.bytes,
+                        finalSpeed,
+                        task.retries.get()
+                    )
+                }'''
+)
+
+a = one(
+    a,
+    r'''                        "\n" + networkStats.report()''',
+    r'''                        "\n" + networkStats.report() +
+                        "\nSelected transport: $selectedProtocol" +
+                        "\nNetwork category: $networkType" +
+                        "\nDecision: ${decision.reason}" +
+                        "\nConfidence: ${decision.confidence}%" +
+                        "\nRecorded worker mode: $recordedWorkers" +
+                        "\nFinal target: ${task.finalTarget}" +
+                        "\nScaling rollbacks: ${task.rollbacks}" +
+                        "\nFinal chunk bytes: ${task.finalChunk}" +
+                        "\n" +
+                        task.metrics.report(
+                            result.bytes,
+                            transferFinished - stageStart
+                        )'''
+)
+
+a = one(
+    a,
+    '''                val cleanupFailed = runCatching {''',
+    '''                if (
+                    !task.isCancelled() &&
+                    (
+                        e is java.net.SocketTimeoutException ||
+                        e is java.net.SocketException ||
+                        e is java.io.EOFException
+                    )
+                ) {
+
+                    runCatching {
+
+                        learning.failure(
+                            url.host,
+                            networkType,
+                            transportMode,
+                            learned
+                        )
+                    }
+                }
+
+                val cleanupFailed = runCatching {'''
+)
+
+a = one(
+    a,
+    r'''                        "\nRetries: " +
+                        task.retries.get() +
+                        "\nMode: " +
+                        task.mode''',
+    r'''                        "\nRetries: " +
+                        task.retries.get() +
+                        "\nMode: " +
+                        task.mode +
+                        "\nSelected: $selectedProtocol" +
+                        "\nNetwork: $networkType" +
+                        "\nStalls: ${task.metrics.stalls.get()}" +
+                        "\nWatchdog cancellations: " +
+                        task.metrics.rescued.get() +
+                        "\nRange requests: " +
+                        task.metrics.rangeRequests.get() +
+                        "\n" + networkStats.report()'''
+)
+
+a = one(
+    a,
+    '''                " | Splits: " +
+                task.tailSplits.get()''',
+    '''                " | Splits: " +
+                task.tailSplits.get() +
+                " | Stalls: " +
+                task.metrics.stalls.get()'''
+)
+
+a = one(
+    a,
+    '''        clearLearning = button(
+            "Reset performance learning",''',
+    '''        clearLearning = button(
+            "Reset intelligent profiles",'''
+)
+
+activity.write_text(a)
+
+print("V0.5 Android integration complete")
+PY
+
+cat > "$TEST/FluxIntelligenceTest.kt" <<'EOF'
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FluxIntelligenceTest {
+
+    @Test
+    fun coldStartUsesFourWorkersHTTP1() {
+
+        val decision = FluxPolicy.choose(
+            emptyList(),
+            0,
+            0
+        )
+
+        assertEquals(1, decision.transport)
+        assertEquals(4, decision.workers)
+        assertEquals(0, decision.confidence)
+    }
+
+    @Test
+    fun measuredHTTP1CanWin() {
+
+        val profiles = listOf(
+            FluxProfile(
+                1,
+                4,
+                4_770_000.0,
+                5,
+                0,
+                0.0
+            ),
+            FluxProfile(
+                2,
+                4,
+                2_120_000.0,
+                5,
+                0,
+                1.0
+            )
+        )
+
+        val decision = FluxPolicy.choose(
+            profiles,
+            0,
+            0
+        )
+
+        assertEquals(1, decision.transport)
+
+        assertEquals(4, decision.workers)
+    }
+
+    @Test
+    fun measuredHTTP2CanWin() {
+
+        val profiles = listOf(
+            FluxProfile(
+                1, 4,
+                2000000.0,
+                6, 0, 0.0
+            ),
+            FluxProfile(
+                2, 4,
+                6000000.0,
+                6, 0, 0.0
+            )
+        )
+
+        val decision = FluxPolicy.choose(
+            profiles,
+            0,
+            0
+        )
+
+        assertEquals(2, decision.transport)
+    }
+
+    @Test
+    fun singleSampleCannotOverrideColdStart() {
+
+        val result = FluxPolicy.choose(
+            listOf(
+                FluxProfile(
+                    2, 8,
+                    99000000.0,
+                    1, 0, 0.0
+                )
+            ),
+            0,
+            0
+        )
+
+        assertEquals(1, result.transport)
+        assertEquals(4, result.workers)
+    }
+
+    @Test
+    fun manualTransportIsRespected() {
+
+        val result = FluxPolicy.choose(
+            listOf(
+                FluxProfile(
+                    1, 4,
+                    9000000.0,
+                    12, 0, 0.0
+                )
+            ),
+            2,
+            0
+        )
+
+        assertEquals(2, result.transport)
+    }
+
+    @Test
+    fun manualWorkersAreRespected() {
+
+        val result = FluxPolicy.choose(
+            emptyList(),
+            1,
+            8
+        )
+
+        assertEquals(8, result.workers)
+    }
+
+    @Test
+    fun unreliableConfigurationIsPenalized() {
+
+        val clean = FluxProfile(
+            1,
+            4,
+            4000000.0,
+            10,
+            0,
+            0.0
+        )
+
+        val unstable = FluxProfile(
+            1,
+            8,
+            4000000.0,
+            10,
+            5,
+            3.0
+        )
+
+        assertTrue(
+            FluxPolicy.score(clean) >
+                FluxPolicy.score(unstable)
+        )
+    }
+
+    @Test
+    fun milestonesAreRecorded() {
+
+        val metrics = FluxMetrics()
+
+        metrics.progress(50, 100)
+        metrics.progress(85, 100)
+        metrics.progress(95, 100)
+
+        val result = metrics.report(
+            100,
+            1000
+        )
+
+        assertTrue(
+            result.contains("50% reached:")
+        )
+
+        assertTrue(
+            result.contains("85% reached:")
+        )
+
+        assertTrue(
+            result.contains("95% reached:")
+        )
+    }
+
+    @Test
+    fun largestStallIsRetained() {
+
+        val metrics = FluxMetrics()
+
+        metrics.recordStall(5000)
+        metrics.recordStall(9200)
+        metrics.recordStall(6400)
+
+        assertEquals(
+            9200L,
+            metrics.longestStall.get()
+        )
+
+        assertEquals(
+            3,
+            metrics.stalls.get()
+        )
+    }
+
+    @Test
+    fun cleanWorkerCountIsPreferred() {
+
+        val decision = FluxPolicy.choose(
+            listOf(
+                FluxProfile(
+                    1, 4,
+                    4770000.0,
+                    4, 0, 0.0
+                ),
+                FluxProfile(
+                    1, 8,
+                    3380000.0,
+                    4, 0, 0.0
+                )
+            ),
+            0,
+            0
+        )
+
+        assertEquals(4, decision.workers)
+    }
+}
+EOF
+
+# Final source checks
+
+test -s "$SRC/FluxIntelligence.kt"
+test -s "$SRC/FluxLearning.kt"
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/FluxCore.kt"
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/MainActivity.kt"
+
+test -s "$TEST/FluxIntelligenceTest.kt"
+
+grep -Fq \
+    "versionName '0.5.0'" \
+    app/build.gradle
+
+grep -Fq \
+    "applicationId 'com.flux.engine.intelligent'" \
+    app/build.gradle
+
+grep -Fq \
+    "FluxWatchdog" \
+    "$SRC/FluxEngine.kt"
+
+grep -Fq \
+    "FluxPolicy.choose" \
+    "$SRC/FluxLearning.kt"
+
+grep -Fq \
+    "ACCESS_NETWORK_STATE" \
+    app/src/main/AndroidManifest.xml
+
+grep -Fq \
+    "Scaling rollbacks" \
+    "$SRC/MainActivity.kt"
+
+grep -Fq \
+    "individualFailure" \
+    "$SRC/FluxCore.kt"
+
+echo "=========================================="
+echo "FLUX ENGINE V0.5 INTELLIGENT CORE"
+echo "Transport intelligence generated"
+echo "Network-aware profiles generated"
+echo "Adaptive scheduler V2 generated"
+echo "Scaling rollback generated"
+echo "Anti-stall watchdog generated"
+echo "Isolated recovery generated"
+echo "Tail rescue generated"
+echo "Performance diagnostics generated"
+echo "Automated tests generated"
+echo "Awaiting compilation and tests"
+echo "=========================================="
+
+find app/src -type f
