@@ -1406,30 +1406,34 @@ class FluxEngine(
                     stopGroup()
                     thread.join()
 
-                    if (t.message == "Canceled") {
+                    val failure = gatedOutcome.get()
+                        ?.exceptionOrNull()
 
-                        val failure = gatedOutcome.get()
-                            ?.exceptionOrNull()
+                    if (
+                        failure is RangeRejected &&
+                        t.message != "Cancelled"
+                    ) {
 
-                        if (failure is RangeRejected) {
+                        // Collateral prefix failure from the
+                        // workers' rejection: let the tail's
+                        // single-stream fallback handle it.
+                        metrics.discardMilestones()
+                        prefixSwallowed = true
 
-                            metrics.discardMilestones()
-                            prefixSwallowed = true
+                    } else if (isCancelled()) {
 
-                        } else if (failure != null) {
+                        // User cancellation surfaces as
+                        // CancellationException (F1.7 contract),
+                        // whatever the collateral symptom was
+                        // ("Canceled", short read, or worker error).
+                        throw CancellationException("Cancelled")
 
-                            // User cancellation surfaces as
-                            // CancellationException (F1.7 contract),
-                            // never as a worker's Canceled IOException.
-                            if (isCancelled()) {
+                    } else if (
+                        failure != null &&
+                        t.message == "Canceled"
+                    ) {
 
-                                throw CancellationException(
-                                    "Cancelled"
-                                )
-                            }
-
-                            throw failure
-                        }
+                        throw failure
                     }
                 }
 
