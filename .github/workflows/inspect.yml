@@ -1,0 +1,759 @@
+name: FLUX Engine Inspector V2
+
+on:
+  workflow_dispatch:
+    inputs:
+      inspection:
+        description: Select inspection mode
+        required: true
+        default: Overview
+        type: choice
+        options:
+          - Overview
+          - Architecture
+          - Performance
+          - Recovery
+          - Tests
+          - FluxEngine.kt
+          - FluxCore.kt
+          - FluxIntelligence.kt
+          - FluxLearning.kt
+          - MainActivity.kt
+          - FluxGuard.kt
+
+      first_line:
+        description: First source line
+        required: true
+        default: "1"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 15
+
+      - name: Inspect repository environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "================================"
+          echo "FLUX ENGINE INSPECTOR V2"
+          echo "================================"
+
+          echo "Commit:"
+          git rev-parse HEAD
+
+          echo "Recent commits:"
+          git log -10 --oneline
+
+          echo "Generator:"
+          test -s generate.sh
+
+          wc -l generate.sh
+          sha256sum generate.sh
+
+          echo "Java:"
+          java -version
+
+          echo "Python:"
+          python3 --version
+
+          echo "Android SDK:"
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          if [ -d "$SDK/platforms" ]; then
+            ls -1 "$SDK/platforms"
+          fi
+
+          if [ -d "$SDK/build-tools" ]; then
+            ls -1 "$SDK/build-tools"
+          fi
+
+          echo "Repository documents:"
+
+          if [ -d docs ]; then
+            find docs -maxdepth 1 -type f | sort
+          fi
+
+      - name: Generate final Android source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sed -i 's/\r$//' generate.sh
+
+          bash -n generate.sh
+
+          bash generate.sh
+
+          test -d Flux
+
+          test -s Flux/app/build.gradle
+
+          test -s Flux/app/src/main/AndroidManifest.xml
+
+          test -d Flux/app/src/main/java/com/flux/engine
+
+          echo "FINAL SOURCE GENERATION COMPLETE"
+
+      - name: Analyze final generated engine
+        shell: bash
+        env:
+          MODE: ${{ inputs.inspection }}
+          FIRST: ${{ inputs.first_line }}
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import os
+          import re
+          import hashlib
+          from pathlib import Path
+
+          mode = os.environ["MODE"]
+          first = int(os.environ["FIRST"])
+
+          if first < 1:
+              raise RuntimeError(
+                  "First line must be positive"
+              )
+
+          project = Path("Flux")
+
+          source = (
+              project /
+              "app/src/main/java/com/flux/engine"
+          )
+
+          tests = (
+              project /
+              "app/src/test/java/com/flux/engine"
+          )
+
+          report = Path(
+              os.environ["GITHUB_STEP_SUMMARY"]
+          )
+
+          names = [
+              "FluxEngine.kt",
+              "FluxCore.kt",
+              "FluxIntelligence.kt",
+              "FluxLearning.kt",
+              "MainActivity.kt",
+              "FluxGuard.kt"
+          ]
+
+          output = []
+
+          def add(value=""):
+              output.append(str(value))
+
+          def heading(value):
+              add()
+              add("## " + value)
+              add()
+
+          def begin():
+              add("````text")
+
+          def end():
+              add("````")
+
+          def read(path):
+
+              if path.is_symlink():
+                  raise RuntimeError(
+                      f"Unexpected symlink: {path}"
+                  )
+
+              if not path.is_file():
+                  return ""
+
+              return path.read_text(
+                  encoding="utf-8",
+                  errors="replace"
+              )
+
+          files = {
+              name: read(source / name)
+              for name in names
+          }
+
+          def sha(text):
+              return hashlib.sha256(
+                  text.encode("utf-8")
+              ).hexdigest()
+
+          def locations(text, marker):
+
+              found = []
+
+              for i, line in enumerate(
+                  text.splitlines(),
+                  1
+              ):
+                  if marker in line:
+                      found.append(str(i))
+
+              return (
+                  ", ".join(found)
+                  if found
+                  else "NOT FOUND"
+              )
+
+          def markers(name, items):
+
+              heading(name)
+
+              text = files.get(name, "")
+
+              if not text:
+                  add("SOURCE MISSING")
+                  return
+
+              begin()
+
+              for marker in items:
+                  result = locations(text, marker)
+                  add(f"{marker}: {result}")
+
+              end()
+
+          def declarations(name):
+
+              heading(name)
+
+              text = files.get(name, "")
+
+              if not text:
+                  add("SOURCE MISSING")
+                  return
+
+              begin()
+
+              for number, line in enumerate(
+                  text.splitlines(),
+                  1
+              ):
+
+                  if re.search(
+                      r"\b(class|object|interface|fun)\s+",
+                      line
+                  ):
+
+                      add(
+                          f"{number:5} | "
+                          f"{line.strip()[:160]}"
+                      )
+
+              end()
+
+          def test_inventory():
+
+              heading("AUTOMATED TEST INVENTORY")
+
+              if not tests.is_dir():
+                  add("Test directory missing")
+                  return
+
+              count = 0
+
+              begin()
+
+              for path in sorted(
+                  tests.rglob("*.kt")
+              ):
+
+                  text = read(path)
+
+                  annotations = len(
+                      re.findall(
+                          r"@Test\b",
+                          text
+                      )
+                  )
+
+                  count += annotations
+
+                  add(
+                      f"{path.name}: "
+                      f"{annotations} test annotations"
+                  )
+
+                  if mode == "Tests":
+
+                      for i, line in enumerate(
+                          text.splitlines(),
+                          1
+                      ):
+
+                          if re.search(
+                              r"\bfun\s+\w+\s*\(",
+                              line
+                          ):
+                              add(
+                                  f"  {i:5} | "
+                                  f"{line.strip()[:120]}"
+                              )
+
+              add()
+              add(
+                  f"TOTAL TEST ANNOTATIONS: {count}"
+              )
+
+              end()
+
+              add(
+                  "Inventory only. Tests were not executed."
+              )
+
+          def build_inventory():
+
+              heading("BUILD CONFIGURATION")
+
+              paths = [
+                  project / "build.gradle",
+                  project / "app/build.gradle",
+                  project / "settings.gradle"
+              ]
+
+              begin()
+
+              for path in paths:
+
+                  add()
+                  add(str(path))
+
+                  text = read(path)
+
+                  for number, line in enumerate(
+                      text.splitlines(),
+                      1
+                  ):
+
+                      if re.search(
+                          r"applicationId|versionCode|"
+                          r"versionName|compileSdk|"
+                          r"minSdk|targetSdk|"
+                          r"jvmTarget|namespace|"
+                          r"sourceCompatibility|"
+                          r"targetCompatibility|"
+                          r"com\.android\.application|"
+                          r"org\.jetbrains\.kotlin|"
+                          r"okhttp|mockwebserver|"
+                          r"junit|androidx\.room|"
+                          r"cronet|compose|coroutines|"
+                          r"^\s*include\s",
+                          line,
+                          re.IGNORECASE
+                      ):
+
+                          add(
+                              f"{number:4} | "
+                              f"{line.strip()[:180]}"
+                          )
+
+              end()
+
+          def source_inventory():
+
+              heading("FINAL SOURCE INVENTORY")
+
+              add("| Source | Lines | Characters |")
+              add("|---|---:|---:|")
+
+              total = 0
+
+              for path in sorted(
+                  source.rglob("*.kt")
+              ):
+
+                  text = read(path)
+
+                  lines = len(text.splitlines())
+
+                  total += lines
+
+                  add(
+                      f"| {path.name} | "
+                      f"{lines} | {len(text)} |"
+                  )
+
+              add()
+              add(f"Total Kotlin source lines: {total}")
+
+              heading("SOURCE FINGERPRINTS")
+
+              begin()
+
+              for name in names:
+
+                  text = files[name]
+
+                  if text:
+                      add(f"{name}:")
+                      add(sha(text))
+                  else:
+                      add(f"{name}: MISSING")
+
+              end()
+
+          def manifest_inventory():
+
+              heading("ANDROID MANIFEST")
+
+              text = read(
+                  project /
+                  "app/src/main/AndroidManifest.xml"
+              )
+
+              begin()
+
+              for i, line in enumerate(
+                  text.splitlines(),
+                  1
+              ):
+
+                  if re.search(
+                      r"uses-permission|"
+                      r"<service|"
+                      r"<receiver|"
+                      r"usesCleartextTraffic|"
+                      r"foregroundServiceType|"
+                      r"android:exported",
+                      line
+                  ):
+
+                      add(
+                          f"{i:4} | "
+                          f"{line.strip()[:180]}"
+                      )
+
+              end()
+
+          def project_memory():
+
+              heading("PROJECT MEMORY")
+
+              required = [
+                  "AGENTS.md",
+                  "README.md",
+                  "docs/REQUIREMENTS.md",
+                  "docs/ARCHITECTURE.md",
+                  "docs/TASKS.md",
+                  "docs/PROGRESS.md",
+                  "docs/DECISIONS.md",
+                  "docs/KNOWN_ISSUES.md",
+                  "docs/TEST_RESULTS.md",
+                  "docs/BENCHMARKS.md",
+                  "docs/BUILD_INSTRUCTIONS.md",
+                  "docs/CHANGELOG.md"
+              ]
+
+              begin()
+
+              for name in required:
+
+                  path = Path(name)
+
+                  exists = (
+                      path.is_file()
+                      and not path.is_symlink()
+                      and path.stat().st_size > 0
+                  )
+
+                  status = (
+                      "PRESENT" if exists else "MISSING"
+                  )
+
+                  add(f"{status:8} {name}")
+
+              end()
+
+          def architecture():
+
+              markers(
+                  "FluxEngine.kt",
+                  [
+                      "class FluxEngine",
+                      "FluxController",
+                      "FluxScheduler",
+                      "FluxBuffers",
+                      "FluxWatchdog",
+                      "FluxMetrics",
+                      "learnedWorkers",
+                      "transferLease",
+                      "downloadSegment",
+                      "fun parallel(",
+                      "fun download(",
+                      "fun cancel(",
+                      "fun pause(",
+                      "fun resume(",
+                      "RangeRejected",
+                      "Content-Range",
+                      "If-Range",
+                      "ETag",
+                      "Last-Modified"
+                  ]
+              )
+
+              markers(
+                  "FluxCore.kt",
+                  [
+                      "class FluxController",
+                      "class FluxScheduler",
+                      "class FluxLease",
+                      "object FluxBuffers",
+                      "object FluxRetry",
+                      "fun acquire(",
+                      "fun reserve(",
+                      "fun committed(",
+                      "fun complete(",
+                      "fun bounds(",
+                      "fun stop(",
+                      "individualFailure"
+                  ]
+              )
+
+              markers(
+                  "MainActivity.kt",
+                  [
+                      "FluxEngine(",
+                      "h1Client",
+                      "networkStats",
+                      "learning.decide",
+                      "learning.record",
+                      "learning.failure",
+                      "transfer-stage",
+                      "FluxGuard.verify",
+                      "beginPublish",
+                      "onDestroy",
+                      "startForeground",
+                      "setContent(",
+                      "setContentView("
+                  ]
+              )
+
+          def performance():
+
+              markers(
+                  "FluxEngine.kt",
+                  [
+                      "PROBE",
+                      "MIN_SEGMENT",
+                      "HTTP_2",
+                      "maxWorkers",
+                      "initialWorkers",
+                      "adaptive",
+                      "learnedWorkers",
+                      "FluxScheduler(",
+                      "watchdog",
+                      "payloadBytes",
+                      "tailSplits",
+                      "finalTarget",
+                      "finalChunk",
+                      "rollbacks",
+                      "activeWorkers"
+                  ]
+              )
+
+              markers(
+                  "FluxCore.kt",
+                  [
+                      "private var chunk",
+                      "fixedPlan",
+                      "previousRate",
+                      "smoothed",
+                      "lastTune",
+                      "rollback",
+                      "target++",
+                      "target--",
+                      "candidate",
+                      "midpoint",
+                      "retryUntil",
+                      "gate.wait(",
+                      "gate.notifyAll(",
+                      "sampledBytes",
+                      "remaining",
+                      "ArrayBlockingQueue"
+                  ]
+              )
+
+              markers(
+                  "FluxIntelligence.kt",
+                  [
+                      "class FluxWatchdog",
+                      "fun inspect(",
+                      "peersMoving",
+                      "threshold",
+                      "lastProgress",
+                      "entry.call.cancel()",
+                      "recordStall",
+                      "fun choose(",
+                      "fun score(",
+                      "confidence",
+                      "payloadBytes",
+                      "final15",
+                      "final5"
+                  ]
+              )
+
+              markers(
+                  "FluxLearning.kt",
+                  [
+                      "fun network(",
+                      "fun decide(",
+                      "fun record(",
+                      "fun failure(",
+                      "fun recommendation(",
+                      "FluxPolicy.choose",
+                      "getSharedPreferences",
+                      "samples",
+                      "failures",
+                      "workers",
+                      "retries"
+                  ]
+              )
+
+              markers(
+                  "MainActivity.kt",
+                  [
+                      "connectTimeout",
+                      "readTimeout",
+                      "ConnectionPool",
+                      "HTTP_1_1",
+                      "eventListener",
+                      "transportMode",
+                      "requestedTransport",
+                      "selectedClient",
+                      "selectedProtocol",
+                      "recordedWorkers",
+                      "stageStart",
+                      "transferFinished",
+                      "finalSpeed"
+                  ]
+              )
+
+          def recovery():
+
+              markers(
+                  "FluxEngine.kt",
+                  [
+                      "retryable",
+                      "waitRetry",
+                      "withHttpRetry",
+                      "individualFailure",
+                      "backoff",
+                      "abortGroup",
+                      "stopGroup",
+                      "checkRunning",
+                      "CancellationException",
+                      "SocketTimeoutException",
+                      "FluxStorageException",
+                      "lease.attempts",
+                      "downloaded.set(",
+                      "generation++",
+                      "awaitTermination",
+                      "shutdown()"
+                  ]
+              )
+
+              markers(
+                  "FluxCore.kt",
+                  [
+                      "Retry-After",
+                      "fun delay(",
+                      "fun backoff(",
+                      "awaitPermission",
+                      "individualFailure",
+                      "compareAndSet",
+                      "beginPublish",
+                      "fun cancelled(",
+                      "fun finish(",
+                      "generation",
+                      "retryUntil"
+                  ]
+              )
+
+              markers(
+                  "FluxGuard.kt",
+                  [
+                      "fun verify(",
+                      "fun identify(",
+                      "MessageDigest",
+                      "expectedSize",
+                      "expectedHash",
+                      "OutputStream",
+                      "cancelled",
+                      "Empty downloaded file",
+                      "SHA-256 mismatch"
+                  ]
+              )
+
+              markers(
+                  "MainActivity.kt",
+                  [
+                      "discardPending",
+                      "openDestination",
+                      "IS_PENDING",
+                      "usableSpace",
+                      "noBackupFilesDir",
+                      "beginPublish",
+                      "contentResolver.update",
+                      ".delete()",
+                      "Room",
+                      "onDestroy",
+                      "onSaveInstanceState"
+                  ]
+              )
+
+          def source_excerpt(name):
+
+              text = files[name]
+
+              if not text:
+                  raise RuntimeError(
+                      f"Missing source: {name}"
+                  )
+
+              lines = text.splitlines()
+
+              if first > len(lines):
+                  raise RuntimeError(
+                      f"Maximum line: {len(lines)}"
+                  )
+
+              block = []
+              size = 0
+
+              for number in range(
+                  first,
+                  len(lines) + 1
+              ):
+
+                  item = (
+                      f"{number:5} | "
+                      f"{lines[number - 1]}"
+                  )
+
+                  if size + len(item) + 1 > 14000:
+                      break
+
+                  block.append(item)
+                  size += len(item) + 1
+
+              if not block:
+                  raise RuntimeError(
+       
