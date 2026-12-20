@@ -82,11 +82,7 @@ class FluxLearnRulesTest {
 
         assertEquals(5, after.successfulSamples)
         assertEquals(20_000_000.0, after.speedBytesPerSecond, 0.0)
-        assertEquals(
-            successAt,
-            after.lastSuccessMs,
-            0L
-        )
+        assertEquals(successAt, after.lastSuccessMs)
         assertEquals(1, after.failedSamples)
         assertEquals(now, after.lastFailureMs)
     }
