@@ -1,0 +1,757 @@
+================ BEGIN FLUX PACKAGE 17 ================
+
+FLUX ADVANCED TRANSPORT
+
+CRONET, HTTP/3 AND SELECTIVE NATIVE OPTIMIZATION
+
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+
+T19
+
+========================================================
+
+1. OBJECTIVE
+
+========================================================
+
+Evaluate advanced transport and native optimization
+
+opportunities only after establishing a stable and
+
+measured OkHttp engine.
+
+Mandatory evaluation:
+
+Cronet.
+
+HTTP/3.
+
+Embedded Cronet.
+
+Google Play services Cronet providers.
+
+Transport initialization.
+
+Protocol availability.
+
+APK size.
+
+Native compatibility.
+
+Actual useful completion performance.
+
+Permanent inclusion requires justified benefit.
+
+========================================================
+
+2. OFFICIAL RESEARCH
+
+========================================================
+
+Inspect current official documentation and source:
+
+https://developer.android.com/develop/connectivity/cronet
+
+https://chromium.googlesource.com/chromium/src/+/main/components/cronet/
+
+https://github.com/square/okhttp
+
+https://github.com/curl/curl
+
+https://github.com/aria2/aria2
+
+https://github.com/GopeedLab/gopeed
+
+Research actual:
+
+Provider availability.
+
+Dependency coordinates.
+
+Stable versions.
+
+Minimum supported Android APIs.
+
+Build compatibility.
+
+Supported architectures.
+
+Native library packaging.
+
+License requirements.
+
+HTTP/3 negotiation.
+
+Cancellation.
+
+Callbacks.
+
+Streaming body behavior.
+
+Metrics availability.
+
+Never invent dependency versions.
+
+Do not blindly copy entire external engines.
+
+========================================================
+
+3. TRANSPORT INDEPENDENCE
+
+========================================================
+
+Scheduler responsibilities:
+
+Range selection.
+
+Ownership.
+
+Concurrency.
+
+Retry decisions.
+
+Backoff.
+
+Adaptive behavior.
+
+Progress acceptance.
+
+Transport responsibilities:
+
+Request execution.
+
+Headers.
+
+Redirect handling.
+
+Protocol negotiation.
+
+Body streaming.
+
+Cancellation.
+
+Transport metrics.
+
+Transport-specific errors.
+
+Storage responsibilities:
+
+Positional writes.
+
+Durability.
+
+Publication.
+
+Recovery consistency.
+
+Do not allow Cronet integration to require a complete
+
+rewrite of scheduler or storage logic.
+
+Design the common transport contract before introducing
+
+a second transport.
+
+========================================================
+
+4. CRONET STREAMING ARCHITECTURE
+
+========================================================
+
+Cronet uses asynchronous callbacks.
+
+Do not simply reproduce synchronous OkHttp behavior
+
+by blocking callback threads.
+
+Investigate:
+
+Bounded direct ByteBuffer ownership.
+
+Read-on-demand behavior.
+
+Explicit buffer lifecycle.
+
+Backpressure before issuing additional reads.
+
+Structured cancellation.
+
+Response finalization.
+
+Executor thread constraints.
+
+Potential data path:
+
+Cronet callback
+
+  |
+
+Validated owned ByteBuffer
+
+  |
+
+Bounded storage admission
+
+  |
+
+Positional write
+
+  |
+
+Buffer release
+
+  |
+
+Permission for next read
+
+Do not read into a buffer still owned by storage.
+
+Do not retain callback buffers indefinitely.
+
+Do not create an unbounded callback-to-storage queue.
+
+Ensure cancellation terminates all pending callback
+
+and buffer obligations exactly once.
+
+========================================================
+
+5. TRANSPORT SELECTION PRINCIPLE
+
+========================================================
+
+Do not automatically prefer HTTP/3.
+
+Choose configurations based on predicted completion
+
+for the current task.
+
+Relevant factors:
+
+Provider availability.
+
+Cold-start cost.
+
+Existing warm connections.
+
+Resource size.
+
+Host behavior.
+
+Network category.
+
+Current network conditions.
+
+Historical useful throughput.
+
+Startup latency.
+
+Failure reliability.
+
+Range support.
+
+Storage pressure.
+
+Execution overhead.
+
+For a small file, an already warm OkHttp connection may
+
+outperform an initially expensive alternative.
+
+For a large resource, a transport with higher sustained
+
+throughput may justify higher initialization cost.
+
+========================================================
+
+6. REFERENCE TRANSPORT COST MODEL
+
+========================================================
+
+package com.flux.engine
+
+data class FluxTransportEstimate(
+
+val name: String,
+
+val available: Boolean,
+
+val startupSeconds: Double,
+
+val usefulBytesPerSecond: Double,
+
+val expectedRecoverySeconds: Double,
+
+val additionalProcessingSeconds: Double,
+
+val uncertaintySeconds: Double
+
+)
+
+object FluxTransportCost {
+
+fun predictedSeconds(
+
+    fileBytes: Long,
+
+    estimate: FluxTransportEstimate
+
+): Double? {
+
+    require(fileBytes >= 0L)
+
+    if (!estimate.available) return null
+
+    val e = estimate
+
+    if (
+
+        !e.startupSeconds.isFinite() ||
+
+        e.startupSeconds < 0.0 ||
+
+        !e.usefulBytesPerSecond.isFinite() ||
+
+        e.usefulBytesPerSecond <= 0.0 ||
+
+        !e.expectedRecoverySeconds.isFinite() ||
+
+        e.expectedRecoverySeconds < 0.0 ||
+
+        !e.additionalProcessingSeconds.isFinite() ||
+
+        e.additionalProcessingSeconds < 0.0 ||
+
+        !e.uncertaintySeconds.isFinite() ||
+
+        e.uncertaintySeconds < 0.0
+
+    ) {
+
+        return null
+
+    }
+
+    val transferSeconds =
+
+        fileBytes.toDouble() /
+
+            e.usefulBytesPerSecond
+
+    val predicted =
+
+        e.startupSeconds +
+
+        transferSeconds +
+
+        e.expectedRecoverySeconds +
+
+        e.additionalProcessingSeconds +
+
+        e.uncertaintySeconds
+
+    return predicted.takeIf {
+
+        it.isFinite() && it >= 0.0
+
+    }
+
+}
+
+fun choose(
+
+    fileBytes: Long,
+
+    candidates: List<FluxTransportEstimate>
+
+): FluxTransportEstimate? {
+
+    return candidates.mapNotNull { candidate ->
+
+        val seconds =
+
+            predictedSeconds(
+
+                fileBytes,
+
+                candidate
+
+            ) ?: return@mapNotNull null
+
+        candidate to seconds
+
+    }.minByOrNull { it.second }?.first
+
+}
+
+}
+
+This is an illustrative cost model.
+
+Do not use fabricated rate estimates.
+
+Do not accidentally double-count startup time if
+
+historical throughput already includes startup.
+
+Do not select a transport solely because of unreliable
+
+or sparse history.
+
+Unknown-length resources require a separate conservative
+
+selection policy.
+
+========================================================
+
+7. TRANSPORT BREAK-EVEN MODEL
+
+========================================================
+
+Consider:
+
+Transport A:
+
+Startup LA.
+
+Sustained throughput VA.
+
+Transport B:
+
+Startup LB.
+
+Sustained throughput VB.
+
+Completion estimates:
+
+TA = LA + F / VA
+
+TB = LB + F / VB
+
+For LB > LA and VB > VA:
+
+BreakEvenBytes =
+
+(LB - LA) / ((1 / VA) - (1 / VB))
+
+Example:
+
+A starts in 0.2 seconds.
+
+A sustains 30 MB/s.
+
+B starts in 0.8 seconds.
+
+B sustains 40 MB/s.
+
+Break-even size approximately 72 MB.
+
+Below that size A may finish earlier.
+
+Above that size B may finish earlier.
+
+This example assumes stable rates and equivalent
+
+remaining costs.
+
+Real transport selection must account for uncertainty,
+
+server behavior and connection warmth.
+
+========================================================
+
+8. TRANSPORT FAILOVER
+
+========================================================
+
+Do not automatically switch transport during an active
+
+response.
+
+If an eligible transport failure occurs:
+
+1. Classify the failure.
+2. Establish whether fallback is appropriate.
+3. Stop or reconcile affected transport execution.
+4. Reconcile exact written intervals.
+5. Preserve verified compatible progress.
+6. Revalidate resource identity.
+7. Obtain appropriate alternative transport permits.
+8. Continue only compatible missing work.
+9. Record the actual failover evidence.
+
+Do not use failover to bypass server throttling,
+
+authorization restrictions or access limits.
+
+Do not treat every HTTP failure as a reason to switch
+
+transport.
+
+========================================================
+
+9. TRANSPORT CONTRACT TEST SUITE
+
+========================================================
+
+Execute equivalent tests against every implementation:
+
+Valid single download.
+
+Legitimate zero-byte resource.
+
+Unknown-length response.
+
+Valid 206.
+
+Ignored Range.
+
+Malformed Content-Range.
+
+Unexpected encoding.
+
+Redirect.
+
+Changed strong ETag.
+
+Truncated response.
+
+Cancellation before headers.
+
+Cancellation during body.
+
+Cancellation during storage backpressure.
+
+Timeout.
+
+Connection interruption.
+
+HTTP 416.
+
+HTTP 429.
+
+HTTP 503.
+
+Retry-After.
+
+Unsafe authorization forwarding.
+
+Complete cleanup.
+
+Exact checksum.
+
+Resume integrity.
+
+Transport change between requests.
+
+If a transport cannot provide a required safety property,
+
+do not silently weaken the shared contract.
+
+========================================================
+
+10. NATIVE PERFORMANCE INVESTIGATION
+
+========================================================
+
+Profile before introducing native code.
+
+Potential measurable CPU costs:
+
+Hashing.
+
+Memory copying.
+
+Buffer conversion.
+
+Excessive synchronization.
+
+TLS processing.
+
+Scheduler computation.
+
+Garbage collection.
+
+Data movement.
+
+Storage copy operations.
+
+Use appropriate Android profiling tooling.
+
+Evaluate:
+
+Perfetto.
+
+Android Studio CPU profiler.
+
+Allocation profiling.
+
+Supported benchmark tooling.
+
+System tracing.
+
+Release-like optimized builds.
+
+Avoid benchmarking only debuggable APKs.
+
+Do not assume Kotlin is the bottleneck.
+
+========================================================
+
+11. AMD AHL'S LAW FOR OPTIMIZATION
+
+========================================================
+
+Apply Amdahl's law to determine whether native work
+
+could materially improve total completion time.
+
+If fraction P of completion time is improved by factor S:
+
+OverallSpeedup =
+
+1 / ((1 - P) + P / S)
+
+Example:
+
+Only 5 percent of completion time is CPU hashing.
+
+Native hashing makes that operation twice as fast.
+
+Overall speedup:
+
+1 / (0.95 + 0.05 / 2)
+
+Approximately 1.0256.
+
+Only approximately 2.56 percent overall improvement
+
+under this simplified serial model.
+
+Evaluate actual critical-path overlap.
+
+Reject unnecessary native implementation complexity
+
+when end-to-end benefit is insignificant.
+
+========================================================
+
+12. NATIVE EXPERIMENT ISOLATION
+
+========================================================
+
+If a demonstrated bottleneck justifies native research:
+
+Create an isolated experimental branch.
+
+Preserve the stable Kotlin implementation.
+
+Compare:
+
+End-to-end completion.
+
+CPU.
+
+Memory.
+
+Battery.
+
+APK download size.
+
+Installed size.
+
+Supported ABIs.
+
+Native library startup.
+
+Crash reporting.
+
+Build reproducibility.
+
+License obligations.
+
+Maintenance burden.
+
+Do not permanently introduce:
+
+Rust.
+
+C++.
+
+aria2.
+
+libcurl.
+
+Additional native frameworks.
+
+without evidence and compatibility verification.
+
+========================================================
+
+13. EXPERIMENTAL PACKAGING
+
+========================================================
+
+Evaluate separate experimental variants only when
+
+the existing build foundation supports them safely.
+
+Potential variants:
+
+Stable OkHttp.
+
+Optimized benchmark OkHttp.
+
+Experimental Cronet.
+
+Experimental native optimization.
+
+Preserve stable update identity where required.
+
+Do not accidentally replace the owner's working APK
+
+with an unverified experimental variant.
+
+Never expose release signing credentials to untrusted
+
+pull request workflows.
+
+========================================================
+
+14. ACCEPTANCE
+
+========================================================
+
+Advanced transport must demonstrate:
+
+Equivalent required correctness.
+
+Safe cancellation.
+
+Equivalent resource identity handling.
+
+No unsupported range assumptions.
+
+No unexpected sensitive data exposure.
+
+Acceptable initialization.
+
+Acceptable application size.
+
+Acceptable device compatibility.
+
+Measurable relevant performance or reliability benefit.
+
+If Cronet does not justify permanent inclusion:
+
+Preserve the evaluation report and working OkHttp engine.
+
+Do not misrepresent an unfavorable experiment as a
+
+development failure.
+
+Rejecting an inferior optimization is successful
+
+engineering.
+
+================= END FLUX PACKAGE 17 =================

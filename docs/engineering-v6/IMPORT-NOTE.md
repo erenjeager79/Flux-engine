@@ -74,7 +74,7 @@ Not present — cannot be imported, and not fabricated:
 Total: 21 files, matching the 21 files in the Drive folder. Nothing added,
 nothing omitted, nothing edited. `CHECKSUMS.md5` (same folder) lists the MD5
 of every imported file; `md5sum -c CHECKSUMS.md5` from `docs/engineering-v6/`
-verifies all 21 — plus the post-import P16 supplement (22 entries).
+verifies all 21 — plus the post-import P16/P17 supplements (23 entries).
 
 ## One stale statement in the Drive files, left untouched on purpose
 
