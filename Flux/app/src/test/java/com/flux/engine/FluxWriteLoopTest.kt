@@ -120,13 +120,21 @@ class FluxWriteLoopTest {
 
         override fun position(
             newPosition: Long
-        ): FileChannel = throw UnsupportedOperationException()
+        ): FileChannel = this
 
         override fun size(): Long = maxEnd
 
         override fun truncate(
             size: Long
-        ): FileChannel = throw UnsupportedOperationException()
+        ): FileChannel {
+
+            if (size == 0L) {
+                store.clear()
+                maxEnd = 0L
+            }
+
+            return this
+        }
 
         override fun force(metaData: Boolean) = Unit
 
@@ -148,7 +156,7 @@ class FluxWriteLoopTest {
             shared: Boolean
         ): FileLock? = null
 
-        override fun implCloseChannel() = Unit
+        protected override fun implCloseChannel() = Unit
     }
 
     private fun pattern(size: Int): ByteArray =
@@ -217,5 +225,111 @@ class FluxWriteLoopTest {
         downloadWith(data, channel)
 
         assertExact(channel, data)
+    }
+
+    @Test
+    fun randomPartialWritesCompleteExact() {
+
+        val data = pattern(200_000)
+        val random = Random(42)
+        val channel = StubChannel { _, src, _ ->
+            random.nextInt(1, 8193)
+                .coerceAtMost(src.remaining())
+        }
+
+        downloadWith(data, channel)
+
+        assertExact(channel, data)
+    }
+
+    @Test
+    fun zeroProgressTwiceThenCompletes() {
+
+        val data = pattern(50_000)
+        val channel = StubChannel { call, src, _ ->
+            if (call < 2) 0 else src.remaining()
+        }
+
+        downloadWith(data, channel)
+
+        assertExact(channel, data)
+    }
+
+    @Test
+    fun zeroProgressThriceFailsClosed() {
+
+        val data = pattern(10_000)
+        val channel = StubChannel { _, _, _ -> 0 }
+
+        try {
+
+            downloadWith(data, channel)
+            fail("zero-progress storage must fail closed")
+
+        } catch (expected: IOException) {
+
+            assertEquals(
+                "Storage made no write progress",
+                expected.message
+            )
+            assertEquals(0L, channel.maxEnd)
+            assertTrue(channel.store.isEmpty())
+        }
+    }
+
+    @Test
+    fun errorAfterPartialProgressAborts() {
+
+        val data = pattern(100_000)
+        val channel = StubChannel { call, src, _ ->
+
+            if (call == 0) {
+                100
+            } else {
+                throw IOException("disk gone")
+            }
+        }
+
+        try {
+
+            downloadWith(data, channel)
+            fail("storage error must abort the transfer")
+
+        } catch (expected: IOException) {
+
+            assertEquals("disk gone", expected.message)
+            assertEquals(100L, channel.maxEnd)
+
+            for (i in 0 until 100) {
+                assertEquals(data[i], channel.store[i.toLong()])
+            }
+        }
+    }
+
+    @Test
+    fun cancellationBetweenWritesStopsLoop() {
+
+        val data = pattern(100_000)
+        lateinit var engine: FluxEngine
+
+        val channel = StubChannel { call, src, _ ->
+
+            if (call == 0) {
+                engine.cancel()
+                50
+            } else {
+                src.remaining()
+            }
+        }
+
+        try {
+
+            downloadWith(data, channel) { engine = it }
+            fail("cancellation must stop the write loop")
+
+        } catch (expected: CancellationException) {
+
+            assertEquals(50L, channel.maxEnd)
+        }
     }
 }
