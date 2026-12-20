@@ -113,40 +113,27 @@ class FluxHeaderGatedTest {
             probeThrottleBytesPerSecond = 262_144L
         )
 
-        // DIAGNOSTIC (temporary): classify gated failure mode.
-        val outcome = runCatching {
+        val (file, _, result) =
             download(fixture, workers = 4, gated = true)
-        }
 
-        outcome.onFailure { t ->
+        try {
+
+            assertExact(file, data)
             assertTrue(
-                "gated threw: " + t.javaClass.simpleName +
-                    " msg=" + t.message,
-                t.message == "Canceled"
+                "probe milestone missing",
+                result.startupProbeMs >= 0L
             )
-        }
+            assertTrue(
+                "workers must commit before prefix completes " +
+                    "(first=${result.startupFirstWorkerMs} " +
+                    "probe=${result.startupProbeMs})",
+                result.startupFirstWorkerMs >= 0L &&
+                    result.startupFirstWorkerMs <
+                    result.startupProbeMs
+            )
 
-        outcome.onSuccess { (file, _, result) ->
-
-            try {
-
-                assertExact(file, data)
-                assertTrue(
-                    "probe milestone missing",
-                    result.startupProbeMs >= 0L
-                )
-                assertTrue(
-                    "workers must commit before prefix completes " +
-                        "(first=${result.startupFirstWorkerMs} " +
-                        "probe=${result.startupProbeMs})",
-                    result.startupFirstWorkerMs >= 0L &&
-                        result.startupFirstWorkerMs <
-                        result.startupProbeMs
-                )
-
-            } finally {
-                file.delete()
-            }
+        } finally {
+            file.delete()
         }
     }
 
@@ -178,4 +165,252 @@ class FluxHeaderGatedTest {
         }
     }
 
+    @Test
+    fun malformedContentRangeNeverActivates() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            malformedContentRange = true
+        )
+
+        val (file, _, _) =
+            download(fixture, workers = 2, gated = true)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun weakETagNeverActivates() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            weakETag = true
+        )
+
+        val (file, _, _) =
+            download(fixture, workers = 2, gated = true)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun prefixFailureAbortsWithoutCompleteArtifact() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            truncateBodies = true
+        )
+
+        val file = File.createTempFile(
+            "flux-gated-prefix-fail",
+            ".bin"
+        )
+
+        val server = MockWebServer()
+        server.dispatcher = fixture.dispatcher()
+        server.start()
+
+        val engine = FluxEngine(
+            client(),
+            headerGatedActivation = true
+        )
+
+        try {
+
+            val request = Request.Builder()
+                .url(server.url("/fixture.bin"))
+                .build()
+
+            assertThrows(IOException::class.java) {
+
+                RandomAccessFile(file, "rw").use { dest ->
+
+                    engine.download(request, 2) { _, _ ->
+
+                        dest.setLength(0)
+                        dest.channel
+                    }
+                }
+            }
+
+            val exact = file.length() == data.size.toLong() &&
+                file.readBytes().contentEquals(data)
+
+            assertTrue(
+                "failed prefix must never yield a complete artifact",
+                !exact
+            )
+
+        } finally {
+
+            server.shutdown()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun cancelDuringGatedPrefixStopsTransfer() {
+
+        val data = pattern(8 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            probeThrottleBytesPerSecond = 131_072L
+        )
+
+        val engineRef = AtomicReference<FluxEngine>()
+
+        val canceller = Thread {
+
+            val deadline = System.nanoTime() +
+                TimeUnit.SECONDS.toNanos(10)
+
+            while (
+                fixture.segmentRequests.get() < 1 &&
+                System.nanoTime() < deadline
+            ) {
+                Thread.sleep(5)
+            }
+
+            engineRef.get()?.cancel()
+        }
+
+        val server = MockWebServer()
+        server.dispatcher = fixture.dispatcher()
+        server.start()
+
+        val file = File.createTempFile(
+            "flux-gated-cancel",
+            ".bin"
+        )
+
+        val engine = FluxEngine(
+            client(),
+            headerGatedActivation = true
+        )
+
+        engineRef.set(engine)
+        canceller.start()
+
+        try {
+
+            val request = Request.Builder()
+                .url(server.url("/fixture.bin"))
+                .build()
+
+            assertThrows(CancellationException::class.java) {
+
+                RandomAccessFile(file, "rw").use { dest ->
+
+                    engine.download(request, 4) { _, _ ->
+
+                        dest.setLength(0)
+                        dest.channel
+                    }
+                }
+            }
+
+        } finally {
+
+            canceller.join(5_000)
+            server.shutdown()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun storageOpenFailureNeverActivatesWorkers() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(data)
+
+        val server = MockWebServer()
+        server.dispatcher = fixture.dispatcher()
+        server.start()
+
+        val engine = FluxEngine(
+            client(),
+            headerGatedActivation = true
+        )
+
+        try {
+
+            val request = Request.Builder()
+                .url(server.url("/fixture.bin"))
+                .build()
+
+            assertThrows(IOException::class.java) {
+
+                engine.download(request, 2) { _, _ ->
+                    throw IOException("no space")
+                }
+            }
+
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun tinyRemainderCompletesExactWithoutActivation() {
+
+        val data = pattern(262_144 + 1_000)
+        val fixture = FluxFaultFixture(data)
+
+        val (file, _, _) =
+            download(fixture, workers = 8, gated = true)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun etagChangeFallsBackExactWhileGated() {
+
+        for (seed in 1..3) {
+
+            val data = pattern(4 * 1024 * 1024 + seed * 321)
+            val fixture = FluxFaultFixture(
+                data,
+                changeETagAfterSegments = 0
+            )
+
+            val (file, _, result) =
+                download(fixture, workers = 2, gated = true)
+
+            try {
+
+                assertExact(file, data)
+                assertEquals(1, result.workers)
+
+            } finally {
+                file.delete()
+            }
+        }
+    }
 }

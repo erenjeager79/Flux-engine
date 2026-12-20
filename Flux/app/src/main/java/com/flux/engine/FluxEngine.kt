@@ -1041,7 +1041,12 @@ class FluxEngine(
 
             schedule.stop()
 
-            stopGroup()
+            // F3.2: in gated mode the prefix stream is still
+            // transferring on the calling thread when workers
+            // finish; stopGroup() would cancel its call.
+            if (!gatedPrefixPending) {
+                stopGroup()
+            }
 
             pool.shutdown()
 
@@ -1374,6 +1379,8 @@ class FluxEngine(
                 }
             }
 
+            var prefixSwallowed = false
+
             try {
 
                 copy(
@@ -1385,33 +1392,45 @@ class FluxEngine(
 
             } catch (t: Throwable) {
 
-                // Prefix failed: stop gated workers, wait for
-                // their cleanup, then propagate the original
-                // failure. No fallback can reuse a half-written
-                // prefix under a broken probe stream.
-                // If the prefix failure is collateral ("Canceled"
-                // from stopGroup after a worker failure), surface
-                // the worker root cause instead of the symptom.
+                // Prefix failed: stop gated workers WITHOUT
+                // cancelling the whole engine (the tail fallback
+                // must stay viable), wait for their cleanup.
+                // A collateral "Canceled" prefix failure caused
+                // by a gated worker's RangeRejected is swallowed
+                // so the tail's single-stream fallback handles
+                // it; other worker failures surface as root cause.
+                // A genuine prefix failure propagates as before.
                 gatedThread?.let { thread ->
 
-                    cancel()
+                    scheduler?.stop()
+                    stopGroup()
                     thread.join()
 
                     if (t.message == "Canceled") {
 
-                        gatedOutcome.get()
+                        val failure = gatedOutcome.get()
                             ?.exceptionOrNull()
-                            ?.let { throw it }
+
+                        if (failure is RangeRejected) {
+
+                            metrics.discardMilestones()
+                            prefixSwallowed = true
+
+                        } else if (failure != null) {
+
+                            throw failure
+                        }
                     }
                 }
 
-                throw t
+                if (!prefixSwallowed) throw t
             }
 
-            // F2.4: probe body fully transferred; parallel
-            // workers may now start. This is the measured
-            // sequential dependency on the startup path.
-            metrics.markProbeComplete()
+            // F2.4: probe body fully transferred (or, when
+            // swallowed, discarded with the abandoned attempt).
+            if (!prefixSwallowed) {
+                metrics.markProbeComplete()
+            }
 
             null
         }
