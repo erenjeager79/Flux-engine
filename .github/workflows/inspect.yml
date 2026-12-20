@@ -713,13 +713,13 @@ jobs:
                       "beginPublish",
                       "contentResolver.update",
                       ".delete()",
-                      "Room",
+                                            "Room",
                       "onDestroy",
                       "onSaveInstanceState"
                   ]
               )
 
-                    def source_excerpt(name):
+          def source_excerpt(name):
 
               text = files[name]
 
