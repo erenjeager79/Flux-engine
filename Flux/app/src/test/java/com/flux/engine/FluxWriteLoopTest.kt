@@ -13,6 +13,7 @@ import org.junit.Test
 
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.ReadableByteChannel
@@ -161,6 +162,13 @@ class FluxWriteLoopTest {
             size: Long,
             shared: Boolean
         ): FileLock = throw UnsupportedOperationException()
+
+        override fun map(
+            mode: FileChannel.MapMode,
+            position: Long,
+            size: Long
+        ): MappedByteBuffer =
+            throw UnsupportedOperationException()
 
         override fun implCloseChannel() = Unit
     }
