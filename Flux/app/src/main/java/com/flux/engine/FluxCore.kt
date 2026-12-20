@@ -249,6 +249,8 @@ class FluxScheduler(
     private val pending =
         ArrayDeque<FluxLease>()
 
+        // FLUX C.05: committed bytes in current measurement window
+    private var windowBytes = 0L
     private var nextId = 0L
     private var cursor = start
 
@@ -258,7 +260,7 @@ class FluxScheduler(
     private var peak = initialWorkers
 
     private var lastTune = nanoTime()
-    private var lastBytes = 0L
+
     private var previousRate = 0.0
     private var smoothed = 0.0
 
@@ -387,13 +389,19 @@ class FluxScheduler(
                 target = maxOf(2, target / 2)
             }
 
-            // FLUX C.04: invalidate obsolete trial
+                        // FLUX C.04: invalidate obsolete trial
             trialWorkers = 0
             stableWindows = 0
             baseline = 0.0
 
-            lastTune = nanoTime()
+            // FLUX C.05: invalidate obsolete measurements
+            windowBytes = 0L
+            previousRate = 0.0
+            smoothed = 0.0
 
+            // Exclude mandatory retry delay from adaptive sampling
+            lastTune = retryUntil
+            
             gate.notifyAll()
         }
     }
@@ -636,19 +644,28 @@ class FluxScheduler(
                 lease.sampledBytes = 0L
             }
 
-            if (!adaptive) return
+                        if (!adaptive) return
+
+            // FLUX C.05: ignore in-flight adaptive samples
+            // during mandatory server backoff.
+            if (now < retryUntil) return
+
+            // FLUX C.09 / C.10:
+            // Count successfully committed increments only.
+            // Initial probe bytes and out-of-order global
+            // progress snapshots cannot inflate this rate.
+            windowBytes += amount.toLong()
 
             val elapsed = now - lastTune
-
 
             if (elapsed < 3_000_000_000L) return
 
             val rate =
-                (totalBytes - lastBytes)
-                    .coerceAtLeast(0L) *
-                    1_000_000_000.0 / elapsed
+                windowBytes *
+                1_000_000_000.0 / elapsed
 
-            lastBytes = totalBytes
+            windowBytes = 0L
+
             lastTune = now
 
             if (rate <= 0.0) return
