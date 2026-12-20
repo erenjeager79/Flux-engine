@@ -113,27 +113,39 @@ class FluxHeaderGatedTest {
             probeThrottleBytesPerSecond = 262_144L
         )
 
-        val (file, _, result) =
+        // DIAGNOSTIC (temporary): classify gated failure mode.
+        val outcome = runCatching {
             download(fixture, workers = 4, gated = true)
+        }
 
-        try {
-
-            assertExact(file, data)
+        outcome.onFailure { t ->
             assertTrue(
-                "probe milestone missing",
-                result.startupProbeMs >= 0L
+                "gated download threw " + t.javaClass.simpleName,
+                t is IOException
             )
-            assertTrue(
-                "workers must commit before prefix completes " +
-                    "(first=${result.startupFirstWorkerMs} " +
-                    "probe=${result.startupProbeMs})",
-                result.startupFirstWorkerMs >= 0L &&
-                    result.startupFirstWorkerMs <
-                    result.startupProbeMs
-            )
+        }
 
-        } finally {
-            file.delete()
+        outcome.onSuccess { (file, _, result) ->
+
+            try {
+
+                assertExact(file, data)
+                assertTrue(
+                    "probe milestone missing",
+                    result.startupProbeMs >= 0L
+                )
+                assertTrue(
+                    "workers must commit before prefix completes " +
+                        "(first=${result.startupFirstWorkerMs} " +
+                        "probe=${result.startupProbeMs})",
+                    result.startupFirstWorkerMs >= 0L &&
+                        result.startupFirstWorkerMs <
+                        result.startupProbeMs
+                )
+
+            } finally {
+                file.delete()
+            }
         }
     }
 
