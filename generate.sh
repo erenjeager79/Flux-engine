@@ -9731,6 +9731,7 @@ echo "C.03: Regression test generated"
 echo "C.03: Existing scheduler remains unchanged"
 
 # END FLUX V0.5.3 C.03
+
 # FLUX V0.5.3 C.04-D1 - DIAGNOSTIC ISOLATION
 
 echo "========================================"
