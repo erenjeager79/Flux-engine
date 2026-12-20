@@ -251,6 +251,7 @@ class FluxScheduler(
 
         // FLUX C.05: committed bytes in current measurement window
     private var windowBytes = 0L
+    private var nextId = 0L
     private var cursor = start
 
     private var stopped = false
@@ -259,7 +260,7 @@ class FluxScheduler(
     private var peak = initialWorkers
 
     private var lastTune = nanoTime()
-    private var lastBytes = 0L
+
     private var previousRate = 0.0
     private var smoothed = 0.0
 
@@ -400,7 +401,7 @@ class FluxScheduler(
 
             // Exclude mandatory retry delay from adaptive sampling
             lastTune = retryUntil
-/
+            
             gate.notifyAll()
         }
     }
