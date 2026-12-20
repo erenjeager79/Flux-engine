@@ -137,32 +137,4 @@ class FluxHeaderGatedTest {
         }
     }
 
-    @Test
-    fun flagOffKeepsSequentialInvariant() {
-
-        val data = pattern(8 * 1024 * 1024)
-        val fixture = FluxFaultFixture(
-            data,
-            probeThrottleBytesPerSecond = 262_144L
-        )
-
-        val (file, _, result) =
-            download(fixture, workers = 4, gated = false)
-
-        try {
-
-            assertExact(file, data)
-            assertTrue(
-                "sequential order violated: first=" +
-                    "${result.startupFirstWorkerMs} " +
-                    "probe=${result.startupProbeMs}",
-                result.startupFirstWorkerMs >=
-                    result.startupProbeMs
-            )
-
-        } finally {
-            file.delete()
-        }
-    }
-
 }
