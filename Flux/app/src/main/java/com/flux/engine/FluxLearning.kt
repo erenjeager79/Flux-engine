@@ -200,7 +200,8 @@ class FluxLearning(
         bytes: Long,
         speed: Double,
         retries: Int,
-        elapsedMs: Long
+        elapsedMs: Long,
+        attributionValid: Boolean
     ) {
 
         if (
@@ -222,9 +223,9 @@ class FluxLearning(
 
         // The sole call site is MainActivity's post-verification,
         // post-publication success path, hence verified/published.
-        // Worker attribution is corrected separately (F1.2); the
-        // speed value itself is the engine's measured end-to-end
-        // rate for this completed transfer.
+        // Worker attribution is the caller's dominant-productive
+        // determination (F1.2): workers here is that dominant
+        // count and attributionValid reports majority byte share.
         val observation = FluxLearnObservation(
             usefulBytes = bytes,
             elapsedMs = elapsedMs,
@@ -234,7 +235,7 @@ class FluxLearning(
             published = true,
             speedLimited = false,
             networkUnchanged = true,
-            attributionValid = true
+            attributionValid = attributionValid
         )
 
         val updated = FluxLearnRulesV2.success(

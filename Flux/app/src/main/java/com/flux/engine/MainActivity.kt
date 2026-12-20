@@ -1163,17 +1163,15 @@ class MainActivity : Activity() {
                 val finalSpeed =
                     result.bytes * 1000.0 / elapsed
 
+                // F1.2 (P09 SS04): credit the dominant productive
+                // worker count by attributed byte share, never the
+                // requested/target/peak count. No majority holder
+                // means attribution is invalid (learning skips).
                 val recordedWorkers =
-                    if (result.workers == 1) {
-                        1
-                    } else if (selected == 0) {
-                        minOf(
-                            learned,
-                            result.workers
-                        )
-                    } else {
-                        result.workers
-                    }
+                    result.dominantWorkers.coerceIn(1, 16)
+
+                val attributionValid =
+                    result.dominantShare >= 0.50
 
                 runCatching {
 
@@ -1185,7 +1183,8 @@ class MainActivity : Activity() {
                         result.bytes,
                         finalSpeed,
                         task.retries.get(),
-                        elapsed
+                        elapsed,
+                        attributionValid
                     )
                 }
 

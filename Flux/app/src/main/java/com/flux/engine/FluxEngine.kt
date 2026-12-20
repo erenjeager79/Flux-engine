@@ -64,7 +64,12 @@ object FluxSplitter {
 data class FluxResult(
     val bytes: Long,
     val workers: Int,
-    val mode: String
+    val mode: String,
+    // F1.2 (P09 SS04): dominant productive workers by attributed
+    // byte share, and that share (0.0..1.0). Learning credits
+    // these, never the requested/target/peak counts above.
+    val dominantWorkers: Int = 1,
+    val dominantShare: Double = 1.0
 )
 
 private data class ChunkTask(
@@ -90,6 +95,11 @@ class FluxEngine(
     val controller = FluxController()
 
     val metrics = FluxMetrics()
+
+    // F1.2: per-transfer productive-concurrency histogram.
+    // Engine instances are single-use (startedOnce), so this is
+    // naturally scoped to one transfer.
+    private val workerHistogram = FluxWorkerHistogram()
 
     private val watchdog = FluxWatchdog(metrics)
 
@@ -221,6 +231,12 @@ class FluxEngine(
 
         metrics.observeWorkers(active)
 
+        workerHistogram.onSample(
+            active,
+            metrics.elapsed(),
+            downloaded.get()
+        )
+
         val rangeRequest =
             request.header("Range") != null
 
@@ -249,7 +265,13 @@ class FluxEngine(
                 workerCall.remove()
             }
 
-            activeWorkers.decrementAndGet()
+            val stopped = activeWorkers.decrementAndGet()
+
+            workerHistogram.onSample(
+                stopped,
+                metrics.elapsed(),
+                downloaded.get()
+            )
 
             synchronized(lock) {
                 calls.remove(call)
@@ -496,7 +518,38 @@ class FluxEngine(
 
         checkRunning()
 
-        return FluxResult(bytes, 1, reason)
+        val dominant = dominantWorkers()
+
+        return FluxResult(
+            bytes,
+            1,
+            reason,
+            dominant.first,
+            dominant.second
+        )
+    }
+
+    /**
+     * F1.2: flushes the histogram and resolves attribution.
+     * No samples at all means the transfer ran outside the
+     * parallel machinery (single-stream by construction):
+     * dominant 1 at full share. Samples with zero attributed
+     * bytes (e.g. zero-byte resource) report absent dominance.
+     */
+    private fun dominantWorkers(): Pair<Int, Double> {
+
+        workerHistogram.finish(
+            metrics.elapsed(),
+            downloaded.get()
+        )
+
+        workerHistogram.dominant()?.let { return it }
+
+        return if (workerHistogram.sampled) {
+            1 to 0.0
+        } else {
+            1 to 1.0
+        }
     }
 
     private fun single(
@@ -1115,10 +1168,14 @@ class FluxEngine(
                     throw IOException("Storage mismatch")
                 }
 
+                val dominant = dominantWorkers()
+
                 return@execute FluxResult(
                     bytes,
                     1,
-                    mode
+                    mode,
+                    dominant.first,
+                    dominant.second
                 )
             }
 
@@ -1253,10 +1310,14 @@ class FluxEngine(
 
         checkRunning()
 
+        val dominant = dominantWorkers()
+
         return FluxResult(
             size,
             usedWorkers,
-            if (isAdaptive) "Adaptive" else "Parallel"
+            if (isAdaptive) "Adaptive" else "Parallel",
+            dominant.first,
+            dominant.second
         )
     }
 }
