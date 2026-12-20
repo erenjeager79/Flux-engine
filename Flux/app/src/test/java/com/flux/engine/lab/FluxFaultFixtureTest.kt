@@ -33,7 +33,7 @@ class FluxFaultFixtureTest {
         fixture: FluxFaultFixture,
         workers: Int,
         path: String = "/fixture.bin"
-    ): Pair<File, FluxEngine> {
+    ): Triple<File, FluxEngine, com.flux.engine.FluxResult> {
 
         val server = MockWebServer()
         server.dispatcher = fixture.dispatcher()
@@ -57,7 +57,10 @@ class FluxFaultFixtureTest {
                 .url(server.url(path))
                 .build()
 
-            RandomAccessFile(file, "rw").use { dest ->
+            val result = RandomAccessFile(
+                file,
+                "rw"
+            ).use { dest ->
 
                 engine.download(request, workers) { _, _ ->
 
@@ -67,7 +70,7 @@ class FluxFaultFixtureTest {
                 }
             }
 
-            return file to engine
+            return Triple(file, engine, result)
 
         } finally {
 
@@ -93,7 +96,7 @@ class FluxFaultFixtureTest {
             malformedContentRange = true
         )
 
-        val (file, _) = download(fixture, workers = 2)
+        val (file, _, _) = download(fixture, workers = 2)
 
         try {
             assertExact(file, data)
@@ -162,58 +165,30 @@ class FluxFaultFixtureTest {
     }
 
     @Test
-    fun midTransferETagChangeAborts() {
+    fun midTransferETagChangeFallsBackSingleStreamExact() {
 
+        // Engine contract (pinned by FluxEngineTest
+        // .changedETagCannotMixVersions): a worker that sees a
+        // changed validator raises RangeRejected; the parallel
+        // transfer aborts and restarts as a single stream of
+        // the new version — artifacts are never mixed-version.
         val data = pattern(4 * 1024 * 1024 + 321)
         val fixture = FluxFaultFixture(
             data,
             changeETagAfterSegments = 0
         )
 
-        val file = File.createTempFile(
-            "flux-identity-change-test",
-            ".bin"
-        )
-
-        val server = MockWebServer()
-        server.dispatcher = fixture.dispatcher()
-        server.start()
-
-        val client = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .build()
+        val (file, _, result) =
+            download(fixture, workers = 2)
 
         try {
 
-            val engine = FluxEngine(client)
-
-            val request = Request.Builder()
-                .url(server.url("/fixture.bin"))
-                .build()
-
-            try {
-
-                RandomAccessFile(file, "rw").use { dest ->
-
-                    engine.download(request, 2) { _, _ ->
-
-                        dest.setLength(0)
-
-                        dest.channel
-                    }
-                }
-
-                fail("identity change must abort the transfer")
-
-            } catch (expected: IOException) {
-
-                assertTrue(fixture.segmentRequests.get() >= 1)
-            }
+            assertTrue(fixture.segmentRequests.get() >= 1)
+            assertEquals(1, result.workers)
+            assertExact(file, data)
 
         } finally {
 
-            server.shutdown()
             file.delete()
         }
     }
@@ -229,7 +204,7 @@ class FluxFaultFixtureTest {
 
         val started = System.nanoTime()
 
-        val (file, _) = download(fixture, workers = 1)
+        val (file, _, _) = download(fixture, workers = 1)
 
         val elapsedMs =
             (System.nanoTime() - started) / 1_000_000L
