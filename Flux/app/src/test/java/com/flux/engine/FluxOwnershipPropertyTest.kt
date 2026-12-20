@@ -45,8 +45,9 @@ class FluxOwnershipPropertyTest {
             endExclusive,
             maximum,
             maximum,
-            false
-        ) { nowNs }
+            false,
+            nanoTime = { nowNs }
+        )
 
         // worker -> model cursor (mirrors scheduler bounds)
         val active = mutableMapOf<Int, FluxLease>()
@@ -291,8 +292,9 @@ class FluxOwnershipPropertyTest {
             32L * 1024 * 1024,
             2,
             2,
-            false
-        ) { nowNs }
+            false,
+            nanoTime = { nowNs }
+        )
 
         val lease = scheduler.acquire(0)
             ?: error("expected initial lease")
@@ -324,8 +326,9 @@ class FluxOwnershipPropertyTest {
             32L * 1024 * 1024,
             2,
             2,
-            false
-        ) { nowNs }
+            false,
+            nanoTime = { nowNs }
+        )
 
         val lease = scheduler.acquire(0)
             ?: error("expected initial lease")
