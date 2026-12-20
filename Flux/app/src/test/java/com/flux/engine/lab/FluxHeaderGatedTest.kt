@@ -165,4 +165,91 @@ class FluxHeaderGatedTest {
         }
     }
 
+    @Test
+    fun malformedContentRangeNeverActivates() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            malformedContentRange = true
+        )
+
+        val (file, _, _) =
+            download(fixture, workers = 2, gated = true)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun weakETagNeverActivates() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            weakETag = true
+        )
+
+        val (file, _, _) =
+            download(fixture, workers = 2, gated = true)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun tinyRemainderCompletesExactWithoutActivation() {
+
+        val data = pattern(262_144 + 1_000)
+        val fixture = FluxFaultFixture(data)
+
+        val (file, _, _) =
+            download(fixture, workers = 8, gated = true)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(0, fixture.segmentRequests.get())
+
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun etagChangeFallsBackExactWhileGated() {
+
+        for (seed in 1..3) {
+
+            val data = pattern(4 * 1024 * 1024 + seed * 321)
+            val fixture = FluxFaultFixture(
+                data,
+                changeETagAfterSegments = 0
+            )
+
+            val (file, _, result) =
+                download(fixture, workers = 2, gated = true)
+
+            try {
+
+                assertExact(file, data)
+                assertEquals(1, result.workers)
+
+            } finally {
+                file.delete()
+            }
+        }
+    }
 }
