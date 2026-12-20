@@ -9731,7 +9731,146 @@ echo "C.03: Regression test generated"
 echo "C.03: Existing scheduler remains unchanged"
 
 # END FLUX V0.5.3 C.03
+# FLUX V0.5.3 C.04-R2 - VERIFIED BACKOFF CORRECTION
 
+echo "========================================"
+echo "FLUX C.04-R2 CORRECTION START"
+echo "========================================"
+
+python3 <<'PY'
+from pathlib import Path
+import hashlib
+
+core = Path(
+    "app/src/main/java/com/flux/engine/FluxCore.kt"
+)
+
+if not core.is_file():
+    raise SystemExit(
+        "C.04-R2 ERROR: FluxCore.kt missing"
+    )
+
+original = core.read_bytes()
+
+actual_hash = hashlib.sha256(
+    original
+).hexdigest()
+
+expected_hash = (
+    "e7c097783121ee8c54067114c870a26b"
+    "26115d0766162c52fc94903f638ad150"
+)
+
+print("C.04-R2 INPUT SHA256:", actual_hash)
+
+if actual_hash != expected_hash:
+    raise SystemExit(
+        "C.04-R2 ERROR: Unexpected scheduler fingerprint"
+    )
+
+source = original.decode("utf-8")
+
+start_token = "fun backoff(durationMs: Long) {"
+end_token = "fun awaitPermission("
+
+if source.count(start_token) != 1:
+    raise SystemExit(
+        "C.04-R2 ERROR: Backoff declaration mismatch"
+    )
+
+start = source.index(start_token)
+
+end = source.find(end_token, start)
+
+if end == -1:
+    raise SystemExit(
+        "C.04-R2 ERROR: Backoff boundary missing"
+    )
+
+backoff = source[start:end]
+
+anchor = "            lastTune = nanoTime()"
+
+if backoff.count(anchor) != 1:
+    raise SystemExit(
+        "C.04-R2 ERROR: Timing anchor mismatch"
+    )
+
+if "trialWorkers = 0" in backoff:
+    raise SystemExit(
+        "C.04-R2 ERROR: Trial reset already exists"
+    )
+
+if "target = maxOf(2, target / 2)" not in backoff:
+    raise SystemExit(
+        "C.04-R2 ERROR: Worker reduction mismatch"
+    )
+
+correction = """            // FLUX C.04: invalidate obsolete trial
+            trialWorkers = 0
+            stableWindows = 0
+            baseline = 0.0
+
+"""
+
+updated_backoff = backoff.replace(
+    anchor,
+    correction + anchor,
+    1
+)
+
+result = (
+    source[:start]
+    + updated_backoff
+    + source[end:]
+)
+
+if result.replace(correction, "", 1) != source:
+    raise SystemExit(
+        "C.04-R2 ERROR: Unexpected source changes"
+    )
+
+core.write_text(
+    result,
+    encoding="utf-8"
+)
+
+verified = core.read_text(encoding="utf-8")
+
+if verified != result:
+    raise SystemExit(
+        "C.04-R2 ERROR: Written source mismatch"
+    )
+
+print()
+print("C.04-R2: CORRECTION APPLIED")
+print("C.04-R2: Trial workers cleared")
+print("C.04-R2: Stable windows cleared")
+print("C.04-R2: Trial baseline cleared")
+print("C.04-R2: Retry deadline unchanged")
+print("C.04-R2: Existing limits unchanged")
+
+print()
+print("===== CORRECTED BACKOFF =====")
+print(updated_backoff)
+print("===== END CORRECTED BACKOFF =====")
+
+print()
+print(
+    "C.04-R2 OUTPUT SHA256:",
+    hashlib.sha256(
+        core.read_bytes()
+    ).hexdigest()
+)
+
+print("C.04-R2: Gradle verification required")
+PY
+
+echo "========================================"
+echo "FLUX C.04-R2 CORRECTION END"
+echo "========================================"
+
+# END FLUX V0.5.3 C.04-R2
 # FLUX V0.5.3 C.04-D1 - DIAGNOSTIC ISOLATION
 
 echo "========================================"
