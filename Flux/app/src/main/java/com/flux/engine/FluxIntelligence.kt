@@ -26,6 +26,9 @@ object FluxPolicy {
     fun score(profile: FluxProfile): Double {
 
         if (
+            !profile.speed.isFinite() ||
+            !profile.retries.isFinite() ||
+            profile.retries < 0.0 ||
             profile.speed <= 0.0 ||
             profile.samples <= 0
         ) {

@@ -1171,7 +1171,8 @@ class MainActivity : Activity() {
                         recordedWorkers,
                         result.bytes,
                         finalSpeed,
-                        task.retries.get()
+                        task.retries.get(),
+                        elapsed
                     )
                 }
 
