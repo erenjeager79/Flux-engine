@@ -83,6 +83,47 @@ class FluxMetricsClockTest {
     }
 
     @Test
+    fun discardClearsStaleMilestones() {
+
+        val clock = FakeClock()
+        val metrics = FluxMetrics { clock.nowNs }
+
+        clock.advanceMs(30)
+        metrics.progress(95, 100)
+        assertTrue(
+            metrics.report(95L).contains("50% reached: 30 ms")
+        )
+
+        // F1.5: fallback abandons the attempt; its milestones
+        // must not contaminate the new attempt's evidence.
+        metrics.discardMilestones()
+
+        val report = metrics.report(95L)
+        assertTrue(report.contains("50% reached: --"))
+        assertTrue(report.contains("85% reached: --"))
+        assertTrue(report.contains("95% reached: --"))
+    }
+
+    @Test
+    fun milestonesReRecordAfterDiscard() {
+
+        val clock = FakeClock()
+        val metrics = FluxMetrics { clock.nowNs }
+
+        clock.advanceMs(30)
+        metrics.progress(60, 100)
+        metrics.discardMilestones()
+
+        clock.advanceMs(70)
+        metrics.progress(50, 100)
+
+        // Reaches 50% again at 100 ms in the new attempt.
+        assertTrue(
+            metrics.report(50L).contains("50% reached: 100 ms")
+        )
+    }
+
+    @Test
     fun finalFiveComputedInSameOrigin() {
 
         val clock = FakeClock()

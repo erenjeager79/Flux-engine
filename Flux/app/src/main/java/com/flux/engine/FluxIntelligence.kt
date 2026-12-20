@@ -190,6 +190,18 @@ class FluxMetrics(
         }
     }
 
+    /**
+     * F1.5: discards milestone evidence from an abandoned
+     * attempt (e.g. range-rejected fallback to single-stream).
+     * Stale milestones must never contaminate the fallback
+     * attempt's measurements; later progress re-records them.
+     */
+    fun discardMilestones() {
+        half.set(-1)
+        eightyFive.set(-1)
+        ninetyFive.set(-1)
+    }
+
     fun recordStall(duration: Long) {
 
         stalls.incrementAndGet()

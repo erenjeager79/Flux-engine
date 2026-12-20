@@ -1137,6 +1137,7 @@ class FluxEngine(
 
             if (response.code in listOf(400, 403, 405, 416, 501)) {
                 fallbackReason = "Single: range rejected"
+                metrics.discardMilestones()
                 return@execute null
             }
 
@@ -1201,6 +1202,7 @@ class FluxEngine(
                 !STRONG_ETAG.matches(tag)
             ) {
                 fallbackReason = "Single: no strong ETag"
+                metrics.discardMilestones()
                 return@execute null
             }
 
