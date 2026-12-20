@@ -40,23 +40,24 @@ Present in the folder and imported (16 package texts):
 | P14.txt | FLUX BACKGROUND — Android execution (T15) | 13242 |
 | P16.txt | FLUX INTERFACE — professional Android UX (T17–T18) | 17210 |
 | P17.txt | FLUX ADVANCED TRANSPORT — Cronet/HTTP-3/native (T19) | 12344 |
+| P18.txt | FLUX ENGINEERING GUARDIAN — verification/debugging (automation) | 17448 |
 | P20.txt | Integration Amendment V6.1 — cross-system corrections | 20456 |
 
-Post-import supplements: **P16.txt** and **P17.txt** were not in the Drive
-folder. The owner delivered their full texts in chat on 2026-12-20 (after
-`MANIFEST.txt` was written); they are archived here as supplied, with only
-the chat client's markup normalized (auto-links `[x](http://…)` back to
-plain names/URLs, code fences removed). They are the supplements beyond the
-21 Drive files — everything else in this folder is byte-identical to the
-Drive archive. P17 was delivered twice in chat; the two copies are
-token-identical (verified by whitespace/numbering-normalized diff), so per
-the P03/P11 duplicate precedent a single canonical copy is kept — the
-second, cleaner-formatted delivery (12,344 bytes).
+Post-import supplements: **P16.txt**, **P17.txt**, and **P18.txt** were not
+in the Drive folder. The owner delivered their full texts in chat on
+2026-12-20 (after `MANIFEST.txt` was written); they are archived here as
+supplied, with only the chat client's markup normalized (auto-links
+`[x](http://…)` back to plain names/URLs, code fences removed). They are
+the supplements beyond the 21 Drive files — everything else in this folder
+is byte-identical to the Drive archive. P17 was delivered twice in chat;
+the two copies are token-identical (verified by whitespace/numbering-
+normalized diff), so per the P03/P11 duplicate precedent a single
+canonical copy is kept — the second, cleaner-formatted delivery
+(12,344 bytes).
 
 Not present — cannot be imported, and not fabricated:
 
 - **P15 FLUX STORAGE (T16),
-  P18 FLUX ENGINEERING GUARDIAN,
   P19 Master Integration/Delivery Contract (T20)** — no such files exist in
   the Drive folder and their texts have not yet been re-delivered. Per
   `MANIFEST.txt` they are NOT ARCHIVED: their delivered
@@ -79,7 +80,7 @@ Not present — cannot be imported, and not fabricated:
 Total: 21 files, matching the 21 files in the Drive folder. Nothing added,
 nothing omitted, nothing edited. `CHECKSUMS.md5` (same folder) lists the MD5
 of every imported file; `md5sum -c CHECKSUMS.md5` from `docs/engineering-v6/`
-verifies all 21 — plus the post-import P16/P17 supplements (23 entries).
+verifies all 21 — plus the post-import P16/P17/P18 supplements (24 entries).
 
 ## One stale statement in the Drive files, left untouched on purpose
 
