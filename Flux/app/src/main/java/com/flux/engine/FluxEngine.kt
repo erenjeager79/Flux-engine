@@ -290,17 +290,11 @@ class FluxEngine(
 
     private fun httpError(response: Response): Nothing {
 
-        if (
-            response.code in setOf(
-                408, 429, 500, 502, 503, 504
-            )
-        ) {
-            throw FluxHttpException(
-                response.code,
-                response.header("Retry-After")
-            )
-        }
-
+        // F1.7: every HTTP status is the same typed exception;
+        // retryable() alone decides by status. (Splitting
+        // non-retryable statuses into plain IOException made
+        // retryable() blind-retry them: it returns true for
+        // otherwise-unclassified IOExceptions.)
         val host = response.request.url.host
 
         val reason = when (response.code) {
@@ -329,7 +323,9 @@ class FluxEngine(
             ""
         }
 
-        throw IOException(
+        throw FluxHttpException(
+            response.code,
+            retry,
             "HTTP ${response.code}: $reason | $host$suffix"
         )
     }

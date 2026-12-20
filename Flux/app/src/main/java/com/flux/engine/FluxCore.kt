@@ -140,8 +140,9 @@ object FluxRetry {
 
 class FluxHttpException(
     val status: Int,
-    val retryAfter: String?
-) : IOException("HTTP $status")
+    val retryAfter: String?,
+    detail: String? = null
+) : IOException(detail ?: "HTTP $status")
 
 class FluxStorageException(
     cause: IOException
@@ -625,6 +626,10 @@ class FluxScheduler(
 
             if (stopped) return
 
+            // F1.11: negative amounts can only come from a caller
+            // defect; never let them deflate sampling windows.
+            if (amount < 0) return
+
             lease.sampledBytes += amount
 
             val now = nanoTime()
@@ -679,6 +684,10 @@ class FluxScheduler(
             } else {
                 smoothed * 0.65 + rate * 0.35
             }
+
+            // F1.11: never emit NaN/Inf fractions from degenerate
+            // interval bounds into policy comparisons.
+            if (endExclusive <= 0L) return
 
             val fraction =
                 totalBytes.toDouble() / endExclusive

@@ -193,6 +193,91 @@ class FluxEngineMinimalTest {
     }
 
     @Test
+    fun oversizedContentRangeFallsBackAndCompletes() {
+
+        // F1.11: Content-Range values beyond Long range must be
+        // rejected as unparseable (null), never overflow-throw;
+        // the probe falls back to a plain single-stream GET.
+        val data = pattern(100_000)
+
+        val server = MockWebServer()
+
+        server.dispatcher = object : Dispatcher() {
+
+            override fun dispatch(
+                request: RecordedRequest
+            ): MockResponse {
+
+                if (request.getHeader("Range") == null) {
+
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .setHeader(
+                            "Content-Type",
+                            "application/octet-stream"
+                        )
+                        .setBody(Buffer().write(data))
+                }
+
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader(
+                        "Content-Type",
+                        "application/octet-stream"
+                    )
+                    .setHeader(
+                        "Content-Range",
+                        "bytes 0-262143/99999999999999999999999"
+                    )
+                    .setHeader("ETag", "\"overflow-v1\"")
+                    .setBody(Buffer().write(data))
+            }
+        }
+
+        server.start()
+
+        val file = File.createTempFile(
+            "flux-overflow-test",
+            ".bin"
+        )
+
+        val client = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+
+        try {
+
+            val engine = FluxEngine(client)
+
+            val request = Request.Builder()
+                .url(server.url("/fixture.bin"))
+                .build()
+
+            val result = RandomAccessFile(
+                file,
+                "rw"
+            ).use { destination ->
+
+                engine.download(request, 4) { _, _ ->
+
+                    destination.setLength(0)
+
+                    destination.channel
+                }
+            }
+
+            assertEquals(data.size.toLong(), result.bytes)
+            assertArrayEquals(data, file.readBytes())
+
+        } finally {
+
+            server.shutdown()
+            file.delete()
+        }
+    }
+
+    @Test
     fun justAboveProbeSizeCompletesExact() {
 
         // 300_000 > PROBE (262_144) but below one minimum segment
