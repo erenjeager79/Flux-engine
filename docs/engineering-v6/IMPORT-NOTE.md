@@ -39,19 +39,24 @@ Present in the folder and imported (16 package texts):
 | P13.txt | FLUX RECOVERY — persistence/crash recovery (T13–T14) | 18688 |
 | P14.txt | FLUX BACKGROUND — Android execution (T15) | 13242 |
 | P16.txt | FLUX INTERFACE — professional Android UX (T17–T18) | 17210 |
+| P17.txt | FLUX ADVANCED TRANSPORT — Cronet/HTTP-3/native (T19) | 12344 |
 | P20.txt | Integration Amendment V6.1 — cross-system corrections | 20456 |
 
-Post-import supplement: **P16.txt** was not in the Drive folder. The owner
-delivered its full text in chat on 2026-12-20 (after `MANIFEST.txt` was
-written); it is archived here as supplied, with only the chat client's
-auto-link markup (`[androidx…](http://…)`) normalized back to plain dotted
-names. It is the one supplement beyond the 21 Drive files — everything else
-in this folder is byte-identical to the Drive archive.
+Post-import supplements: **P16.txt** and **P17.txt** were not in the Drive
+folder. The owner delivered their full texts in chat on 2026-12-20 (after
+`MANIFEST.txt` was written); they are archived here as supplied, with only
+the chat client's markup normalized (auto-links `[x](http://…)` back to
+plain names/URLs, code fences removed). They are the supplements beyond the
+21 Drive files — everything else in this folder is byte-identical to the
+Drive archive. P17 was delivered twice in chat; the two copies are
+token-identical (verified by whitespace/numbering-normalized diff), so per
+the P03/P11 duplicate precedent a single canonical copy is kept — the
+second, cleaner-formatted delivery (12,344 bytes).
 
 Not present — cannot be imported, and not fabricated:
 
 - **P15 FLUX STORAGE (T16),
-  P17 FLUX ADVANCED TRANSPORT (T19), P18 FLUX ENGINEERING GUARDIAN,
+  P18 FLUX ENGINEERING GUARDIAN,
   P19 Master Integration/Delivery Contract (T20)** — no such files exist in
   the Drive folder and their texts have not yet been re-delivered. Per
   `MANIFEST.txt` they are NOT ARCHIVED: their delivered

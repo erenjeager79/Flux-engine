@@ -10,7 +10,7 @@ T19
 
 ========================================================
 
-1. OBJECTIVE
+01. OBJECTIVE
 
 ========================================================
 
@@ -44,7 +44,7 @@ Permanent inclusion requires justified benefit.
 
 ========================================================
 
-2. OFFICIAL RESEARCH
+02. OFFICIAL RESEARCH
 
 ========================================================
 
@@ -96,7 +96,7 @@ Do not blindly copy entire external engines.
 
 ========================================================
 
-3. TRANSPORT INDEPENDENCE
+03. TRANSPORT INDEPENDENCE
 
 ========================================================
 
@@ -154,7 +154,7 @@ a second transport.
 
 ========================================================
 
-4. CRONET STREAMING ARCHITECTURE
+04. CRONET STREAMING ARCHITECTURE
 
 ========================================================
 
@@ -184,23 +184,23 @@ Potential data path:
 
 Cronet callback
 
-  |
+      |
 
 Validated owned ByteBuffer
 
-  |
+      |
 
 Bounded storage admission
 
-  |
+      |
 
 Positional write
 
-  |
+      |
 
 Buffer release
 
-  |
+      |
 
 Permission for next read
 
@@ -216,7 +216,7 @@ and buffer obligations exactly once.
 
 ========================================================
 
-5. TRANSPORT SELECTION PRINCIPLE
+05. TRANSPORT SELECTION PRINCIPLE
 
 ========================================================
 
@@ -264,7 +264,7 @@ throughput may justify higher initialization cost.
 
 ========================================================
 
-6. REFERENCE TRANSPORT COST MODEL
+06. REFERENCE TRANSPORT COST MODEL
 
 ========================================================
 
@@ -272,117 +272,117 @@ package com.flux.engine
 
 data class FluxTransportEstimate(
 
-val name: String,
+    val name: String,
 
-val available: Boolean,
+    val available: Boolean,
 
-val startupSeconds: Double,
+    val startupSeconds: Double,
 
-val usefulBytesPerSecond: Double,
+    val usefulBytesPerSecond: Double,
 
-val expectedRecoverySeconds: Double,
+    val expectedRecoverySeconds: Double,
 
-val additionalProcessingSeconds: Double,
+    val additionalProcessingSeconds: Double,
 
-val uncertaintySeconds: Double
+    val uncertaintySeconds: Double
 
 )
 
 object FluxTransportCost {
 
-fun predictedSeconds(
+    fun predictedSeconds(
 
-    fileBytes: Long,
+        fileBytes: Long,
 
-    estimate: FluxTransportEstimate
+        estimate: FluxTransportEstimate
 
-): Double? {
+    ): Double? {
 
-    require(fileBytes >= 0L)
+        require(fileBytes >= 0L)
 
-    if (!estimate.available) return null
+        if (!estimate.available) return null
 
-    val e = estimate
+        val e = estimate
 
-    if (
+        if (
 
-        !e.startupSeconds.isFinite() ||
+            !e.startupSeconds.isFinite() ||
 
-        e.startupSeconds < 0.0 ||
+            e.startupSeconds < 0.0 ||
 
-        !e.usefulBytesPerSecond.isFinite() ||
+            !e.usefulBytesPerSecond.isFinite() ||
 
-        e.usefulBytesPerSecond <= 0.0 ||
+            e.usefulBytesPerSecond <= 0.0 ||
 
-        !e.expectedRecoverySeconds.isFinite() ||
+            !e.expectedRecoverySeconds.isFinite() ||
 
-        e.expectedRecoverySeconds < 0.0 ||
+            e.expectedRecoverySeconds < 0.0 ||
 
-        !e.additionalProcessingSeconds.isFinite() ||
+            !e.additionalProcessingSeconds.isFinite() ||
 
-        e.additionalProcessingSeconds < 0.0 ||
+            e.additionalProcessingSeconds < 0.0 ||
 
-        !e.uncertaintySeconds.isFinite() ||
+            !e.uncertaintySeconds.isFinite() ||
 
-        e.uncertaintySeconds < 0.0
+            e.uncertaintySeconds < 0.0
 
-    ) {
+        ) {
 
-        return null
+            return null
+
+        }
+
+        val transferSeconds =
+
+            fileBytes.toDouble() /
+
+                e.usefulBytesPerSecond
+
+        val predicted =
+
+            e.startupSeconds +
+
+            transferSeconds +
+
+            e.expectedRecoverySeconds +
+
+            e.additionalProcessingSeconds +
+
+            e.uncertaintySeconds
+
+        return predicted.takeIf {
+
+            it.isFinite() && it >= 0.0
+
+        }
 
     }
 
-    val transferSeconds =
+    fun choose(
 
-        fileBytes.toDouble() /
+        fileBytes: Long,
 
-            e.usefulBytesPerSecond
+        candidates: List<FluxTransportEstimate>
 
-    val predicted =
+    ): FluxTransportEstimate? {
 
-        e.startupSeconds +
+        return candidates.mapNotNull { candidate ->
 
-        transferSeconds +
+            val seconds =
 
-        e.expectedRecoverySeconds +
+                predictedSeconds(
 
-        e.additionalProcessingSeconds +
+                    fileBytes,
 
-        e.uncertaintySeconds
+                    candidate
 
-    return predicted.takeIf {
+                ) ?: return@mapNotNull null
 
-        it.isFinite() && it >= 0.0
+            candidate to seconds
+
+        }.minByOrNull { it.second }?.first
 
     }
-
-}
-
-fun choose(
-
-    fileBytes: Long,
-
-    candidates: List<FluxTransportEstimate>
-
-): FluxTransportEstimate? {
-
-    return candidates.mapNotNull { candidate ->
-
-        val seconds =
-
-            predictedSeconds(
-
-                fileBytes,
-
-                candidate
-
-            ) ?: return@mapNotNull null
-
-        candidate to seconds
-
-    }.minByOrNull { it.second }?.first
-
-}
 
 }
 
@@ -404,7 +404,7 @@ selection policy.
 
 ========================================================
 
-7. TRANSPORT BREAK-EVEN MODEL
+07. TRANSPORT BREAK-EVEN MODEL
 
 ========================================================
 
@@ -460,7 +460,7 @@ server behavior and connection warmth.
 
 ========================================================
 
-8. TRANSPORT FAILOVER
+08. TRANSPORT FAILOVER
 
 ========================================================
 
@@ -471,13 +471,21 @@ response.
 If an eligible transport failure occurs:
 
 1. Classify the failure.
+
 2. Establish whether fallback is appropriate.
+
 3. Stop or reconcile affected transport execution.
+
 4. Reconcile exact written intervals.
+
 5. Preserve verified compatible progress.
+
 6. Revalidate resource identity.
+
 7. Obtain appropriate alternative transport permits.
+
 8. Continue only compatible missing work.
+
 9. Record the actual failover evidence.
 
 Do not use failover to bypass server throttling,
@@ -490,7 +498,7 @@ transport.
 
 ========================================================
 
-9. TRANSPORT CONTRACT TEST SUITE
+09. TRANSPORT CONTRACT TEST SUITE
 
 ========================================================
 
