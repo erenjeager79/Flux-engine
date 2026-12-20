@@ -279,7 +279,8 @@ class FluxScheduler(
     private val adaptive: Boolean,
     private val nanoTime: () -> Long = {
         System.nanoTime()
-    }
+    },
+    private val adaptiveV2: Boolean = false
 ) {
 
     private val gate = Object()
@@ -308,6 +309,15 @@ class FluxScheduler(
     private var baseline = 0.0
 
     private var trialWorkers = 0
+
+    // F3.3 Adaptive V2 (P04): trial start instant, recent
+    // window rates for robust noise estimation, and the
+    // multiphase controller phase. Inert unless adaptiveV2.
+    private var trialStartNs = 0L
+
+    private val windowRates = mutableListOf<Double>()
+
+    private var phase = FluxPhase.BOOT
 
     private var cooldownUntil = 0L
 
@@ -369,6 +379,11 @@ class FluxScheduler(
 
     fun workerTarget(): Int =
         synchronized(gate) { target }
+
+    /** F3.3 V2 controller phase (P04 SS02); BOOT unless
+     *  adaptive transitions have occurred. */
+    fun phase(): FluxPhase =
+        synchronized(gate) { phase }
 
     fun peakTarget(): Int =
         synchronized(gate) { peak }
@@ -442,7 +457,11 @@ class FluxScheduler(
 
             // Exclude mandatory retry delay from adaptive sampling
             lastTune = retryUntil
-            
+
+            // F3.3 V2: backoff enters PRESSURE; the obsolete
+            // trial above is invalidated, never restored.
+            phase = FluxPhase.PRESSURE
+
             gate.notifyAll()
         }
     }
@@ -721,6 +740,24 @@ class FluxScheduler(
                 smoothed * 0.65 + rate * 0.35
             }
 
+            // F3.3 V2: retain recent window rates for the
+            // robust relative-noise estimate (P04 SS05).
+            windowRates.add(rate)
+
+            if (windowRates.size > 12) {
+                windowRates.removeAt(0)
+            }
+
+            if (
+                phase == FluxPhase.PRESSURE &&
+                now >= retryUntil
+            ) {
+                // Pressure cleared: re-derive concurrency from
+                // fresh evidence; never restore the obsolete
+                // pre-backoff trial (P04 SS02 RECOVER).
+                phase = FluxPhase.RECOVER
+            }
+
             // F1.11: never emit NaN/Inf fractions from degenerate
             // interval bounds into policy comparisons.
             if (endExclusive <= 0L) return
@@ -728,7 +765,26 @@ class FluxScheduler(
             val fraction =
                 totalBytes.toDouble() / endExclusive
 
-            if (fraction >= 0.80) {
+            // F3.3 V2 FINISH: stop exploration when the
+            // estimated remaining time is too short for a
+            // trial to repay its startup cost (P04 SS02/SS08),
+            // not only at a fixed fraction.
+            val remainingBytes =
+                (endExclusive - totalBytes).coerceAtLeast(0L)
+
+            val etaSeconds =
+                if (smoothed > 0.0) {
+                    remainingBytes.toDouble() / smoothed
+                } else {
+                    Double.MAX_VALUE
+                }
+
+            if (
+                fraction >= 0.80 ||
+                (adaptiveV2 && etaSeconds < 12.0)
+            ) {
+
+                phase = FluxPhase.FINISH
 
                 chunk = 2L * 1024 * 1024
 
@@ -777,14 +833,17 @@ class FluxScheduler(
                     cooldownUntil =
                         now + 12_000_000_000L
 
+                    trialWorkers = 0
+                    stableWindows = 0
+
                 } else {
 
                     cooldownUntil =
                         now + 6_000_000_000L
-                }
 
-                trialWorkers = 0
-                stableWindows = 0
+                    trialWorkers = 0
+                    stableWindows = 0
+                }
 
             } else if (
                 previousRate > 0.0 &&
@@ -815,6 +874,9 @@ class FluxScheduler(
                     peak = maxOf(peak, target)
 
                     stableWindows = 0
+
+                    trialStartNs = now
+                    phase = FluxPhase.SETTLE
 
                 } else if (
                     ratio < 0.60 &&
