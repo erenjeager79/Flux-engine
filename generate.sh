@@ -9731,3 +9731,185 @@ echo "C.03: Regression test generated"
 echo "C.03: Existing scheduler remains unchanged"
 
 # END FLUX V0.5.3 C.03
+# FLUX V0.5.3 C.04-D1 - DIAGNOSTIC ISOLATION
+
+echo "========================================"
+echo "FLUX C.04-D1 DIAGNOSTIC START"
+echo "========================================"
+
+echo "GITHUB BRANCH: ${GITHUB_REF_NAME:-unknown}"
+echo "GITHUB COMMIT: ${GITHUB_SHA:-unknown}"
+echo "RUN ID: ${GITHUB_RUN_ID:-unknown}"
+echo "RUN ATTEMPT: ${GITHUB_RUN_ATTEMPT:-unknown}"
+
+python3 <<'PY'
+from pathlib import Path
+import hashlib
+
+core = Path(
+    "app/src/main/java/com/flux/engine/FluxCore.kt"
+)
+
+test = Path(
+    "app/src/test/java/com/flux/engine/FluxBackoffTrialTest.kt"
+)
+
+if not core.is_file():
+    raise SystemExit(
+        "D1 ERROR: FluxCore.kt missing"
+    )
+
+if not test.is_file():
+    raise SystemExit(
+        "D1 ERROR: C.03 regression test missing"
+    )
+
+source = core.read_text(encoding="utf-8")
+test_source = test.read_text(encoding="utf-8")
+
+print()
+print("===== SOURCE FINGERPRINTS =====")
+
+for path in (core, test):
+    fingerprint = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+
+    print(path.name)
+    print("SHA256:", fingerprint)
+
+print()
+print("===== PATCH STATUS =====")
+
+print(
+    "C.02 CLOCK:",
+    "PRESENT"
+    if "private val nanoTime:" in source
+    else "MISSING"
+)
+
+print(
+    "C.03 TEST:",
+    "PRESENT"
+    if "serverBackoffMustInvalidateActiveTrial"
+    in test_source
+    else "MISSING"
+)
+
+print(
+    "C.04 FIX:",
+    "PRESENT"
+    if "FLUX C.04: invalidate obsolete trial"
+    in source
+    else "MISSING"
+)
+
+lines = source.splitlines()
+
+def show_function(start_token, end_token):
+    starts = [
+        i for i, line in enumerate(lines)
+        if start_token in line
+    ]
+
+    if len(starts) != 1:
+        print(
+            "Cannot uniquely locate:",
+            start_token,
+            "matches:",
+            len(starts)
+        )
+        return
+
+    start = starts[0]
+
+    end = next(
+        (
+            i for i in range(start + 1, len(lines))
+            if end_token in lines[i]
+        ),
+        min(start + 220, len(lines))
+    )
+
+    for i in range(start, end):
+        print(f"{i + 1:04d} | {lines[i]}")
+
+print()
+print("===== ACTUAL BACKOFF SOURCE =====")
+
+show_function(
+    "fun backoff(",
+    "fun awaitPermission("
+)
+
+print()
+print("===== ACTUAL ADAPTIVE LOGIC =====")
+
+show_function(
+    "fun committed(",
+    "fun complete("
+)
+
+print()
+print("===== ACTUAL REGRESSION TEST =====")
+
+for number, line in enumerate(
+    test_source.splitlines(),
+    start=1
+):
+    print(f"{number:04d} | {line}")
+
+print()
+print("===== END SOURCE DIAGNOSTICS =====")
+PY
+
+echo "Enabling full Gradle assertion reporting"
+
+cat >> app/build.gradle <<'EOF'
+
+// FLUX C.04-D1 - Full test failure diagnostics
+
+tasks.withType(
+    org.gradle.api.tasks.testing.Test
+).configureEach {
+
+    testLogging {
+
+        events "failed", "skipped"
+
+        exceptionFormat =
+            org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+
+        showExceptions = true
+
+        showCauses = true
+
+        showStackTraces = true
+    }
+
+    afterSuite { descriptor, result ->
+
+        if (descriptor.parent == null) {
+
+            println ""
+            println "===== FLUX TEST RESULTS ====="
+            println "TOTAL: ${result.testCount}"
+            println "PASSED: ${result.successfulTestCount}"
+            println "FAILED: ${result.failedTestCount}"
+            println "SKIPPED: ${result.skippedTestCount}"
+            println "RESULT: ${result.resultType}"
+            println "============================="
+        }
+    }
+}
+EOF
+
+echo "Full assertion reporting enabled"
+echo "No scheduler behavior modified"
+echo "No test assertions modified"
+
+echo "========================================"
+echo "FLUX C.04-D1 DIAGNOSTIC END"
+echo "========================================"
+
+# END FLUX V0.5.3 C.04-D1
