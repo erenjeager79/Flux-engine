@@ -252,4 +252,61 @@ class FluxHeaderGatedTest {
             }
         }
     }
+    @Test
+    fun prefixFailureAbortsWithoutCompleteArtifact() {
+
+        val data = pattern(2 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            truncateBodies = true
+        )
+
+        val file = File.createTempFile(
+            "flux-gated-prefix-fail",
+            ".bin"
+        )
+
+        val server = MockWebServer()
+        server.dispatcher = fixture.dispatcher()
+        server.start()
+
+        val engine = FluxEngine(
+            client(),
+            headerGatedActivation = true
+        )
+
+        try {
+
+            val request = Request.Builder()
+                .url(server.url("/fixture.bin"))
+                .build()
+
+            assertThrows(IOException::class.java) {
+
+                RandomAccessFile(file, "rw").use { dest ->
+
+                    engine.download(request, 2) { _, _ ->
+
+                        dest.setLength(0)
+                        dest.channel
+                    }
+                }
+            }
+
+            val exact = file.length() == data.size.toLong() &&
+                file.readBytes().contentEquals(data)
+
+            assertTrue(
+                "failed prefix must never yield a complete artifact",
+                !exact
+            )
+
+        } finally {
+
+            server.shutdown()
+            file.delete()
+        }
+    }
+
+
 }
