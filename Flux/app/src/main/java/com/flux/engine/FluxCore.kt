@@ -460,7 +460,9 @@ class FluxScheduler(
 
             // F3.3 V2: backoff enters PRESSURE; the obsolete
             // trial above is invalidated, never restored.
-            phase = FluxPhase.PRESSURE
+            if (adaptiveV2) {
+                phase = FluxPhase.PRESSURE
+            }
 
             gate.notifyAll()
         }
@@ -749,6 +751,7 @@ class FluxScheduler(
             }
 
             if (
+                adaptiveV2 &&
                 phase == FluxPhase.PRESSURE &&
                 now >= retryUntil
             ) {
@@ -784,7 +787,9 @@ class FluxScheduler(
                 (adaptiveV2 && etaSeconds < 12.0)
             ) {
 
-                phase = FluxPhase.FINISH
+                if (adaptiveV2) {
+                    phase = FluxPhase.FINISH
+                }
 
                 chunk = 2L * 1024 * 1024
 
@@ -963,7 +968,10 @@ class FluxScheduler(
                         stableWindows = 0
 
                         trialStartNs = now
-                        phase = FluxPhase.SETTLE
+
+                        if (adaptiveV2) {
+                            phase = FluxPhase.SETTLE
+                        }
                     }
 
                 } else if (
