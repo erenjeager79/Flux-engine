@@ -57,16 +57,52 @@ object FluxBuffers {
 
     private const val SIZE = 131072
 
+    // F3.1 (P08): strictly bounded. All 20 buffers are allocated
+    // up front; acquire() never allocates on exhaustion (the old
+    // poll-or-allocate fallback could grow memory without bound
+    // under contention). Engine holders are at most 16 workers
+    // plus the sequential probe, so exhaustion means a bug:
+    // fail closed with IOException instead of allocating.
+    private const val CAPACITY = 20
+
     private val available =
-        ArrayBlockingQueue<ByteArray>(20)
+        ArrayBlockingQueue<ByteArray>(CAPACITY)
+
+    // Identity set (arrays use reference equality) guarding
+    // against double-release duplicating a slot.
+    private val checkedOut = mutableSetOf<ByteArray>()
+
+    init {
+        repeat(CAPACITY) {
+            available.add(ByteArray(SIZE))
+        }
+    }
 
     fun acquire(): ByteArray {
-        return available.poll() ?: ByteArray(SIZE)
+
+        synchronized(checkedOut) {
+
+            val buffer = available.poll()
+                ?: throw IOException(
+                    "Buffer pool exhausted"
+                )
+
+            checkedOut.add(buffer)
+
+            return buffer
+        }
     }
 
     fun release(buffer: ByteArray) {
-        if (buffer.size == SIZE) {
-            available.offer(buffer)
+
+        synchronized(checkedOut) {
+
+            if (
+                checkedOut.remove(buffer) &&
+                buffer.size == SIZE
+            ) {
+                available.offer(buffer)
+            }
         }
     }
 }

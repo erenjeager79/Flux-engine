@@ -400,9 +400,28 @@ class FluxEngine(
         offset: Long
     ) {
 
+        // F3.1 (P08 SS05): reject invalid parameters and any
+        // offset/length overflow before touching storage.
+        if (offset < 0L || count < 0) {
+            throw StorageWriteException(
+                "Invalid write parameters"
+            )
+        }
+
+        if (offset > Long.MAX_VALUE - count) {
+            throw StorageWriteException(
+                "Write offset overflow"
+            )
+        }
+
         val data = ByteBuffer.wrap(buffer, 0, count)
 
         var position = offset
+
+        // Zero-progress writes are tolerated briefly (some
+        // channels return 0 transiently), then fail closed:
+        // spinning forever on a stuck channel is not progress.
+        var zeroWrites = 0
 
         while (data.hasRemaining()) {
 
@@ -414,9 +433,26 @@ class FluxEngine(
                 throw StorageWriteException(e.message ?: "Storage write failed")
             }
 
-            if (written <= 0) {
-                throw StorageWriteException("Storage write failed")
+            if (written < 0) {
+                throw StorageWriteException(
+                    "Invalid positional write result"
+                )
             }
+
+            if (written == 0) {
+
+                zeroWrites++
+
+                if (zeroWrites >= 3) {
+                    throw StorageWriteException(
+                        "Storage made no write progress"
+                    )
+                }
+
+                continue
+            }
+
+            zeroWrites = 0
 
             position += written
         }
