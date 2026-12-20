@@ -17,7 +17,7 @@ class FluxAdaptiveV2SchedulerTest {
         const val SECOND = 1_000_000_000L
     }
 
-    private fun scheduler(
+    private fun makeScheduler(
         clock: AtomicLong,
         adaptiveV2: Boolean,
         endExclusive: Long = 512L * MIB
@@ -69,7 +69,7 @@ class FluxAdaptiveV2SchedulerTest {
     fun v2TrialSettlesBeforeRollbackWhenUnproductive() {
 
         val clock = AtomicLong(0L)
-        val scheduler = scheduler(clock, adaptiveV2 = true)
+        val scheduler = makeScheduler(clock, adaptiveV2 = true)
         val lease = requireNotNull(scheduler.acquire(0))
 
         startTrial(clock, scheduler, lease)
@@ -98,7 +98,7 @@ class FluxAdaptiveV2SchedulerTest {
     fun legacyFlagOffConcludesTrialAtFirstWindow() {
 
         val clock = AtomicLong(0L)
-        val scheduler = scheduler(clock, adaptiveV2 = false)
+        val scheduler = makeScheduler(clock, adaptiveV2 = false)
         val lease = requireNotNull(scheduler.acquire(0))
 
         startTrial(clock, scheduler, lease)
@@ -117,7 +117,7 @@ class FluxAdaptiveV2SchedulerTest {
     fun backoffEntersPressureAndRecoversWithoutRestoringTrial() {
 
         val clock = AtomicLong(0L)
-        val scheduler = scheduler(clock, adaptiveV2 = true)
+        val scheduler = makeScheduler(clock, adaptiveV2 = true)
         val lease = requireNotNull(scheduler.acquire(0))
 
         startTrial(clock, scheduler, lease)
@@ -144,7 +144,7 @@ class FluxAdaptiveV2SchedulerTest {
     fun highFractionEntersFinish() {
 
         val clock = AtomicLong(0L)
-        val scheduler = scheduler(clock, adaptiveV2 = true)
+        val scheduler = makeScheduler(clock, adaptiveV2 = true)
         val lease = requireNotNull(scheduler.acquire(0))
 
         clock.addAndGet(3L * SECOND)
@@ -160,7 +160,7 @@ class FluxAdaptiveV2SchedulerTest {
     fun shortEtaEntersFinishBeforeFraction() {
 
         val clock = AtomicLong(0L)
-        val scheduler = scheduler(clock, adaptiveV2 = true)
+        val scheduler = makeScheduler(clock, adaptiveV2 = true)
         val lease = requireNotNull(scheduler.acquire(0))
 
         clock.addAndGet(3L * SECOND)
