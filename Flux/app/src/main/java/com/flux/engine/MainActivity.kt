@@ -1170,7 +1170,16 @@ class MainActivity : Activity() {
                 val recordedWorkers =
                     result.dominantWorkers.coerceIn(1, 16)
 
+                // F1.3: key learning on the negotiated protocol,
+                // not the selected client. Unknown actuals are
+                // unattributable (the rules reject the observation).
+                val negotiatedTransport =
+                    FluxProtocolAttribution.learningTransport(
+                        result.negotiatedProtocol
+                    )
+
                 val attributionValid =
+                    negotiatedTransport >= 1 &&
                     result.dominantShare >= 0.50
 
                 runCatching {
@@ -1178,7 +1187,11 @@ class MainActivity : Activity() {
                     learning.record(
                         url.host,
                         networkType,
-                        transportMode,
+                        if (negotiatedTransport >= 1) {
+                            negotiatedTransport
+                        } else {
+                            transportMode
+                        },
                         recordedWorkers,
                         result.bytes,
                         finalSpeed,
@@ -1256,6 +1269,7 @@ class MainActivity : Activity() {
                         "\nDecision: ${decision.reason}" +
                         "\nConfidence: ${decision.confidence}%" +
                         "\nRecorded worker mode: $recordedWorkers" +
+                        "\nNegotiated protocol: ${result.negotiatedProtocol.ifBlank { "unknown" }}" +
                         "\nFinal target: ${task.finalTarget}" +
                         "\nScaling rollbacks: ${task.rollbacks}" +
                         "\nFinal chunk bytes: ${task.finalChunk}" +
@@ -1303,12 +1317,23 @@ class MainActivity : Activity() {
 
                     runCatching {
 
-                        learning.failure(
-                            url.host,
-                            networkType,
-                            transportMode,
-                            learned
-                        )
+                        // F1.3: failures attribute to the actually
+                        // negotiated protocol when known; without a
+                        // response there is nothing honest to key on.
+                        val failureTransport =
+                            FluxProtocolAttribution.learningTransport(
+                                task.negotiatedProtocol
+                            )
+
+                        if (failureTransport >= 1) {
+
+                            learning.failure(
+                                url.host,
+                                networkType,
+                                failureTransport,
+                                learned
+                            )
+                        }
                     }
                 }
 

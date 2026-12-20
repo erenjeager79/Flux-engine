@@ -69,7 +69,10 @@ data class FluxResult(
     // byte share, and that share (0.0..1.0). Learning credits
     // these, never the requested/target/peak counts above.
     val dominantWorkers: Int = 1,
-    val dominantShare: Double = 1.0
+    val dominantShare: Double = 1.0,
+    // F1.3: protocol actually negotiated on the wire for this
+    // transfer (OkHttp Protocol name), "" when unattributable.
+    val negotiatedProtocol: String = ""
 )
 
 private data class ChunkTask(
@@ -158,6 +161,12 @@ class FluxEngine(
 
     @Volatile
     var mode = "Connecting"
+        private set
+
+    // F1.3: actual negotiated protocol name (e.g. "HTTP_2")
+    // captured from processed responses; "" until one is seen.
+    @Volatile
+    var negotiatedProtocol: String = ""
         private set
 
     @Volatile
@@ -498,6 +507,8 @@ class FluxEngine(
 
         validateType(response)
 
+        negotiatedProtocol = response.protocol.name
+
         val length = response.body
             ?.contentLength()
             ?: error("Missing response body")
@@ -525,7 +536,8 @@ class FluxEngine(
             1,
             reason,
             dominant.first,
-            dominant.second
+            dominant.second,
+            negotiatedProtocol
         )
     }
 
@@ -1134,6 +1146,8 @@ class FluxEngine(
 
             validateType(response)
 
+            negotiatedProtocol = response.protocol.name
+
             val range = parseRange(response)
                 ?: return@execute null
 
@@ -1175,7 +1189,8 @@ class FluxEngine(
                     1,
                     mode,
                     dominant.first,
-                    dominant.second
+                    dominant.second,
+                    negotiatedProtocol
                 )
             }
 
@@ -1317,7 +1332,8 @@ class FluxEngine(
             usedWorkers,
             if (isAdaptive) "Adaptive" else "Parallel",
             dominant.first,
-            dominant.second
+            dominant.second,
+            negotiatedProtocol
         )
     }
 }
