@@ -99,6 +99,18 @@ class MainActivity : Activity() {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
+    // F2.4: startup critical-path trace (P03). Unreached
+    // milestones render as unavailable, never fabricated.
+    private fun startupTrace(result: FluxResult): String {
+
+        fun stamp(value: Long): String =
+            if (value < 0L) "--" else "$value ms"
+
+        return "\nStartup: probe ${stamp(result.startupProbeMs)}" +
+            " · first worker ${stamp(result.startupFirstWorkerMs)}" +
+            " · 8 workers ${stamp(result.startupEightWorkersMs)}"
+    }
+
     private fun mb(value: Double): String =
         String.format(
             Locale.US,
@@ -1270,6 +1282,7 @@ class MainActivity : Activity() {
                         "\nConfidence: ${decision.confidence}%" +
                         "\nRecorded worker mode: $recordedWorkers" +
                         "\nNegotiated protocol: ${result.negotiatedProtocol.ifBlank { "unknown" }}" +
+                        startupTrace(result) +
                         "\nFinal target: ${task.finalTarget}" +
                         "\nScaling rollbacks: ${task.rollbacks}" +
                         "\nFinal chunk bytes: ${task.finalChunk}" +

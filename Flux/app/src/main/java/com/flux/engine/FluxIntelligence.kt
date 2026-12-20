@@ -149,6 +149,33 @@ class FluxMetrics(
 
     private val actualPeak = AtomicInteger(0)
 
+    // F2.4 startup critical-path trace (P03 SS02, gate N-15):
+    // elapsed ms from metrics origin to three milestones.
+    // -1 means the milestone never happened (e.g. single-stream
+    // transfers never reach the parallel milestones); P03:
+    // unavailable milestones remain unavailable.
+    private val probeComplete = AtomicLong(-1)
+    private val firstProductive = AtomicLong(-1)
+    private val eighthActive = AtomicLong(-1)
+
+    fun markProbeComplete() {
+        probeComplete.compareAndSet(-1, elapsed())
+    }
+
+    fun markFirstProductive() {
+        firstProductive.compareAndSet(-1, elapsed())
+    }
+
+    fun markEighthActive() {
+        eighthActive.compareAndSet(-1, elapsed())
+    }
+
+    fun probeCompleteMs(): Long = probeComplete.get()
+
+    fun firstProductiveMs(): Long = firstProductive.get()
+
+    fun eighthActiveMs(): Long = eighthActive.get()
+
     fun elapsed(): Long {
         return (nanoTime() - started) /
             1_000_000L
@@ -200,6 +227,10 @@ class FluxMetrics(
         half.set(-1)
         eightyFive.set(-1)
         ninetyFive.set(-1)
+        // F2.4: startup trace is attempt-scoped identically.
+        probeComplete.set(-1)
+        firstProductive.set(-1)
+        eighthActive.set(-1)
     }
 
     fun recordStall(duration: Long) {

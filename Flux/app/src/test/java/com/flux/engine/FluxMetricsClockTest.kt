@@ -138,4 +138,57 @@ class FluxMetricsClockTest {
         assertTrue(report.contains("95% reached: 200 ms"))
         assertTrue(report.contains("Final 5%: 25 ms"))
     }
+
+    @Test
+    fun startupMarkersStampFirstCrossingOnly() {
+
+        val clock = FakeClock()
+        val metrics = FluxMetrics { clock.nowNs }
+
+        assertEquals(-1L, metrics.probeCompleteMs())
+        assertEquals(-1L, metrics.firstProductiveMs())
+        assertEquals(-1L, metrics.eighthActiveMs())
+
+        clock.advanceMs(40)
+        metrics.markProbeComplete()
+
+        clock.advanceMs(10)
+        metrics.markFirstProductive()
+
+        clock.advanceMs(30)
+        metrics.markEighthActive()
+
+        // Later marks must not move stamped milestones.
+        clock.advanceMs(500)
+        metrics.markProbeComplete()
+        metrics.markFirstProductive()
+        metrics.markEighthActive()
+
+        assertEquals(40L, metrics.probeCompleteMs())
+        assertEquals(50L, metrics.firstProductiveMs())
+        assertEquals(80L, metrics.eighthActiveMs())
+    }
+
+    @Test
+    fun discardMilestonesResetsStartupTrace() {
+
+        val clock = FakeClock()
+        val metrics = FluxMetrics { clock.nowNs }
+
+        clock.advanceMs(10)
+        metrics.markProbeComplete()
+        metrics.markFirstProductive()
+        metrics.markEighthActive()
+
+        metrics.discardMilestones()
+
+        assertEquals(-1L, metrics.probeCompleteMs())
+        assertEquals(-1L, metrics.firstProductiveMs())
+        assertEquals(-1L, metrics.eighthActiveMs())
+
+        // A later fallback attempt may stamp fresh values.
+        clock.advanceMs(5)
+        metrics.markProbeComplete()
+        assertEquals(15L, metrics.probeCompleteMs())
+    }
 }

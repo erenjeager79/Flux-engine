@@ -194,6 +194,68 @@ class FluxFaultFixtureTest {
     }
 
     @Test
+    fun startupTraceOrderedOnParallelDownload() {
+
+        // 16 MiB leaves >=8 segments above the 1 MiB minimum;
+        // throttling keeps all 8 workers concurrently active
+        // so the 8-workers milestone is reached deterministically.
+        val data = pattern(16 * 1024 * 1024)
+        val fixture = FluxFaultFixture(
+            data,
+            throttleBytesPerSecond = 8_000_000L
+        )
+
+        val (file, _, result) =
+            download(fixture, workers = 8)
+
+        try {
+
+            assertExact(file, data)
+
+            assertTrue(
+                "probe milestone missing",
+                result.startupProbeMs >= 0L
+            )
+            assertTrue(
+                "first-productive milestone missing",
+                result.startupFirstWorkerMs >=
+                    result.startupProbeMs
+            )
+            assertTrue(
+                "8-workers milestone missing or unordered",
+                result.startupEightWorkersMs >=
+                    result.startupFirstWorkerMs
+            )
+
+        } finally {
+
+            file.delete()
+        }
+    }
+
+    @Test
+    fun startupTraceUnavailableOnSingleStream() {
+
+        val data = pattern(300_000)
+        val fixture = FluxFaultFixture(data)
+
+        val (file, _, result) =
+            download(fixture, workers = 1)
+
+        try {
+
+            assertExact(file, data)
+            assertEquals(-1L, result.startupProbeMs)
+            assertEquals(-1L, result.startupFirstWorkerMs)
+            assertEquals(-1L, result.startupEightWorkersMs)
+
+        } finally {
+
+            file.delete()
+        }
+    }
+
+    @Test
     fun throttledTransferCompletesExact() {
 
         val data = pattern(300_000)

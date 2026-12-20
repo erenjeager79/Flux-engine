@@ -72,7 +72,13 @@ data class FluxResult(
     val dominantShare: Double = 1.0,
     // F1.3: protocol actually negotiated on the wire for this
     // transfer (OkHttp Protocol name), "" when unattributable.
-    val negotiatedProtocol: String = ""
+    val negotiatedProtocol: String = "",
+    // F2.4 (P03, N-15): startup critical-path trace, elapsed ms
+    // from download initiation. -1 = milestone not reached
+    // (single-stream transfers never go parallel).
+    val startupProbeMs: Long = -1L,
+    val startupFirstWorkerMs: Long = -1L,
+    val startupEightWorkersMs: Long = -1L
 )
 
 private data class ChunkTask(
@@ -1261,6 +1267,11 @@ class FluxEngine(
                 firstLength
             )
 
+            // F2.4: probe body fully transferred; parallel
+            // workers may now start. This is the measured
+            // sequential dependency on the startup path.
+            metrics.markProbeComplete()
+
             null
         }
 
@@ -1334,7 +1345,10 @@ class FluxEngine(
             if (isAdaptive) "Adaptive" else "Parallel",
             dominant.first,
             dominant.second,
-            negotiatedProtocol
+            negotiatedProtocol,
+            metrics.probeCompleteMs(),
+            metrics.firstProductiveMs(),
+            metrics.eighthActiveMs()
         )
     }
 }
