@@ -796,17 +796,14 @@ class FluxScheduler(
                     cooldownUntil =
                         now + 12_000_000_000L
 
-                    trialWorkers = 0
-                    stableWindows = 0
-
                 } else {
 
                     cooldownUntil =
                         now + 6_000_000_000L
-
-                    trialWorkers = 0
-                    stableWindows = 0
                 }
+
+                trialWorkers = 0
+                stableWindows = 0
 
             } else if (
                 previousRate > 0.0 &&
