@@ -102,11 +102,7 @@ class FluxEngine(
     // F3.2 (P03): experimental header-gated parallel activation.
     // OFF by default: sequential probe-then-parallel behavior is
     // unchanged unless a caller explicitly opts in.
-    private val headerGatedActivation: Boolean = false,
-    // F3.3 (P04): Adaptive V2 multiphase controller. OFF by
-    // default: legacy scheduler trial logic is unchanged
-    // unless a caller explicitly opts in.
-    private val adaptiveV2: Boolean = false
+    private val headerGatedActivation: Boolean = false
 ) {
 
     val controller = FluxController()
@@ -857,8 +853,7 @@ class FluxEngine(
             size,
             initialWorkers,
             maxWorkers,
-            adaptive,
-            adaptiveV2 = adaptiveV2
+            adaptive
         )
 
         scheduler = schedule
