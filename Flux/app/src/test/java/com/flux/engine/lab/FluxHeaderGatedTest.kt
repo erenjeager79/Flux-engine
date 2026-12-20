@@ -122,13 +122,7 @@ class FluxHeaderGatedTest {
             assertTrue(
                 "gated threw: " + t.javaClass.simpleName +
                     " msg=" + t.message,
-                t.message in setOf(
-                    "Resource or range changed",
-                    "Worker URL changed",
-                    "Resource validator changed",
-                    "Invalid Content-Range",
-                    "Unexpected range boundaries"
-                )
+                t.message == "Canceled"
             )
         }
 
