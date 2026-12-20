@@ -38,14 +38,23 @@ Present in the folder and imported (16 package texts):
 | P12.txt | FLUX CONTROLLER — lifecycle/concurrency (T12) | 18003 |
 | P13.txt | FLUX RECOVERY — persistence/crash recovery (T13–T14) | 18688 |
 | P14.txt | FLUX BACKGROUND — Android execution (T15) | 13242 |
+| P16.txt | FLUX INTERFACE — professional Android UX (T17–T18) | 17210 |
 | P20.txt | Integration Amendment V6.1 — cross-system corrections | 20456 |
+
+Post-import supplement: **P16.txt** was not in the Drive folder. The owner
+delivered its full text in chat on 2026-12-20 (after `MANIFEST.txt` was
+written); it is archived here as supplied, with only the chat client's
+auto-link markup (`[androidx…](http://…)`) normalized back to plain dotted
+names. It is the one supplement beyond the 21 Drive files — everything else
+in this folder is byte-identical to the Drive archive.
 
 Not present — cannot be imported, and not fabricated:
 
-- **P15 FLUX STORAGE (T16), P16 FLUX INTERFACE (T17–T18),
+- **P15 FLUX STORAGE (T16),
   P17 FLUX ADVANCED TRANSPORT (T19), P18 FLUX ENGINEERING GUARDIAN,
   P19 Master Integration/Delivery Contract (T20)** — no such files exist in
-  the Drive folder. Per `MANIFEST.txt` they are NOT ARCHIVED: their delivered
+  the Drive folder and their texts have not yet been re-delivered. Per
+  `MANIFEST.txt` they are NOT ARCHIVED: their delivered
   text was no longer present in the archiving session's context, so only
   titles/task mappings survive in `SPEC-DIGEST.md`/`packages.index.yaml`.
   They remain un-archived until the text is re-delivered. Everything known
@@ -65,7 +74,7 @@ Not present — cannot be imported, and not fabricated:
 Total: 21 files, matching the 21 files in the Drive folder. Nothing added,
 nothing omitted, nothing edited. `CHECKSUMS.md5` (same folder) lists the MD5
 of every imported file; `md5sum -c CHECKSUMS.md5` from `docs/engineering-v6/`
-verifies all 21.
+verifies all 21 — plus the post-import P16 supplement (22 entries).
 
 ## One stale statement in the Drive files, left untouched on purpose
 
