@@ -267,6 +267,12 @@ class FluxLease(
     var lastTime = System.nanoTime()
     var sampledBytes = 0L
 
+    // F3.4 Range V2: assignment instant (scheduler clock) and
+    // whether body progress has started; together they measure
+    // assignment turnaround (P05 SS04).
+    var assignedNs = 0L
+    var bodyStarted = false
+
     val remaining: Long
         get() = end - cursor
 }
@@ -280,7 +286,8 @@ class FluxScheduler(
     private val nanoTime: () -> Long = {
         System.nanoTime()
     },
-    private val adaptiveV2: Boolean = false
+    private val adaptiveV2: Boolean = false,
+    private val rangeV2: Boolean = false
 ) {
 
     private val gate = Object()
@@ -318,6 +325,13 @@ class FluxScheduler(
     private val windowRates = mutableListOf<Double>()
 
     private var phase = FluxPhase.BOOT
+
+    // F3.4 Range V2 (P05): EMA of uncovered assignment
+    // turnaround seconds (negative = no sample yet) and the
+    // recorded grant sizes for request-count/tail metrics.
+    private var turnaroundEmaSeconds = -1.0
+
+    private val grantSizes = mutableListOf<Long>()
 
     private var cooldownUntil = 0L
 
@@ -384,6 +398,43 @@ class FluxScheduler(
      *  adaptive transitions have occurred. */
     fun controllerPhase(): FluxPhase =
         synchronized(gate) { phase }
+
+    /** F3.4 Range V2 metrics (P05 SS13): dynamic grants issued. */
+    fun rangeGrantCount(): Int =
+        synchronized(gate) { grantSizes.size }
+
+    fun rangeGrantedBytes(): Long =
+        synchronized(gate) { grantSizes.sum() }
+
+    fun medianGrantBytes(): Long =
+        synchronized(gate) {
+
+            if (grantSizes.isEmpty()) {
+                0L
+            } else {
+                val sorted = grantSizes.sorted()
+                val mid = sorted.size / 2
+                if (sorted.size % 2 == 1) {
+                    sorted[mid]
+                } else {
+                    (sorted[mid - 1] + sorted[mid]) / 2L
+                }
+            }
+        }
+
+    fun p95GrantBytes(): Long =
+        synchronized(gate) {
+
+            if (grantSizes.isEmpty()) {
+                0L
+            } else {
+                val sorted = grantSizes.sorted()
+                val rank = kotlin.math.ceil(
+                    0.95 * sorted.size
+                ).toInt().coerceIn(1, sorted.size)
+                sorted[rank - 1]
+            }
+        }
 
     fun peakTarget(): Int =
         synchronized(gate) { peak }
@@ -536,16 +587,51 @@ class FluxScheduler(
                     )
 
                     lease.lastTime = nanoTime()
+                    lease.assignedNs = lease.lastTime
                     active[worker] = lease
                     return lease
                 }
 
                 if (cursor < endExclusive) {
 
-                    val length = minOf(
-                        chunk,
-                        endExclusive - cursor
-                    )
+                    val available = endExclusive - cursor
+
+                    // F3.4 Range V2 (P05 SS11): duration-targeted
+                    // candidate from measured BodyRate plus the
+                    // uncovered-turnaround EMA, fairness-bounded
+                    // so early workers cannot starve later ones.
+                    // Flag off: legacy chunk sizing, unchanged.
+                    val length = if (rangeV2) {
+
+                        val bodyRate = active.values
+                            .map { it.rate }
+                            .filter { it > 0.0 && it.isFinite() }
+                            .takeIf { it.isNotEmpty() }
+                            ?.average()
+
+                        val workersNeeding = (
+                            target - active.size
+                        ).coerceIn(1, 16)
+
+                        minOf(
+                            FluxRangePolicy.chooseBytes(
+                                FluxRangeInput(
+                                    unassignedBytes = available,
+                                    workersNeedingAssignments =
+                                        workersNeeding,
+                                    workerBodyRate = bodyRate,
+                                    uncoveredTurnaroundSeconds =
+                                        turnaroundEmaSeconds
+                                            .takeIf { it >= 0.0 }
+                                )
+                            ),
+                            available
+                        )
+
+                    } else {
+
+                        minOf(chunk, available)
+                    }
 
                     val lease = FluxLease(
                         ++nextId,
@@ -557,7 +643,12 @@ class FluxScheduler(
                     cursor += length
 
                     lease.lastTime = nanoTime()
+                    lease.assignedNs = lease.lastTime
                     active[worker] = lease
+
+                    if (rangeV2) {
+                        grantSizes.add(length)
+                    }
 
                     return lease
                 }
@@ -612,6 +703,7 @@ class FluxScheduler(
                         )
 
                         lease.lastTime = nanoTime()
+                        lease.assignedNs = lease.lastTime
                         active[worker] = lease
 
                         splits.incrementAndGet()
@@ -690,6 +782,28 @@ class FluxScheduler(
             lease.sampledBytes += amount
 
             val now = nanoTime()
+
+            // F3.4 Range V2: first body progress ends the
+            // uncovered assignment-turnaround measurement
+            // (P05 SS04); retained as a conservative EMA.
+            if (rangeV2 && amount > 0 && !lease.bodyStarted) {
+
+                lease.bodyStarted = true
+
+                val sample = (now - lease.assignedNs)
+                    .coerceAtLeast(0L) / 1_000_000_000.0
+
+                if (sample.isFinite()) {
+
+                    turnaroundEmaSeconds =
+                        if (turnaroundEmaSeconds < 0.0) {
+                            sample
+                        } else {
+                            turnaroundEmaSeconds * 0.7 +
+                                sample * 0.3
+                        }
+                }
+            }
 
             val interval = now - lease.lastTime
 

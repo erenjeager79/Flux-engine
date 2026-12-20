@@ -106,7 +106,11 @@ class FluxEngine(
     // F3.3 (P04): Adaptive V2 multiphase controller. OFF by
     // default: legacy scheduler trial logic is unchanged
     // unless a caller explicitly opts in.
-    private val adaptiveV2: Boolean = false
+    private val adaptiveV2: Boolean = false,
+    // F3.4 (P05): Range V2 duration-targeted allocation. OFF
+    // by default: legacy chunk sizing is unchanged unless a
+    // caller explicitly opts in.
+    private val rangeV2: Boolean = false
 ) {
 
     val controller = FluxController()
@@ -858,7 +862,8 @@ class FluxEngine(
             initialWorkers,
             maxWorkers,
             adaptive,
-            adaptiveV2 = adaptiveV2
+            adaptiveV2 = adaptiveV2,
+            rangeV2 = rangeV2
         )
 
         scheduler = schedule
