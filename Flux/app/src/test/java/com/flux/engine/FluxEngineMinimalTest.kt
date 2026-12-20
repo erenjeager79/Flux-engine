@@ -277,6 +277,163 @@ class FluxEngineMinimalTest {
         }
     }
 
+    private fun rangeDispatcher(
+        data: ByteArray,
+        etag: String,
+        redirectFrom: String? = null
+    ): Dispatcher = object : Dispatcher() {
+
+        override fun dispatch(
+            request: RecordedRequest
+        ): MockResponse {
+
+            if (
+                redirectFrom != null &&
+                request.path == redirectFrom &&
+                request.getHeader("Range") != null
+            ) {
+
+                return MockResponse()
+                    .setResponseCode(302)
+                    .setHeader("Location", "/real.bin")
+            }
+
+            val header = request.getHeader("Range")
+
+            if (header == null) {
+
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader(
+                        "Content-Type",
+                        "application/octet-stream"
+                    )
+                    .setBody(Buffer().write(data))
+            }
+
+            val match = Regex(
+                """bytes=(\d+)-(\d+)"""
+            ).matchEntire(header)
+                ?: return MockResponse()
+                    .setResponseCode(400)
+
+            val start = match.groupValues[1].toInt()
+            val end = minOf(
+                match.groupValues[2].toInt(),
+                data.lastIndex
+            )
+
+            if (start !in data.indices || start > end) {
+
+                return MockResponse()
+                    .setResponseCode(416)
+            }
+
+            return MockResponse()
+                .setResponseCode(206)
+                .setHeader(
+                    "Content-Type",
+                    "application/octet-stream"
+                )
+                .setHeader(
+                    "Content-Range",
+                    "bytes $start-$end/${data.size}"
+                )
+                .setHeader("ETag", etag)
+                .setBody(
+                    Buffer().write(
+                        data,
+                        start,
+                        end - start + 1
+                    )
+                )
+        }
+    }
+
+    private fun exerciseWith(
+        data: ByteArray,
+        dispatcher: Dispatcher,
+        path: String = "/fixture.bin"
+    ) {
+
+        val server = MockWebServer()
+        server.dispatcher = dispatcher
+        server.start()
+
+        val file = File.createTempFile(
+            "flux-identity-test",
+            ".bin"
+        )
+
+        val client = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+
+        try {
+
+            val engine = FluxEngine(client)
+
+            val request = Request.Builder()
+                .url(server.url(path))
+                .build()
+
+            val result = RandomAccessFile(
+                file,
+                "rw"
+            ).use { destination ->
+
+                engine.download(request, 2) { _, _ ->
+
+                    destination.setLength(0)
+
+                    destination.channel
+                }
+            }
+
+            assertEquals(data.size.toLong(), result.bytes)
+            assertArrayEquals(data, file.readBytes())
+
+        } finally {
+
+            server.shutdown()
+            file.delete()
+        }
+    }
+
+    @Test
+    fun weakETagFallsBackToSingleAndCompletesExact() {
+
+        // F1.10: only strong validators may authorize parallel
+        // continuation. A weak ETag (W/"...") must never combine
+        // ranges under an assumed identity: single-stream only.
+        val data = pattern(200_000)
+
+        exerciseWith(
+            data,
+            rangeDispatcher(data, "W/\"weak-v1\"")
+        )
+    }
+
+    @Test
+    fun redirectProbeIdentityCompletesExact() {
+
+        // F1.10: probe follows the redirect; workers must use
+        // the resolved final URL + its strong ETag, completing
+        // byte-exact across the redirect boundary.
+        val data = pattern(3 * 1024 * 1024 + 123)
+
+        exerciseWith(
+            data,
+            rangeDispatcher(
+                data,
+                "\"redir-v1\"",
+                redirectFrom = "/redir.bin"
+            ),
+            path = "/redir.bin"
+        )
+    }
+
     @Test
     fun justAboveProbeSizeCompletesExact() {
 
