@@ -733,6 +733,14 @@ class MainActivity : Activity() {
 
             var stageStart = 0L
 
+            // F1.6 (P15 SS02/SS06): once transfer completion is
+            // reached and verification/copy begins, a publication
+            // failure must preserve the valid private stage rather
+            // than deleting it in finally. Reset to false only
+            // after publication succeeds (stage then obsolete).
+            // Mid-transfer failures still clean up as before.
+            var preserveStage = false
+
             var pending: Uri? = null
             var output: FileOutputStream? = null
             var name = "Flux-download.bin"
@@ -1070,6 +1078,8 @@ class MainActivity : Activity() {
                 val verificationStart =
                     SystemClock.elapsedRealtime()
 
+                preserveStage = true
+
                 val integrity =
                     java.io.FileInputStream(
                         stageFile
@@ -1141,6 +1151,8 @@ class MainActivity : Activity() {
                 }
 
                 pending = null
+
+                preserveStage = false
 
                 task.finish()
 
@@ -1348,6 +1360,13 @@ class MainActivity : Activity() {
                         task.metrics.rescued.get() +
                         "\nRange requests: " +
                         task.metrics.rangeRequests.get() +
+                        (if (preserveStage) {
+                            "\nStage preserved: " +
+                            (stage?.name ?: "unknown") +
+                            "\n"
+                        } else {
+                            ""
+                        }) +
                         "\n" + networkStats.report()
                     )
 
@@ -1374,8 +1393,11 @@ class MainActivity : Activity() {
                     stageOutput?.close()
                 }
 
-                runCatching {
-                    stage?.delete()
+                if (!preserveStage) {
+
+                    runCatching {
+                        stage?.delete()
+                    }
                 }
 
                 runOnUiThread {
