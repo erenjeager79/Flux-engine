@@ -123,8 +123,9 @@ class FluxHeaderGatedTest {
                 "gated threw: " + t.javaClass.simpleName +
                     " msg=" + t.message,
                 t.message in setOf(
-                    "Final storage mismatch",
-                    "Buffer pool exhausted"
+                    "Incorrect response length",
+                    "unexpected end of stream",
+                    "Missing response body"
                 )
             )
         }

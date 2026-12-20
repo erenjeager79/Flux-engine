@@ -1389,10 +1389,20 @@ class FluxEngine(
                 // their cleanup, then propagate the original
                 // failure. No fallback can reuse a half-written
                 // prefix under a broken probe stream.
+                // If the prefix failure is collateral ("Canceled"
+                // from stopGroup after a worker failure), surface
+                // the worker root cause instead of the symptom.
                 gatedThread?.let { thread ->
 
                     cancel()
                     thread.join()
+
+                    if (t.message == "Canceled") {
+
+                        gatedOutcome.get()
+                            ?.exceptionOrNull()
+                            ?.let { throw it }
+                    }
                 }
 
                 throw t
