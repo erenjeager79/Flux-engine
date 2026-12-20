@@ -617,10 +617,13 @@ class FluxEngine(
                 206 -> Unit
 
                 else ->
-                    throw FluxHttpException(
-                        response.code,
-                        response.header("Retry-After")
-                    )
+                    // F1.7: route through the central classifier.
+                    // Retryable statuses become FluxHttpException
+                    // (with Retry-After); 401/403/404/... become
+                    // typed non-retryable reasons instead of a
+                    // bare FluxHttpException saved only by the
+                    // retryable() recheck.
+                    httpError(response)
             }
 
             validateType(response)
