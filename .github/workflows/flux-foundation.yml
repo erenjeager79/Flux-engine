@@ -1,0 +1,734 @@
+name: FLUX Foundation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flux-foundation
+  cancel-in-progress: false
+
+jobs:
+  foundation:
+    name: Source Migration and Verification
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    env:
+      BRANCH: flux-foundation-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+
+      - name: Checkout verified baseline
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Configure Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configure Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Initialize engineering report
+        run: |
+          set -euo pipefail
+
+          mkdir -p foundation-output
+
+          echo "BASELINE=$GITHUB_SHA" >> "$GITHUB_ENV"
+
+          {
+            echo "# FLUX FOUNDATION F.01"
+            echo ""
+            echo "## Baseline"
+            echo ""
+            echo "- Repository: $GITHUB_REPOSITORY"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Branch: $GITHUB_REF_NAME"
+            echo "- Run: $GITHUB_RUN_ID"
+            echo "- Migration: $BRANCH"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          java -version
+
+          test -f generate.sh
+
+          if [ -e Flux ]; then
+            echo "::error::Flux directory already exists. Migration stopped to protect existing files."
+            exit 1
+          fi
+
+          sha256sum generate.sh \
+            > foundation-output/generator.sha256
+
+      - name: Verify Android SDK
+        run: |
+          set -euo pipefail
+
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+          if [ ! -f "$SDK/platforms/android-34/android.jar" ] ||
+             [ ! -d "$SDK/build-tools/34.0.0" ]; then
+
+            sdkmanager \
+              "platforms;android-34" \
+              "build-tools;34.0.0"
+          fi
+
+          test -f "$SDK/platforms/android-34/android.jar"
+          test -x "$SDK/build-tools/34.0.0/apksigner"
+
+          echo "- Android SDK: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate current working application
+        run: |
+          set -euo pipefail
+
+          sed 's/\r$//' generate.sh \
+            > "$RUNNER_TEMP/flux-generator.sh"
+
+          bash -n "$RUNNER_TEMP/flux-generator.sh"
+
+          bash "$RUNNER_TEMP/flux-generator.sh" \
+            2>&1 | tee foundation-output/generation.log
+
+          test -f Flux/app/src/main/AndroidManifest.xml
+          test -f Flux/app/build.gradle
+          test -f Flux/settings.gradle
+
+          echo "- Project generation: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Validate scheduler and source inventory
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import hashlib
+          import os
+          import re
+
+          root = Path("Flux")
+
+          src = root / "app/src/main/java/com/flux/engine"
+          tests = root / "app/src/test/java/com/flux/engine"
+
+          required = [
+              "FluxCore.kt",
+              "FluxEngine.kt",
+              "FluxGuard.kt",
+              "FluxIntelligence.kt",
+              "FluxLearning.kt",
+              "MainActivity.kt"
+          ]
+
+          for name in required:
+              if not (src / name).is_file():
+                  raise SystemExit(
+                      "Missing production source: " + name
+                  )
+
+          core = (src / "FluxCore.kt").read_text()
+
+          checks = {
+              "C.02 scheduler clock":
+                  "private val nanoTime:" in core,
+
+              "C.02 regression suite":
+                  (tests / "FluxSchedulerClockTest.kt").is_file(),
+
+              "C.03 backoff regression":
+                  (tests / "FluxBackoffTrialTest.kt").is_file(),
+
+              "C.04 correction":
+                  "FLUX C.04: invalidate obsolete trial" in core,
+
+              "Passive watchdog tests":
+                  (tests / "FluxPassiveWatchdogTest.kt").is_file()
+          }
+
+          start = core.index("fun backoff(")
+          end = core.index("fun awaitPermission(", start)
+
+          backoff = core[start:end]
+
+          for field in [
+              "trialWorkers = 0",
+              "stableWindows = 0",
+              "baseline = 0.0"
+          ]:
+              checks["Backoff " + field] = field in backoff
+
+          report = [
+              "",
+              "## Source validation",
+              "",
+              "| Check | Result |",
+              "|---|---|"
+          ]
+
+          for name, status in checks.items():
+              result = "PASS" if status else "FAIL"
+              print(name, result)
+              report.append(f"| {name} | {result} |")
+
+          files = sorted(root.glob("app/src/**/*.kt"))
+
+          fingerprint = []
+          inventory = []
+
+          for file in files:
+              data = file.read_bytes()
+              digest = hashlib.sha256(data).hexdigest()
+
+              relative = file.relative_to(root)
+
+              fingerprint.append(
+                  f"{digest}  {relative}"
+              )
+
+              lines = len(
+                  data.decode("utf-8").splitlines()
+              )
+
+              inventory.append(
+                  f"| {file.name} | {lines} |"
+              )
+
+          Path(
+              "foundation-output/source.sha256"
+          ).write_text(
+              "\n".join(fingerprint) + "\n"
+          )
+
+          count = sum(
+              len(re.findall(
+                  r"@Test\b",
+                  file.read_text()
+              ))
+              for file in files
+              if "/test/" in file.as_posix()
+          )
+
+          report.extend([
+              "",
+              "## Kotlin inventory",
+              "",
+              "| Source | Lines |",
+              "|---|---:|",
+              *inventory,
+              "",
+              f"Test annotations discovered: {count}",
+              ""
+          ])
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as out:
+              out.write("\n".join(report) + "\n")
+
+          if not all(checks.values()):
+              raise SystemExit(
+                  "Source acceptance checks failed"
+              )
+
+          if count < 63:
+              raise SystemExit(
+                  "Unexpected reduction in test coverage"
+              )
+
+          print("SOURCE VALIDATION PASSED")
+          PY
+
+      - name: Generate Gradle Wrapper
+        run: |
+          set -euo pipefail
+
+          cd Flux
+
+          gradle wrapper \
+            --gradle-version 8.7 \
+            --distribution-type bin \
+            --no-daemon
+
+          chmod +x gradlew
+
+          test -s gradlew
+          test -s gradle/wrapper/gradle-wrapper.jar
+          test -s gradle/wrapper/gradle-wrapper.properties
+
+          echo "- Gradle Wrapper: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare tracked Android project
+        run: |
+          set -euo pipefail
+
+          git switch -c "$BRANCH"
+
+          git add -f Flux/app/src
+          git add -f Flux/app/build.gradle
+          git add -f Flux/settings.gradle
+          git add -f Flux/gradlew
+          git add -f Flux/gradlew.bat
+
+          git add -f \
+            Flux/gradle/wrapper/gradle-wrapper.jar \
+            Flux/gradle/wrapper/gradle-wrapper.properties
+
+          for file in \
+            Flux/build.gradle \
+            Flux/gradle.properties \
+            Flux/app/proguard-rules.pro \
+            Flux/gradle/libs.versions.toml
+          do
+            if [ -f "$file" ]; then
+              git add -f "$file"
+            fi
+          done
+
+          git update-index --chmod=+x Flux/gradlew
+
+          echo "TRACKED PROJECT INVENTORY"
+
+          git diff --cached --name-only
+
+          if git diff --cached --name-only |
+             grep -E '(^|/)(local\.properties|\.gradle/|build/|.*\.jks$|.*\.keystore$|.*\.apk$|.*\.aab$|\.env$)'
+          then
+            echo "::error::Forbidden project artifact detected"
+            exit 1
+          fi
+
+          if git diff --cached --name-only |
+             grep -v '^Flux/'
+          then
+            echo "::error::Unexpected staged file"
+            exit 1
+          fi
+
+          if git ls-files -s Flux |
+             grep -q '^120000 '
+          then
+            echo "::error::Unexpected symbolic link"
+            exit 1
+          fi
+
+          if [ -f Flux/gradle.properties ]; then
+            if grep -Eiq \
+              '(password|secret|access.?token|private.?key)[[:space:]]*=' \
+              Flux/gradle.properties
+            then
+              echo "::error::Potential sensitive Gradle property"
+              exit 1
+            fi
+          fi
+
+          git diff --cached --stat \
+            > foundation-output/migration-stat.txt
+
+          echo "- Tracked project preparation: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create independent clean checkout
+        run: |
+          set -euo pipefail
+
+          CLEAN="$RUNNER_TEMP/flux-clean"
+
+          mkdir -p "$CLEAN"
+
+          TREE=$(git write-tree)
+
+          git archive "$TREE" Flux |
+            tar -x -C "$CLEAN"
+
+          test -f "$CLEAN/Flux/app/build.gradle"
+          test -x "$CLEAN/Flux/gradlew"
+
+          (
+            cd "$CLEAN/Flux"
+
+            sha256sum -c \
+              "$GITHUB_WORKSPACE/foundation-output/source.sha256"
+          )
+
+          echo "CLEAN_ROOT=$CLEAN" >> "$GITHUB_ENV"
+
+          echo "- Clean source fingerprints: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo "- Generator-independent project: PREPARED" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile and test clean project
+        run: |
+          set -euo pipefail
+
+          cd "$CLEAN_ROOT/Flux"
+
+          ./gradlew \
+            :app:testDebugUnitTest \
+            :app:assembleDebug \
+            --stacktrace \
+            --no-daemon \
+            --console=plain \
+            2>&1 | tee \
+            "$GITHUB_WORKSPACE/foundation-output/build.log"
+
+      - name: Automatic regression and error report
+        if: always()
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import os
+          import re
+          import xml.etree.ElementTree as ET
+
+          clean = os.environ.get("CLEAN_ROOT")
+
+          summary = [
+              "",
+              "## FLUX AUTOMATIC BUILD REPORT",
+              ""
+          ]
+
+          total = 0
+          failed = 0
+          skipped = 0
+          errors = 0
+
+          failures = []
+          groups = []
+
+          if clean:
+              root = Path(clean) / "Flux"
+              xmls = sorted(
+                  root.glob(
+                      "app/build/test-results/testDebugUnitTest/TEST-*.xml"
+                  )
+              )
+          else:
+              xmls = []
+
+          for path in xmls:
+              tree = ET.parse(path).getroot()
+
+              name = tree.attrib.get(
+                  "name", path.stem
+              ).split(".")[-1]
+
+              n = int(tree.attrib.get("tests", 0))
+              f = int(tree.attrib.get("failures", 0))
+              e = int(tree.attrib.get("errors", 0))
+              s = int(tree.attrib.get("skipped", 0))
+
+              total += n
+              failed += f
+              errors += e
+              skipped += s
+
+              groups.append(
+                  f"| {name} | {n} | {f+e} | {s} |"
+              )
+
+              for case in tree.findall("testcase"):
+                  for node in list(case):
+                      if node.tag not in ("failure", "error"):
+                          continue
+
+                      message = node.attrib.get(
+                          "message", "No assertion message"
+                      )
+
+                      failures.append(
+                          name + "." +
+                          case.attrib.get("name", "?") +
+                          "\n" + message[:1000]
+                      )
+
+          passed = total - failed - errors - skipped
+
+          summary.extend([
+              "| Test suite | Total | Failed | Skipped |",
+              "|---|---:|---:|---:|",
+              *groups,
+              "",
+              f"**TOTAL: {total}**",
+              "",
+              f"**PASSED: {passed}**",
+              "",
+              f"**FAILED: {failed + errors}**",
+              "",
+              f"**SKIPPED: {skipped}**",
+              ""
+          ])
+
+          if failures:
+              summary.extend([
+                  "### Exact failed assertions",
+                  "```text",
+                  *failures[:10],
+                  "```"
+              ])
+
+          log = Path("foundation-output/build.log")
+
+          if log.exists():
+              lines = log.read_text(
+                  errors="replace"
+              ).splitlines()
+
+              relevant = [
+                  line[:700] for line in lines
+                  if re.search(
+                      r"^e: |^w: |^error: |^FAILURE:|^> Could not|^Caused by:|^Execution failed",
+                      line.strip()
+                  )
+              ]
+
+              if relevant:
+                  summary.extend([
+                      "",
+                      "### Compiler and build diagnostics",
+                      "```text",
+                      *list(dict.fromkeys(relevant))[:30],
+                      "```"
+                  ])
+
+          elif Path(
+              "foundation-output/generation.log"
+          ).exists():
+              lines = Path(
+                  "foundation-output/generation.log"
+              ).read_text(
+                  errors="replace"
+              ).splitlines()
+
+              summary.extend([
+                  "",
+                  "### Generation diagnostics",
+                  "```text",
+                  *lines[-16:],
+                  "```"
+              ])
+
+          passed_gate = (
+              total >= 63 and
+              failed == 0 and
+              errors == 0 and
+              skipped == 0
+          )
+
+          summary.append(
+              "\n**REGRESSION GATE: " +
+              ("PASS" if passed_gate else "FAIL") +
+              "**"
+          )
+
+          text = "\n".join(summary) + "\n"
+
+          print(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as out:
+              out.write(text)
+
+          output = Path("foundation-output")
+          output.mkdir(exist_ok=True)
+
+          (output / "test-report.md").write_text(text)
+
+          if not passed_gate:
+              raise SystemExit(
+                  "Regression acceptance gate failed"
+              )
+          PY
+
+      - name: Verify APK and generate checksum
+        run: |
+          set -euo pipefail
+
+          APK="$CLEAN_ROOT/Flux/app/build/outputs/apk/debug/app-debug.apk"
+
+          test -s "$APK"
+
+          TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+
+          "$TOOLS/apksigner" verify \
+            --verbose \
+            --print-certs \
+            "$APK" \
+            | tee foundation-output/signature.txt
+
+          "$TOOLS/aapt" dump badging "$APK" \
+            > foundation-output/apk-metadata.txt
+
+          cp "$APK" \
+            foundation-output/FLUX-Foundation-debug.apk
+
+          (
+            cd foundation-output
+
+            sha256sum FLUX-Foundation-debug.apk \
+              > SHA256.txt
+          )
+
+          {
+            echo ""
+            echo "## APK verification"
+            echo ""
+            echo "- APK assembly: PASS"
+            echo "- Signature verification: PASS"
+            echo "- Checksum: GENERATED"
+            echo ""
+            echo '```text'
+            head -n 1 foundation-output/apk-metadata.txt
+            cat foundation-output/SHA256.txt
+            du -h foundation-output/FLUX-Foundation-debug.apk
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve source archive
+        run: |
+          set -euo pipefail
+
+          TREE=$(git write-tree)
+
+          git archive \
+            --format=zip \
+            --output=foundation-output/FLUX-Source.zip \
+            "$TREE" Flux
+
+          (
+            cd foundation-output
+
+            sha256sum FLUX-Source.zip \
+              > SOURCE-SHA256.txt
+          )
+
+          test -s foundation-output/FLUX-Source.zip
+
+          echo "- Source archive: PASS" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified application
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLUX-Foundation-APK
+          path: |
+            foundation-output/FLUX-Foundation-debug.apk
+            foundation-output/SHA256.txt
+            foundation-output/signature.txt
+            foundation-output/apk-metadata.txt
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload source preservation package
+        uses: actions/upload-artifact@v4
+        with:
+          name: FLUX-Foundation-Source
+          path: |
+            foundation-output/FLUX-Source.zip
+            foundation-output/SOURCE-SHA256.txt
+            foundation-output/source.sha256
+            foundation-output/generator.sha256
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Prepare verified migration checkpoint
+        run: |
+          set -euo pipefail
+
+          mkdir -p docs/foundation
+
+          REPORT="docs/foundation/F01-$GITHUB_RUN_ID.md"
+
+          {
+            echo "# FLUX Foundation F.01"
+            echo ""
+            echo "Baseline commit: $GITHUB_SHA"
+            echo ""
+            echo "Run: $GITHUB_RUN_ID"
+            echo ""
+            echo "## Verified"
+            echo ""
+            echo "- Existing source generated"
+            echo "- Scheduler correction present"
+            echo "- Source fingerprints verified"
+            echo "- Independent Gradle project compiled"
+            echo "- Regression acceptance gate passed"
+            echo "- Debug APK signature verified"
+            echo ""
+            echo "## Limitations"
+            echo ""
+            echo "- No new physical device verification"
+            echo "- No new throughput benchmarks"
+            echo "- No release signing identity established"
+            echo "- Existing generator retained"
+            echo "- Existing build workflow not switched"
+            echo "- Do not merge before build-path migration"
+            echo ""
+            echo "## Source fingerprints"
+            echo ""
+            echo '```text'
+            cat foundation-output/source.sha256
+            echo '```'
+            echo ""
+            echo "## APK checksum"
+            echo ""
+            echo '```text'
+            cat foundation-output/SHA256.txt
+            echo '```'
+          } > "$REPORT"
+
+          git add "$REPORT"
+
+          git config user.name "github-actions[bot]"
+
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git commit \
+            -m "build: preserve verified FLUX project as tracked Android source"
+
+          git diff --quiet HEAD -- Flux
+
+      - name: Publish isolated migration branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          gh auth setup-git
+
+          git push origin "HEAD:refs/heads/$BRANCH"
+
+          COMMIT=$(git rev-parse HEAD)
+
+          {
+            echo ""
+            echo "## FOUNDATION CHECKPOINT PASSED"
+            echo ""
+            echo "- Migration branch: $BRANCH"
+            echo "- Migration commit: $COMMIT"
+            echo "- Original application source on main: UNCHANGED"
+            echo ""
+            echo "[Open migrated project](https://github.com/$GITHUB_
