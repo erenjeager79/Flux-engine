@@ -136,66 +136,9 @@ class FluxWriteLoopTest {
             position: Long,
             size: Long,
             shared: Boolean
-        ): FileLock? = null
+        ): FileLock? = throw UnsupportedOperationException()
 
         protected override fun implCloseChannel() = Unit
-    }
-
-    private fun pattern(size: Int): ByteArray =
-        ByteArray(size) { index ->
-            ((index * 31 + index / 997) % 251).toByte()
-        }
-
-    private fun downloadWith(
-        data: ByteArray,
-        channel: StubChannel,
-        configure: (FluxEngine) -> Unit = {}
-    ): FluxEngine {
-
-        val fixture = FluxFaultFixture(data)
-        val server = MockWebServer()
-        server.dispatcher = fixture.dispatcher()
-        server.start()
-
-        val engine = FluxEngine(
-            OkHttpClient.Builder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .build()
-        )
-
-        configure(engine)
-
-        try {
-
-            val request = Request.Builder()
-                .url(server.url("/write.bin"))
-                .build()
-
-            engine.download(request, 1) { _, _ -> channel }
-
-            return engine
-
-        } finally {
-
-            server.shutdown()
-        }
-    }
-
-    private fun assertExact(
-        channel: StubChannel,
-        data: ByteArray
-    ) {
-
-        assertEquals(data.size.toLong(), channel.maxEnd)
-
-        for (i in data.indices) {
-            assertEquals(
-                "byte $i",
-                data[i],
-                channel.store[i.toLong()]
-            )
-        }
     }
 
 }
