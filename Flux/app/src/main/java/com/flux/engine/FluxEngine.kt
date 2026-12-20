@@ -258,6 +258,11 @@ class FluxEngine(
         val parallelRequest =
             request.header("If-Range") != null
 
+        // F2.4: 8th concurrently-active parallel worker.
+        if (parallelRequest && active >= 8) {
+            metrics.markEighthActive()
+        }
+
         if (rangeRequest) {
             metrics.rangeRequests.incrementAndGet()
         }
@@ -748,6 +753,9 @@ class FluxEngine(
                         amount,
                         successful
                     )
+
+                    // F2.4: first parallel bytes committed.
+                    metrics.markFirstProductive()
 
                     workerLimit = schedule.workerTarget()
 
