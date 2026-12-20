@@ -395,6 +395,14 @@ jobs:
               )
           PY
 
+      - name: Test report gate (P18/F0.3)
+        run: |
+          set -euo pipefail
+
+          python3 scripts/check_test_reports.py \
+            Flux/app/build/test-results/testDebugUnitTest \
+            --minimum 85
+
       - name: Assemble Android APK
         run: |
           set -euo pipefail
@@ -503,6 +511,14 @@ jobs:
           ) as out:
               out.write(text)
           PY
+
+      - name: APK inspection gate (P18/F0.3)
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS_VERSION=34.0.0 \
+            bash scripts/inspect-apk.sh \
+            Flux/app/build/outputs/apk/debug/app-debug.apk
 
       - name: Preserve tracked Android source
         if: always()
