@@ -59,13 +59,13 @@ jobs:
               docs / "REQUIREMENTS_PART_2.md"
           ).read_text(encoding="utf-8-sig")
 
-          def sections(text):
+                    def sections(text):
               return [
                   int(x) for x in re.findall(
-                      r"(?m)^[ \t]*(\d{2})\.\s+[A-Z]",
+                      r"(?m)^[ \t]*={10,}[ \t]*\n[ \t]*(\d{2})\.\s+[A-Z]",
                       text
                   )
-              ]
+          ]
 
           first = sections(p1)
           second = sections(p2)
