@@ -382,7 +382,7 @@ class FluxScheduler(
 
     /** F3.3 V2 controller phase (P04 SS02); BOOT unless
      *  adaptive transitions have occurred. */
-    fun phase(): FluxPhase =
+    fun controllerPhase(): FluxPhase =
         synchronized(gate) { phase }
 
     fun peakTarget(): Int =
