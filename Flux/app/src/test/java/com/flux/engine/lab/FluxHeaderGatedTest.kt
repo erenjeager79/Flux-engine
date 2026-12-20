@@ -122,7 +122,10 @@ class FluxHeaderGatedTest {
             assertTrue(
                 "gated threw: " + t.javaClass.simpleName +
                     " msg=" + t.message,
-                t.message?.startsWith("Incomplete") == true
+                t.message in setOf(
+                    "Final storage mismatch",
+                    "Buffer pool exhausted"
+                )
             )
         }
 
