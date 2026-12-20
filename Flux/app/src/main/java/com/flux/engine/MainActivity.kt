@@ -783,16 +783,13 @@ class MainActivity : Activity() {
                     ?.substringBefore(';')
                     ?: "application/octet-stream"
 
-                name = URLUtil.guessFileName(
-                    response.request.url.toString(),
-                    response.header("Content-Disposition"),
-                    mime
-                ).replace('/', '_')
-                 .replace('\\', '_')
-                 .replace(Regex("[\\p{Cntrl}]"), "_")
-                 .trim('.', ' ')
-                 .take(100)
-                 .ifBlank { "Flux-download.bin" }
+                name = FluxSafeName.sanitize(
+                    URLUtil.guessFileName(
+                        response.request.url.toString(),
+                        response.header("Content-Disposition"),
+                        mime
+                    )
+                )
 
                 val values = ContentValues().apply {
 
@@ -826,7 +823,9 @@ class MainActivity : Activity() {
                     val dot = name.lastIndexOf('.')
                     val base = if (dot > 0) name.substring(0, dot) else name
                     val ext = if (dot > 0) name.substring(dot) else ""
-                    val uniqueName = "${base.take(80)}_${System.currentTimeMillis() % 1000000}$ext"
+                    val uniqueName = FluxSafeName.sanitize(
+                        "${base.take(80)}_${System.currentTimeMillis() % 1000000}$ext"
+                    )
                     name = uniqueName
                     values.put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
                     contentResolver.insert(
@@ -1128,7 +1127,9 @@ class MainActivity : Activity() {
                     val dot = actualName.lastIndexOf('.')
                     val base = if (dot > 0) actualName.substring(0, dot) else actualName
                     val ext = if (dot > 0) actualName.substring(dot) else ""
-                    val fallbackName = "${base.take(80)}_${System.currentTimeMillis() % 1000000}$ext"
+                    val fallbackName = FluxSafeName.sanitize(
+                        "${base.take(80)}_${System.currentTimeMillis() % 1000000}$ext"
+                    )
                     val retryPublish = ContentValues().apply {
                         put(MediaStore.Downloads.DISPLAY_NAME, fallbackName)
                         put(MediaStore.Downloads.IS_PENDING, 0)
