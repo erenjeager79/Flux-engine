@@ -123,9 +123,11 @@ class FluxHeaderGatedTest {
                 "gated threw: " + t.javaClass.simpleName +
                     " msg=" + t.message,
                 t.message in setOf(
-                    "Incorrect response length",
-                    "unexpected end of stream",
-                    "Missing response body"
+                    "Resource or range changed",
+                    "Worker URL changed",
+                    "Resource validator changed",
+                    "Invalid Content-Range",
+                    "Unexpected range boundaries"
                 )
             )
         }
