@@ -4,144 +4,668 @@ on:
   push:
     branches:
       - main
+      - 'flux-foundation-*'
+      - 'flux-dev-*'
+
   workflow_dispatch:
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'Flux/**'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: flux-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: FLUX Engineering Verification
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - name: Checkout tracked Android source
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Initialize engineering dashboard
+        run: |
+          set -euo pipefail
+
+          mkdir -p output diagnostics
+
+          python3 <<'PY'
+          import os
+          from pathlib import Path
+
+          lines = [
+              "# FLUX ENGINEERING DASHBOARD",
+              "",
+              "## Build identity",
+              "",
+              "| Property | Value |",
+              "|---|---|",
+              "| Build model | Direct tracked Android source |",
+              "| Branch | " + os.environ["GITHUB_REF_NAME"] + " |",
+              "| Commit | " + os.environ["GITHUB_SHA"] + " |",
+              "| Run | " + os.environ["GITHUB_RUN_ID"] + " |",
+              "| Generator | Not executed |",
+              ""
+          ]
+
+          text = "\n".join(lines) + "\n"
+
+          Path("diagnostics/identity.md").write_text(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as report:
+              report.write(text)
+          PY
+
+      - name: Validate project structure
+        run: |
+          set -euo pipefail
+
+          test -f Flux/settings.gradle
+          test -f Flux/app/build.gradle
+          test -f Flux/gradlew
+
+          test -s \
+            Flux/gradle/wrapper/gradle-wrapper.jar
+
+          test -s \
+            Flux/gradle/wrapper/gradle-wrapper.properties
+
+          test -f \
+            Flux/app/src/main/AndroidManifest.xml
+
+          test -d \
+            Flux/app/src/main/java/com/flux/engine
+
+          test -d \
+            Flux/app/src/test/java/com/flux/engine
+
+          git ls-files --error-unmatch \
+            Flux/app/src/main/java/com/flux/engine/FluxCore.kt
+
+          git ls-files --error-unmatch \
+            Flux/app/src/main/java/com/flux/engine/FluxEngine.kt
+
+          git ls-files --error-unmatch \
+            Flux/app/src/main/java/com/flux/engine/MainActivity.kt
+
+          test -x Flux/gradlew
+
+          echo "Tracked Android project validated"
+
+      - name: Configure Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v5
 
-      - name: Configure Android SDK
-        shell: bash
+      - name: Configure Gradle caching
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Verify Android SDK
         run: |
           set -euo pipefail
 
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
 
-          MANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_SDK_ROOT=$SDK" \
+            >> "$GITHUB_ENV"
 
-          if [ ! -x "$MANAGER" ]; then
-            MANAGER="$(command -v sdkmanager)"
-          fi
+          if [ ! -f "$SDK/platforms/android-34/android.jar" ] ||
+             [ ! -x "$SDK/build-tools/34.0.0/apksigner" ]; then
 
-          if [ ! -f "$SDK/platforms/android-34/android.jar" ]; then
-            "$MANAGER" "platforms;android-34"
-          fi
-
-          if [ ! -x "$SDK/build-tools/34.0.0/apksigner" ]; then
-            "$MANAGER" "build-tools;34.0.0"
+            sdkmanager \
+              "platforms;android-34" \
+              "build-tools;34.0.0"
           fi
 
           test -f "$SDK/platforms/android-34/android.jar"
-          test -x "$SDK/build-tools/34.0.0/apksigner"
 
-          echo "Android SDK ready"
+          test -x \
+            "$SDK/build-tools/34.0.0/apksigner"
 
-      - name: Generate Android project
-        shell: bash
+          java -version
+
+          echo "Android toolchain ready"
+
+      - name: Source audit and fingerprints
         run: |
           set -euo pipefail
 
-          if [ ! -f generate.sh ]; then
-            echo "::error::Missing generate.sh in repository root"
-            exit 1
-          fi
+          python3 <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
 
-          sed -i 's/\r$//' generate.sh
-          bash -n generate.sh
-          bash generate.sh
+          root = Path("Flux")
 
-          test -d Flux/app/src/main
-          test -f Flux/app/src/main/AndroidManifest.xml
+          main = root / "app/src/main"
 
-      - name: Generate Gradle Wrapper
-        working-directory: Flux
-        run: |
-          gradle wrapper --gradle-version 8.7
-          chmod +x gradlew
+          tests = root / "app/src/test"
 
-      - name: Build Debug APK
-        working-directory: Flux
-        run: |
-          ./gradlew :app:assembleDebug --stacktrace --no-daemon
+          files = sorted(
+              list(main.rglob("*.kt")) +
+              list(tests.rglob("*.kt"))
+          )
 
-      - name: Verify APK
-        shell: bash
+          if not files:
+              raise SystemExit(
+                  "No Kotlin source discovered"
+              )
+
+          hashes = []
+          rows = []
+
+          production_lines = 0
+          test_lines = 0
+
+          for file in files:
+              raw = file.read_bytes()
+
+              digest = hashlib.sha256(
+                  raw
+              ).hexdigest()
+
+              name = file.relative_to(root)
+
+              lines = len(
+                  raw.decode("utf-8").splitlines()
+              )
+
+              if file.is_relative_to(tests):
+                  kind = "Test"
+                  test_lines += lines
+              else:
+                  kind = "Production"
+                  production_lines += lines
+
+              hashes.append(
+                  f"{digest}  {name}"
+              )
+
+              rows.append(
+                  f"| {file.name} | {kind} | {lines} |"
+              )
+
+          Path(
+              "diagnostics/source.sha256"
+          ).write_text(
+              "\n".join(hashes) + "\n"
+          )
+
+          report = [
+              "",
+              "## Source inventory",
+              "",
+              "| File | Type | Lines |",
+              "|---|---|---:|",
+              *rows,
+              "",
+              f"Production lines: {production_lines}",
+              "",
+              f"Test lines: {test_lines}",
+              ""
+          ]
+
+          text = "\n".join(report) + "\n"
+
+          Path("diagnostics/source.md").write_text(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as out:
+              out.write(text)
+          PY
+
+      - name: Compile and execute regression tests
         run: |
           set -euo pipefail
 
-          mkdir -p output
+          cd Flux
+
+          ./gradlew \
+            :app:testDebugUnitTest \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --warning-mode all \
+            2>&1 | tee \
+            "$GITHUB_WORKSPACE/diagnostics/tests.log"
+
+      - name: Automatic regression analysis
+        if: always()
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import os
+          import xml.etree.ElementTree as ET
+
+          output = Path("diagnostics")
+          output.mkdir(exist_ok=True)
+
+          root = Path(
+              "Flux/app/build/test-results/testDebugUnitTest"
+          )
+
+          files = sorted(root.glob("TEST-*.xml"))
+
+          total = 0
+          failed = 0
+          skipped = 0
+          errors = 0
+
+          rows = []
+          failures = []
+
+          for file in files:
+
+              suite = ET.parse(file).getroot()
+
+              name = suite.attrib.get(
+                  "name", file.stem
+              ).split(".")[-1]
+
+              n = int(suite.attrib.get("tests", 0))
+              f = int(suite.attrib.get("failures", 0))
+              e = int(suite.attrib.get("errors", 0))
+              s = int(suite.attrib.get("skipped", 0))
+
+              total += n
+              failed += f
+              errors += e
+              skipped += s
+
+              rows.append(
+                  f"| {name} | {n} | {n-f-e-s} | {f+e} | {s} |"
+              )
+
+              for case in suite.findall("testcase"):
+
+                  for child in case:
+
+                      if child.tag not in (
+                          "failure", "error"
+                      ):
+                          continue
+
+                      message = child.attrib.get(
+                          "message",
+                          "No assertion message"
+                      )
+
+                      stack = (
+                          child.text or ""
+                      ).splitlines()
+
+                      relevant = [
+                          line.strip()
+                          for line in stack
+                          if "com.flux.engine" in line
+                      ][:5]
+
+                      failures.append(
+                          name + "." +
+                          case.attrib.get("name", "Unknown") +
+                          "\n" +
+                          message[:1200] + "\n" +
+                          "\n".join(relevant)
+                      )
+
+          passed = total - failed - skipped - errors
+
+          accepted = (
+              total >= 63 and
+              failed == 0 and
+              errors == 0 and
+              skipped == 0
+          )
+
+          lines = [
+              "",
+              "## Regression dashboard",
+              "",
+              "| Suite | Total | Passed | Failed | Skipped |",
+              "|---|---:|---:|---:|---:|",
+              *rows,
+              "",
+              f"**TOTAL: {total}**",
+              "",
+              f"**PASSED: {passed}**",
+              "",
+              f"**FAILED: {failed+errors}**",
+              "",
+              f"**SKIPPED: {skipped}**",
+              "",
+              "**REGRESSION GATE: " +
+              ("PASS" if accepted else "FAIL") +
+              "**",
+              ""
+          ]
+
+          if not files:
+              lines.append(
+                  "No JUnit XML results. Inspect earlier build steps."
+              )
+
+          if failures:
+
+              lines.extend([
+                  "",
+                  "### Exact assertion failures",
+                  "```text",
+                  *failures[:10],
+                  "```"
+              ])
+
+          text = "\n".join(lines) + "\n"
+
+          print(text)
+
+          (output / "tests.md").write_text(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as report:
+
+              report.write(text)
+
+          if not accepted:
+              raise SystemExit(
+                  "Regression gate rejected this build"
+              )
+          PY
+
+      - name: Assemble Android APK
+        run: |
+          set -euo pipefail
+
+          cd Flux
+
+          ./gradlew \
+            :app:assembleDebug \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --warning-mode all \
+            2>&1 | tee \
+            "$GITHUB_WORKSPACE/diagnostics/assembly.log"
+
+      - name: Verify APK and metadata
+        run: |
+          set -euo pipefail
 
           APK="Flux/app/build/outputs/apk/debug/app-debug.apk"
 
+          TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+
           test -s "$APK"
 
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+          "$TOOLS/apksigner" verify \
+            --verbose \
+            --print-certs \
+            "$APK" \
+            > output/signature.txt
+
+          "$TOOLS/aapt" dump badging "$APK" \
+            > output/metadata.txt
 
           cp "$APK" output/Flux-Engine-debug.apk
 
-          cd output
+          cp diagnostics/source.sha256 output/
 
-          sha256sum Flux-Engine-debug.apk > SHA256.txt
+          printf '%s\n' "$GITHUB_SHA" \
+            > output/BUILD-COMMIT.txt
 
-          ls -lh
+          (
+            cd output
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: FLUX-APK
-          path: |
-            output/Flux-Engine-debug.apk
-            output/SHA256.txt
-          if-no-files-found: error
-          retention-days: 90
+            sha256sum Flux-Engine-debug.apk \
+              > SHA256.txt
+          )
 
-      - name: Archive source code
+          python3 <<'PY'
+          from pathlib import Path
+          import os
+
+          apk = Path("output/Flux-Engine-debug.apk")
+
+          size = apk.stat().st_size
+
+          metadata = Path(
+              "output/metadata.txt"
+          ).read_text().splitlines()
+
+          selected = [
+              line for line in metadata
+              if line.startswith(
+                  (
+                      "package:",
+                      "sdkVersion:",
+                      "targetSdkVersion:",
+                      "application-label:"
+                  )
+              )
+          ]
+
+          checksum = Path(
+              "output/SHA256.txt"
+          ).read_text().strip()
+
+          report = [
+              "",
+              "## APK VERIFICATION",
+              "",
+              "| Property | Result |",
+              "|---|---|",
+              "| Compilation | PASS |",
+              "| Assembly | PASS |",
+              "| Signature | VERIFIED |",
+              "| SHA-256 | GENERATED |",
+              f"| APK size | {size / 1048576:.3f} MiB |",
+              "",
+              "```text",
+              *selected,
+              checksum,
+              "```",
+              "",
+              "Debug APK only. Device verification not implied.",
+              ""
+          ]
+
+          text = "\n".join(report) + "\n"
+
+          Path(
+              "diagnostics/apk.md"
+          ).write_text(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as out:
+              out.write(text)
+          PY
+
+      - name: Preserve tracked Android source
         if: always()
-        shell: bash
         run: |
-          mkdir -p output
+          set -euo pipefail
 
-          if [ -d Flux ]; then
-            zip -qr output/Flux-Source.zip Flux \
-              -x 'Flux/.gradle/*' \
-                 'Flux/app/build/*' \
-                 'Flux/build/*'
+          mkdir -p source-package
+
+          if git cat-file -e HEAD:Flux 2>/dev/null; then
+
+            git archive \
+              --format=zip \
+              --output=source-package/FLUX-Source.zip \
+              HEAD Flux
+
+            (
+              cd source-package
+
+              sha256sum FLUX-Source.zip \
+                > SOURCE-SHA256.txt
+            )
+
+            printf '%s\n' "$GITHUB_SHA" \
+              > source-package/BUILD-COMMIT.txt
           fi
 
-      - name: Upload source code
+      - name: Extract compiler diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import os
+          import re
+
+          folder = Path("diagnostics")
+
+          folder.mkdir(exist_ok=True)
+
+          errors = []
+          warnings = []
+
+          for log in sorted(folder.glob("*.log")):
+
+              for raw in log.read_text(
+                  errors="replace"
+              ).splitlines():
+
+                  line = raw.strip()
+
+                  line = line.replace(
+                      os.environ["GITHUB_WORKSPACE"] + "/",
+                      ""
+                  )
+
+                  if re.search(
+                      r"^e: |^error: |^FAILURE:|^Caused by:|^Execution failed|^> Could not",
+                      line
+                  ):
+                      errors.append(line[:700])
+
+                  if re.search(
+                      r"^w: |^warning: ",
+                      line,
+                      re.IGNORECASE
+                  ):
+                      warnings.append(line[:700])
+
+          errors = list(dict.fromkeys(errors))
+          warnings = list(dict.fromkeys(warnings))
+
+          report = [
+              "",
+              "## Automatic diagnostics",
+              "",
+              f"Extracted error lines: {len(errors)}",
+              "",
+              f"Compiler warning lines: {len(warnings)}",
+              ""
+          ]
+
+          if warnings:
+              report.extend([
+                  "### Warnings",
+                  "```text",
+                  *warnings[:30],
+                  "```"
+              ])
+
+          if errors:
+              report.extend([
+                  "### Errors",
+                  "```text",
+                  *errors[:30],
+                  "```"
+              ])
+
+          text = "\n".join(report) + "\n"
+
+          (folder / "diagnostics.md").write_text(text)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as out:
+              out.write(text)
+          PY
+
+      - name: Upload verified Android APK
+        uses: actions/upload-artifact@v5
+        with:
+          name: FLUX-APK
+          path: output/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload source archive
+        if: always()
+        uses: actions/upload-artifact@v5
         with:
           name: FLUX-Source
-          path: output/Flux-Source.zip
-          if-no-files-found: warn
+          path: source-package/
           retention-days: 90
+          if-no-files-found: warn
 
-      - name: Build summary
+      - name: Upload engineering report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: FLUX-Engineering-Report
+          path: |
+            diagnostics/*.md
+            diagnostics/*.sha256
+          retention-days: 60
+          if-no-files-found: warn
+
+      - name: Final engineering status
+        if: always()
+        env:
+          BUILD_STATUS: ${{ job.status }}
         run: |
-          echo "## FLUX Engine" >> "$GITHUB_STEP_SUMMARY"
-          echo "APK compiled and signature verified." >> "$GITHUB_STEP_SUMMARY"
-          echo "Download FLUX-APK under Artifacts." >> "$GITHUB_STEP_SUMMARY"
-          cat output/SHA256.txt >> "$GITHUB_STEP_SUMMARY"
+          python3 <<'PY'
+          import os
+
+          status = os.environ["BUILD_STATUS"]
+
+          report = [
+              "",
+              "## FINAL ENGINEERING STATUS",
+              "",
+              f"**BUILD: {status.upper()}**",
+              "",
+              "Source model: Direct tracked Kotlin",
+              "",
+              "Legacy generator execution: NO",
+              "",
+              "Physical-device testing: NOT PERFORMED",
+              "",
+              "Performance benchmarking: NOT PERFORMED",
+              ""
+          ]
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"], "a"
+          ) as out:
+
+              out.write("\n".join(report) + "\n")
+          PY
