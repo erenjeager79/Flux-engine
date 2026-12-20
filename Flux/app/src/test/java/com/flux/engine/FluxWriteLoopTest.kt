@@ -37,7 +37,7 @@ import kotlin.random.Random
  */
 class FluxWriteLoopTest {
 
-    private class StubChannel(
+    private abstract class StubChannel(
         private val script: (
             call: Int,
             src: ByteBuffer,
@@ -80,43 +80,6 @@ class FluxWriteLoopTest {
             return n
         }
 
-        override fun write(src: ByteBuffer): Int =
-            throw UnsupportedOperationException()
-
-        override fun write(
-            srcs: Array<ByteBuffer>,
-            offset: Int,
-            length: Int
-        ): Long = throw UnsupportedOperationException()
-
-        override fun write(
-            srcs: Array<ByteBuffer>,
-            offset: Int,
-            length: Int,
-            position: Long
-        ): Long = throw UnsupportedOperationException()
-
-        override fun read(dst: ByteBuffer): Int =
-            throw UnsupportedOperationException()
-
-        override fun read(
-            dst: ByteBuffer,
-            position: Long
-        ): Int = throw UnsupportedOperationException()
-
-        override fun read(
-            dsts: Array<ByteBuffer>,
-            offset: Int,
-            length: Int
-        ): Long = throw UnsupportedOperationException()
-
-        override fun read(
-            dsts: Array<ByteBuffer>,
-            offset: Int,
-            length: Int,
-            position: Long
-        ): Long = throw UnsupportedOperationException()
-
         override fun position(): Long = 0L
 
         override fun position(
@@ -139,38 +102,6 @@ class FluxWriteLoopTest {
 
         override fun force(metaData: Boolean) = Unit
 
-        override fun transferFrom(
-            src: ReadableByteChannel,
-            position: Long,
-            count: Long
-        ): Long = throw UnsupportedOperationException()
-
-        override fun transferTo(
-            position: Long,
-            count: Long,
-            target: WritableByteChannel
-        ): Long = throw UnsupportedOperationException()
-
-        override fun tryLock(
-            position: Long,
-            size: Long,
-            shared: Boolean
-        ): FileLock = throw UnsupportedOperationException()
-
-        override fun lock(
-            position: Long,
-            size: Long,
-            shared: Boolean
-        ): FileLock = throw UnsupportedOperationException()
-
-        override fun map(
-            mode: FileChannel.MapMode,
-            position: Long,
-            size: Long
-        ): MappedByteBuffer =
-            throw UnsupportedOperationException()
-
-        override fun implCloseChannel() = Unit
     }
 
 }
