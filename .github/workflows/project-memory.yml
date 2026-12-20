@@ -1,0 +1,688 @@
+name: FLUX Project Memory Initializer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flux-project-memory
+  cancel-in-progress: false
+
+jobs:
+  initialize:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Validate engineering specification
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s AGENTS.md
+          test -s docs/REQUIREMENTS_PART_1.md
+          test -s docs/REQUIREMENTS_PART_2.md
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          docs = Path("docs")
+
+          if docs.is_symlink():
+              raise RuntimeError("Unexpected docs symlink")
+
+          for name in (
+              "REQUIREMENTS_PART_1.md",
+              "REQUIREMENTS_PART_2.md"
+          ):
+              path = docs / name
+              if path.is_symlink():
+                  raise RuntimeError(
+                      f"Unexpected symlink: {path}"
+                  )
+
+          p1 = (
+              docs / "REQUIREMENTS_PART_1.md"
+          ).read_text(encoding="utf-8-sig")
+
+          p2 = (
+              docs / "REQUIREMENTS_PART_2.md"
+          ).read_text(encoding="utf-8-sig")
+
+          def sections(text):
+              return [
+                  int(x) for x in re.findall(
+                      r"(?m)^[ \t]*(\d{2})\.\s+[A-Z]",
+                      text
+                  )
+              ]
+
+          first = sections(p1)
+          second = sections(p2)
+
+          if first != list(range(1, 13)):
+              raise RuntimeError(
+                  f"Part 1 section mismatch: {first}"
+              )
+
+          if second != list(range(13, 27)):
+              raise RuntimeError(
+                  f"Part 2 section mismatch: {second}"
+              )
+
+          for text in (p1, p2):
+              if "ENGINEERING SPECIFICATION V5.0" not in text:
+                  raise RuntimeError(
+                      "Missing V5.0 specification marker"
+                  )
+
+          print("Part 1 sections:", first)
+          print("Part 2 sections:", second)
+          print("All 26 section markers validated")
+          PY
+
+      - name: Generate project memory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import subprocess
+          import hashlib
+          import textwrap
+          import os
+
+          docs = Path("docs")
+          docs.mkdir(exist_ok=True)
+
+          if docs.is_symlink():
+              raise RuntimeError("Unexpected docs symlink")
+
+          base = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"],
+              text=True
+          ).strip()
+
+          created = []
+          preserved = []
+
+          def create(path, content):
+
+              path = Path(path)
+
+              if path.is_symlink():
+                  raise RuntimeError(
+                      f"Unexpected symlink: {path}"
+                  )
+
+              if path.exists():
+                  preserved.append(str(path))
+                  print("PRESERVED:", path)
+                  return
+
+              data = (
+                  textwrap.dedent(content).strip()
+                  + "\n"
+              )
+
+              if not data.strip():
+                  raise RuntimeError(
+                      f"Empty document: {path}"
+                  )
+
+              with path.open(
+                  "x",
+                  encoding="utf-8"
+              ) as output:
+                  output.write(data)
+
+              created.append(str(path))
+              print("CREATED:", path)
+
+          p1 = (
+              docs / "REQUIREMENTS_PART_1.md"
+          ).read_bytes()
+
+          p2 = (
+              docs / "REQUIREMENTS_PART_2.md"
+          ).read_bytes()
+
+          combined = p1 + b"\n\n" + p2
+
+          requirement = docs / "REQUIREMENTS.md"
+
+          if requirement.is_symlink():
+              raise RuntimeError(
+                  "Unexpected requirements symlink"
+              )
+
+          if requirement.exists():
+
+              if requirement.read_bytes() != combined:
+                  raise RuntimeError(
+                      "Existing REQUIREMENTS.md differs. "
+                      "Preserved; manual review required."
+                  )
+
+              preserved.append(str(requirement))
+
+          else:
+
+              with requirement.open("xb") as output:
+                  output.write(combined)
+
+              created.append(str(requirement))
+
+          if requirement.read_bytes() != combined:
+              raise RuntimeError(
+                  "Combined specification mismatch"
+              )
+
+          digest = hashlib.sha256(
+              combined
+          ).hexdigest()
+
+          create("README.md", """
+          # FLUX ENGINE
+
+          Personal high-performance Android
+          download manager.
+
+          ## Engineering objective
+
+          Minimize verified completion time while
+          preserving data integrity and reliability.
+
+          Primary metric:
+
+          Verified useful file bytes divided by total
+          elapsed time through successful publication.
+
+          ## Current scope
+
+          - Direct downloads
+          - Parallel range engine
+          - Adaptive scheduling
+          - Persistent recovery
+          - Background transfers
+          - Performance diagnostics
+          - Controlled benchmarking
+
+          Browser, media sniffing, adblocking, torrents
+          and media playback are outside current scope.
+
+          ## Engineering specification
+
+          [Requirements](docs/REQUIREMENTS.md)
+
+          [Architecture](docs/ARCHITECTURE.md)
+
+          [Progress](docs/PROGRESS.md)
+
+          [Tasks](docs/TASKS.md)
+
+          [Known issues](docs/KNOWN_ISSUES.md)
+
+          [Build instructions](docs/BUILD_INSTRUCTIONS.md)
+
+          [Benchmark records](docs/BENCHMARKS.md)
+
+          [Engineering instructions](AGENTS.md)
+
+          ## Status
+
+          Experimental Android downloader.
+
+          Latest user-confirmed historical device
+          version: V0.5.0.
+
+          Current repository implementation and
+          release readiness require verification.
+
+          No competitive superiority is claimed.
+          """)
+
+          create("docs/ARCHITECTURE.md", """
+          # FLUX Architecture
+
+          Authoritative specification: V5.0.
+
+          This document describes the TARGET design.
+          It does not imply that every component exists.
+
+          ## Target modules
+
+          :app
+          :engine
+
+          Keep engine logic independent of Activities,
+          Compose, WebView and browser functionality.
+
+          ## Logical subsystems
+
+          01. CONTROLLER
+          Lifecycle, task commands, state and generation.
+
+          02. RESOLVE
+          Metadata, redirects, validators and ranges.
+
+          03. LEARN
+          Local performance profiles and confidence.
+
+          04. ADAPTIVE
+          Measurement-driven optimization.
+
+          05. SCHEDULER
+          Exclusive ranges, workers and allocation.
+
+          06. TRANSPORT
+          OkHttp initially; Cronet evaluation later.
+
+          07. BUFFER
+          Bounded reusable buffers and backpressure.
+
+          08. STORAGE
+          Positional writes, verification, publication.
+
+          09. RECOVERY
+          Durable checkpoints and interruption recovery.
+
+          10. BENCH
+          End-to-end benchmarking and diagnostics.
+
+          ## Target execution sequence
+
+          URL input
+          -> Controller
+          -> Resolve
+          -> Learn
+          -> Adaptive
+          -> Scheduler
+          -> Transport
+          -> Buffer
+          -> Storage
+          -> Verify
+          -> Publish
+          -> Completed
+
+          Recovery coordinates persistence.
+          Bench measures actual performance.
+
+          ## Invariants
+
+          - Long-based byte offsets.
+          - Half-open internal ranges.
+          - Exclusive ownership.
+          - No overlapping writes.
+          - No optimistic durable progress.
+          - No cross-version byte mixing.
+          - No incomplete publication.
+          - No false completion.
+          - Cancellation-safe shutdown.
+          - Verifiable resource identity.
+
+          ## Historical implementation
+
+          Existing project reportedly uses generate.sh
+          to create and modify Android Kotlin sources.
+
+          Actual generated implementation must be
+          inspected before migration or modification.
+          """)
+
+          create("docs/TASKS.md", """
+          # FLUX Engineering Task Registry
+
+          Specification: V5.0 sections 01-26.
+
+          Completion requires evidence, not merely code.
+
+          ## Stabilization
+
+          - [x] S.01 Specification reconciliation.
+          - [x] S.02 Engineering instructions.
+          - [x] S.03.01 Preserve specification part 1.
+          - [x] S.03.02 Preserve specification part 2.
+          - [ ] S.03.03 Review project memory initializer.
+          - [ ] S.04 Inventory final generated source.
+          - [ ] S.05 Identify last known good commits.
+          - [ ] S.06 Inventory build environment.
+          - [ ] S.07 Verify current official documentation.
+          - [ ] S.08 Reproduce baseline build.
+          - [ ] S.09 Reproduce watchdog regression.
+          - [ ] S.10 Add watchdog regression test.
+          - [ ] S.11 Correct watchdog behavior.
+          - [ ] S.12 Rebuild and regression test.
+          - [ ] S.13 Controlled benchmark baseline.
+
+          ## Checkpoint A - Working APK
+
+          - [ ] A.01 Verify clean-checkout build.
+          - [ ] A.02 Verify module structure.
+          - [ ] A.03 Confirm existing APK behavior.
+          - [ ] A.04 Complete integrity fixture test.
+          - [ ] A.05 Support opening completed files.
+          - [ ] A.06 Establish Compose Material 3 UI.
+          - [ ] A.07 Verify installation and updates.
+
+          ## Checkpoint B - HTTP correctness
+
+          - [ ] B.01 URL validation matrix.
+          - [ ] B.02 Secure HTTP and HTTPS handling.
+          - [ ] B.03 Redirect and credential protection.
+          - [ ] B.04 Filename and metadata handling.
+          - [ ] B.05 Unknown-length transfers.
+          - [ ] B.06 Valid zero-byte transfers.
+          - [ ] B.07 Resource identity validation.
+          - [ ] B.08 Range response fault matrix.
+          - [ ] B.09 Failure classification.
+          - [ ] B.10 Startup timing.
+          - [ ] B.11 Transport abstraction.
+
+          ## Checkpoint C - Parallel engine
+
+          - [ ] C.01 Verify Long range splitting.
+          - [ ] C.02 Verify exclusive ownership.
+          - [ ] C.03 Test randomized allocation.
+          - [ ] C.04 Verify partial-offset retry.
+          - [ ] C.05 Separate reservation and commit.
+          - [ ] C.06 Test stale worker rejection.
+          - [ ] C.07 Test simultaneous completion.
+          - [ ] C.08 Verify cancellation during writes.
+          - [ ] C.09 Verify safe fallback.
+          - [ ] C.10 Fixed concurrency benchmarks.
+
+          ## Checkpoint D - Persistent engine
+
+          - [ ] D.01 Authoritative state machine.
+          - [ ] D.02 Reusable controller API.
+          - [ ] D.03 Structured concurrency.
+          - [ ] D.04 Observable task state.
+          - [ ] D.05 Room schema and migrations.
+          - [ ] D.06 Durable file checkpoints.
+          - [ ] D.07 Pause and resume.
+          - [ ] D.08 Persistent queue.
+          - [ ] D.09 Network interruption recovery.
+          - [ ] D.10 Process death recovery.
+          - [ ] D.11 Publication recovery.
+          - [ ] D.12 Background execution.
+          - [ ] D.13 Notification actions.
+          - [ ] D.14 Reboot recovery.
+          - [ ] D.15 SAF and permission recovery.
+          - [ ] D.16 Low-storage recovery.
+          - [ ] D.17 Expired URL replacement.
+
+          ## Checkpoint E - Adaptive engine
+
+          - [ ] E.01 Aggregate useful throughput.
+          - [ ] E.02 Per-worker measurements.
+          - [ ] E.03 Worker idle measurements.
+          - [ ] E.04 Adaptive range-size comparison.
+          - [ ] E.05 Controlled concurrency changes.
+          - [ ] E.06 Hysteresis and cooldown.
+          - [ ] E.07 Server throttling response.
+          - [ ] E.08 Safe work redistribution.
+          - [ ] E.09 Cost-aware tail optimization.
+          - [ ] E.10 Fair global and host scheduling.
+          - [ ] E.11 Regression rollback.
+          - [ ] E.12 Controlled adaptive benchmarks.
+
+          ## Checkpoint F - Optimization
+
+          - [ ] F.01 Buffer benchmark matrix.
+          - [ ] F.02 Allocation profiling.
+          - [ ] F.03 Backpressure measurements.
+          - [ ] F.04 Storage-path comparison.
+          - [ ] F.05 Startup optimization.
+          - [ ] F.06 CPU and memory profiling.
+          - [ ] F.07 Battery and thermal behavior.
+          - [ ] F.08 UI overhead measurement.
+          - [ ] F.09 Database overhead measurement.
+
+          ## Checkpoint G - Dual transport
+
+          - [ ] G.01 Verify stable OkHttp baseline.
+          - [ ] G.02 Research compatible Cronet APIs.
+          - [ ] G.03 Compare Cronet providers.
+          - [ ] G.04 Implement isolated transport.
+          - [ ] G.05 Equivalent correctness tests.
+          - [ ] G.06 HTTP/3 capability evaluation.
+          - [ ] G.07 Transport benchmarks.
+          - [ ] G.08 Decide permanent inclusion.
+
+          ## Checkpoint H - Intelligent engine
+
+          - [ ] H.01 Profile data model.
+          - [ ] H.02 Configuration attribution.
+          - [ ] H.03 Network and file categories.
+          - [ ] H.04 Profile expiry.
+          - [ ] H.05 Confidence requirements.
+          - [ ] H.06 Conservative exploration.
+          - [ ] H.07 Failure classification.
+          - [ ] H.08 Automatic rollback.
+          - [ ] H.09 Controlled learning benchmarks.
+
+          ## Checkpoint I - Competitive delivery
+
+          - [ ] I.01 Full requirement reconciliation.
+          - [ ] I.02 Release signing continuity.
+          - [ ] I.03 Optimized benchmark APK.
+          - [ ] I.04 Automated regression suite.
+          - [ ] I.05 Physical-device validation.
+          - [ ] I.06 Large-file validation.
+          - [ ] I.07 Long-duration stability.
+          - [ ] I.08 Competitor comparisons.
+          - [ ] I.09 Independent audit.
+          - [ ] I.10 Dependency and license inventory.
+          - [ ] I.11 Final documentation.
+          - [ ] I.12 Delivery verification.
+
+          Unchecked items may already have partial
+          implementations. They remain open until
+          independently verified against requirements.
+          """)
+
+          create("docs/PROGRESS.md", f"""
+          # FLUX Engineering Progress
+
+          Engineering specification: V5.0
+
+          Documentation initialization base commit:
+
+          {base}
+
+          Combined specification SHA-256:
+
+          {digest}
+
+          ## Historical device milestones
+
+          V0.1 - Basic download engine.
+          V0.2 - Parallel download engine.
+          V0.2.1 - Integrity protection.
+          V0.3 - Adaptive scheduling.
+          V0.4 - Performance core.
+          V0.5 - Intelligent core.
+
+          All six versions were reported installed
+          and exercised by the project owner.
+
+          V0.5.1 integration is unconfirmed.
+          V0.5.2 implementation is unconfirmed.
+
+          ## Planning estimate
+
+          Approximately 36 percent of the complete
+          engineering specification by preliminary
+          weighted engineering judgment.
+
+          This is NOT a verified requirement count.
+
+          A - 75 percent.
+          B - 60 percent.
+          C - 70 percent.
+          D - 10 percent.
+          E - 35 percent.
+          F - 25 percent.
+          G - 0 percent.
+          H - 25 percent.
+          I - 10 percent.
+
+          ## Current checkpoint
+
+          S - Specification and baseline stabilization.
+
+          ## Next objective
+
+          Verify project memory and inspect actual
+          final generated implementation.
+
+          ## Evidence limitations
+
+          No live repository audit, fresh build,
+          independent review or new device test is
+          established by this documentation initializer.
+          """)
+
+          create("docs/DECISIONS.md", """
+          # FLUX Engineering Decisions
+
+          ADR-001
+          Use custom Kotlin scheduling over proven
+          networking libraries.
+
+          ADR-002
+          Use OkHttp as the initial transport.
+
+          ADR-003
+          Evaluate Cronet only after obtaining a
+          stable and benchmarked OkHttp engine.
+
+          ADR-004
+          Do not introduce native components without
+          measured justification.
+
+          ADR-005
+          Use verified useful completion time as the
+          primary performance measurement.
+
+          ADR-006
+          Never compromise integrity for speed.
+
+          ADR-007
+          Preserve existing successful APKs before
+          integrating experimental changes.
+
+          ADR-008
+          Inspect final generated Kotlin before
+          modifying inherited generator patches.
+
+          ADR-009
+          Prefer one independently verifiable
+          behavior change per micro-task.
+
+          ADR-010
+          Complete persistent recovery before
+          advancing additional intelligence features.
+
+          ADR-011
+          Keep browser and unrelated functionality
+          outside the current project scope.
+
+          ADR-012
+          Treat four-worker HTTP/1.1 as a candidate
+          baseline, not a proven universal optimum.
+          """)
+
+          create("docs/KNOWN_ISSUES.md", """
+          # FLUX Known Issues
+
+          Historical observations require confirmation
+          against the current generated implementation.
+
+          K001 - HIGH
+          V0.5 negotiated HTTP/2 transfers failed in
+          three reported benchmark runs.
+
+          K002 - HIGH
+          Watchdog cancellations may amplify stalls
+          into repeated cancellation and retry cycles.
+
+          K003 - HIGH
+          Persistent pause and resume not established.
+
+          K004 - HIGH
+          Background lifecycle reliability missing.
+
+          K005 - HIGH
+          Durable download checkpoints missing.
+
+          K006 - HIGH
+          Failed publication may lose usable staged
+          temporary data.
+
+          K007 - HIGH
+          Controller state machine incomplete.
+
+          K008 - MEDIUM
+          Adaptive throughput improvement unproven.
+
+          K009 - MEDIUM
+          Profile learning attribution requires audit.
+
+          K010 - MEDIUM
+          Generator contains multiple generations
+          of Kotlin source definitions.
+
+          K011 - MEDIUM
+          Active lease splitting may cause discarded
+          network payload.
+
+          K012 - MEDIUM
+          Unknown-length and zero-byte support require
+          verification and correction where needed.
+
+          K013 - MEDIUM
+          Stable APK update signing not established.
+
+          K014 - MEDIUM
+          Temporary storage duplication may approach
+          twice the downloaded file size.
+
+          K015 - MEDIUM
+          Cross-origin request header handling requires
+          explicit verification.
+
+          K016 - MEDIUM
+          Request, retry, payload and milestone timing
+          attribution requires verification.
+
+          K017 - MEDIUM
+          Physical-device transfers over 4 GB have not
+          been established.
+
+          K018 - MEDIUM
+          Controlled benchmark runner missing.
+
+          K019 - MEDIUM
+          Complete deterministic fault-injection
+          test coverage missing.
+          """)
+
+          create("docs/TEST_RESULTS.md", """
+          # FLUX Test Results
+
+          ## Historical evidence
+
+          The project owner reported s
