@@ -23,6 +23,10 @@ class FluxLearning(
     // timestamp when no successTime key exists (migration), and is
     // still written on success for downgrade compatibility. It is
     // never written by failure().
+    //
+    // F1.4: expiry timestamps intentionally use wall clock (they
+    // must survive reboot/deep-sleep); no durations are derived
+    // from them, and rules clamp future stamps as invalid.
 
     fun network(): String {
 

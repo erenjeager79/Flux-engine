@@ -1274,10 +1274,7 @@ class MainActivity : Activity() {
                         "\nScaling rollbacks: ${task.rollbacks}" +
                         "\nFinal chunk bytes: ${task.finalChunk}" +
                         "\n" +
-                        task.metrics.report(
-                            result.bytes,
-                            transferFinished - stageStart
-                        )
+                        task.metrics.report(result.bytes)
                     )
 
                     speed.text =

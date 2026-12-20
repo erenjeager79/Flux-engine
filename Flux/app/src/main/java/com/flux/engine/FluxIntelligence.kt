@@ -126,9 +126,14 @@ object FluxPolicy {
     }
 }
 
-class FluxMetrics {
+class FluxMetrics(
+    // F1.4: single monotonic origin for all metrics timing.
+    // Injectable for deterministic tests; production default is
+    // the monotonic nanoTime source. No wall-clock durations.
+    private val nanoTime: () -> Long = { System.nanoTime() }
+) {
 
-    private val started = System.nanoTime()
+    private val started = nanoTime()
 
     val rangeRequests = AtomicInteger(0)
     val stalls = AtomicInteger(0)
@@ -145,7 +150,7 @@ class FluxMetrics {
     private val actualPeak = AtomicInteger(0)
 
     fun elapsed(): Long {
-        return (System.nanoTime() - started) /
+        return (nanoTime() - started) /
             1_000_000L
     }
 
@@ -214,9 +219,13 @@ class FluxMetrics {
     }
 
     fun report(
-        usefulBytes: Long,
-        transferMs: Long
+        usefulBytes: Long
     ): String {
+
+        // F1.4: milestones and total share this metrics origin.
+        // (Previously a caller-supplied transferMs from a
+        // different clock origin was subtracted from them.)
+        val transferMs = elapsed()
 
         val p85 = eightyFive.get()
         val p95 = ninetyFive.get()

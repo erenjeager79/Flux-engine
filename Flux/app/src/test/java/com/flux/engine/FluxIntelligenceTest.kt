@@ -163,10 +163,7 @@ class FluxIntelligenceTest {
         metrics.progress(85, 100)
         metrics.progress(95, 100)
 
-        val result = metrics.report(
-            100,
-            1000
-        )
+        val result = metrics.report(100)
 
         assertTrue(
             result.contains("50% reached:")

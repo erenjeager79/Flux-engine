@@ -76,6 +76,10 @@ object FluxRetry {
     fun delay(
         value: String?,
         attempt: Int,
+        // F1.4: wall clock BY DESIGN here only — an HTTP-date
+        // Retry-After is an absolute epoch instant, so the delay
+        // is derived against wall time. No durations are measured
+        // with this clock anywhere else.
         now: Long = System.currentTimeMillis()
     ): Long {
 
