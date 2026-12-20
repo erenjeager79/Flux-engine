@@ -120,8 +120,9 @@ class FluxHeaderGatedTest {
 
         outcome.onFailure { t ->
             assertTrue(
-                "gated download threw " + t.javaClass.simpleName,
-                t is IOException
+                "gated threw: " + t.javaClass.simpleName +
+                    " msg=" + t.message,
+                t.message?.startsWith("Incomplete") == true
             )
         }
 
