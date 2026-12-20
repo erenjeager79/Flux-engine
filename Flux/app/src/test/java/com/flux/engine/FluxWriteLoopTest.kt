@@ -80,9 +80,6 @@ class FluxWriteLoopTest {
             return n
         }
 
-        override fun write(src: ByteBuffer): Int =
-            throw UnsupportedOperationException()
-
         override fun write(
             srcs: Array<ByteBuffer>,
             offset: Int,
@@ -95,14 +92,6 @@ class FluxWriteLoopTest {
             length: Int,
             position: Long
         ): Long = throw UnsupportedOperationException()
-
-        override fun read(dst: ByteBuffer): Int =
-            throw UnsupportedOperationException()
-
-        override fun read(
-            dst: ByteBuffer,
-            position: Long
-        ): Int = throw UnsupportedOperationException()
 
         override fun read(
             dsts: Array<ByteBuffer>,
