@@ -9129,3 +9129,463 @@ echo "Awaiting compilation and test execution"
 echo "=========================================="
 
 # END FLUX V0.5.2 PATCH
+# FLUX V0.5.3 C.02 - DETERMINISTIC SCHEDULER CLOCK
+
+echo "Applying FLUX C.02 scheduler clock injection"
+
+python3 <<'PY'
+from pathlib import Path
+
+core = Path(
+    "app/src/main/java/com/flux/engine/FluxCore.kt"
+)
+
+if not core.is_file():
+    raise SystemExit(
+        "C.02: FluxCore.kt missing"
+    )
+
+source = core.read_text(encoding="utf-8")
+
+marker = "class FluxScheduler("
+
+if source.count(marker) != 1:
+    raise SystemExit(
+        "C.02: scheduler class anchor mismatch"
+    )
+
+before, separator, scheduler = source.partition(marker)
+
+if "private val nanoTime:" in scheduler:
+    raise SystemExit(
+        "C.02: scheduler clock already exists"
+    )
+
+old_constructor = """    private val maximum: Int,
+    private val adaptive: Boolean
+) {"""
+
+new_constructor = """    private val maximum: Int,
+    private val adaptive: Boolean,
+    private val nanoTime: () -> Long = {
+        System.nanoTime()
+    }
+) {"""
+
+if scheduler.count(old_constructor) != 1:
+    raise SystemExit(
+        "C.02: scheduler constructor mismatch"
+    )
+
+calls = scheduler.count("System.nanoTime()")
+
+if calls != 7:
+    raise SystemExit(
+        f"C.02: expected 7 scheduler clock calls, found {calls}"
+    )
+
+scheduler = scheduler.replace(
+    "System.nanoTime()",
+    "nanoTime()"
+)
+
+scheduler = scheduler.replace(
+    old_constructor,
+    new_constructor,
+    1
+)
+
+if scheduler.count("System.nanoTime()") != 1:
+    raise SystemExit(
+        "C.02: production clock verification failed"
+    )
+
+if "private var lastTune = nanoTime()" not in scheduler:
+    raise SystemExit(
+        "C.02: initial timing anchor missing"
+    )
+
+# Lease sampling must share the scheduler clock.
+# Initialize each newly owned lease before publishing it.
+
+lines = scheduler.splitlines(keepends=True)
+
+output = []
+ownership_count = 0
+
+for line in lines:
+    if line.strip() == "active[worker] = lease":
+        indent = line[:len(line) - len(line.lstrip())]
+
+        output.append(
+            indent + "lease.lastTime = nanoTime()\n"
+        )
+
+        ownership_count += 1
+
+    output.append(line)
+
+if ownership_count != 3:
+    raise SystemExit(
+        "C.02: expected 3 lease ownership sites, "
+        f"found {ownership_count}"
+    )
+
+scheduler = "".join(output)
+
+if scheduler.count("lease.lastTime = nanoTime()") != 3:
+    raise SystemExit(
+        "C.02: lease clock verification failed"
+    )
+
+updated = before + separator + scheduler
+
+core.write_text(
+    updated,
+    encoding="utf-8"
+)
+
+print("C.02: Scheduler clock injected")
+print("C.02: Production monotonic clock retained")
+print("C.02: Lease sampling clock aligned")
+print("C.02: Existing worker limits unchanged")
+PY
+
+TEST="app/src/test/java/com/flux/engine"
+
+mkdir -p "$TEST"
+
+if [ -e "$TEST/FluxSchedulerClockTest.kt" ]; then
+    echo "C.02: Test file already exists"
+    exit 1
+fi
+
+cat > "$TEST/FluxSchedulerClockTest.kt" <<'EOF'
+package com.flux.engine
+
+import java.util.concurrent.atomic.AtomicLong
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FluxSchedulerClockTest {
+
+    private companion object {
+        const val MIB = 1024L * 1024L
+        const val SECOND = 1_000_000_000L
+    }
+
+    private class Fixture(
+        adaptive: Boolean = true,
+        initial: Int = 4,
+        maximum: Int = 8
+    ) {
+
+        val clock = AtomicLong(0L)
+
+        val scheduler = FluxScheduler(
+            0L,
+            256L * MIB,
+            initial,
+            maximum,
+            adaptive,
+            clock::get
+        )
+
+        val lease = requireNotNull(
+            scheduler.acquire(0)
+        )
+
+        private var total = 0L
+
+        fun advance(
+            seconds: Long,
+            bytes: Int
+        ) {
+            clock.addAndGet(seconds * SECOND)
+
+            val reservation =
+                scheduler.reserve(lease, bytes)
+
+            check(reservation.second == bytes)
+
+            total += bytes.toLong()
+
+            scheduler.committed(
+                lease,
+                bytes,
+                total
+            )
+        }
+    }
+
+    @Test
+    fun productionConstructorRemainsCompatible() {
+
+        val scheduler = FluxScheduler(
+            0L,
+            256L * MIB,
+            4,
+            8,
+            true
+        )
+
+        assertEquals(
+            4,
+            scheduler.workerTarget()
+        )
+
+        assertEquals(
+            4,
+            scheduler.peakTarget()
+        )
+
+        scheduler.stop()
+    }
+
+    @Test
+    fun unchangedTimeCannotTriggerScaling() {
+
+        val f = Fixture()
+
+        repeat(20) {
+            f.advance(0L, 1024)
+        }
+
+        assertEquals(
+            4,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            0,
+            f.scheduler.rollbacks()
+        )
+    }
+
+    @Test
+    fun firstTwoWindowsDoNotScale() {
+
+        val f = Fixture()
+
+        f.advance(3L, 256 * 1024)
+        f.advance(3L, 256 * 1024)
+
+        assertEquals(
+            4,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            4,
+            f.scheduler.peakTarget()
+        )
+    }
+
+    @Test
+    fun stableThirdWindowStartsTrial() {
+
+        val f = Fixture()
+
+        repeat(3) {
+            f.advance(3L, 256 * 1024)
+        }
+
+        assertEquals(
+            5,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            5,
+            f.scheduler.peakTarget()
+        )
+
+        assertEquals(
+            0,
+            f.scheduler.rollbacks()
+        )
+    }
+
+    @Test
+    fun ineffectiveTrialRollsBack() {
+
+        val f = Fixture()
+
+        repeat(3) {
+            f.advance(3L, 256 * 1024)
+        }
+
+        assertEquals(
+            5,
+            f.scheduler.workerTarget()
+        )
+
+        f.advance(3L, 256 * 1024)
+
+        assertEquals(
+            4,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            1,
+            f.scheduler.rollbacks()
+        )
+
+        assertEquals(
+            5,
+            f.scheduler.peakTarget()
+        )
+    }
+
+    @Test
+    fun productiveTrialKeepsNewTarget() {
+
+        val f = Fixture()
+
+        repeat(3) {
+            f.advance(3L, 256 * 1024)
+        }
+
+        f.advance(3L, 512 * 1024)
+
+        assertEquals(
+            5,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            0,
+            f.scheduler.rollbacks()
+        )
+    }
+
+    @Test
+    fun manualWorkersRemainFixed() {
+
+        val f = Fixture(
+            adaptive = false
+        )
+
+        repeat(8) {
+            f.advance(3L, 128 * 1024)
+        }
+
+        f.scheduler.individualFailure()
+
+        assertEquals(
+            4,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            0,
+            f.scheduler.rollbacks()
+        )
+    }
+
+    @Test
+    fun individualFailureRespectsCooldown() {
+
+        val f = Fixture()
+
+        f.scheduler.individualFailure()
+
+        assertEquals(
+            3,
+            f.scheduler.workerTarget()
+        )
+
+        f.scheduler.individualFailure()
+
+        assertEquals(
+            3,
+            f.scheduler.workerTarget()
+        )
+
+        f.clock.addAndGet(
+            6L * SECOND
+        )
+
+        f.scheduler.individualFailure()
+
+        assertEquals(
+            2,
+            f.scheduler.workerTarget()
+        )
+    }
+
+    @Test
+    fun workerRateUsesInjectedClock() {
+
+        val f = Fixture()
+
+        f.advance(
+            1L,
+            128 * 1024
+        )
+
+        assertEquals(
+            131072.0,
+            f.lease.rate,
+            0.001
+        )
+
+        assertTrue(
+            f.lease.rate > 0.0
+        )
+    }
+
+    @Test
+    fun adaptiveTargetCannotExceedMaximum() {
+
+        val f = Fixture(
+            initial = 4,
+            maximum = 4
+        )
+
+        repeat(6) {
+            f.advance(3L, 128 * 1024)
+        }
+
+        assertEquals(
+            4,
+            f.scheduler.workerTarget()
+        )
+
+        assertEquals(
+            4,
+            f.scheduler.peakTarget()
+        )
+    }
+}
+EOF
+
+echo "C.02: Ten scheduler clock tests generated"
+
+python3 <<'PY'
+from pathlib import Path
+
+test = Path(
+    "app/src/test/java/com/flux/engine/"
+    "FluxSchedulerClockTest.kt"
+)
+
+source = test.read_text(encoding="utf-8")
+
+if source.count("@Test") != 10:
+    raise SystemExit(
+        "C.02: scheduler test count mismatch"
+    )
+
+if "Thread.sleep" in source:
+    raise SystemExit(
+        "C.02: real sleeping is not allowed"
+    )
+
+print("C.02: Test source checks passed")
+print("C.02: Gradle compilation and tests still required")
+PY
+
+# END FLUX V0.5.3 C.02
