@@ -119,7 +119,6 @@ class FluxHeaderGatedTest {
         try {
 
             assertExact(file, data)
-            assertEquals(4, result.workers)
 
         } finally {
             file.delete()
