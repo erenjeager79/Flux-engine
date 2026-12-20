@@ -98,7 +98,11 @@ private class StorageWriteException(message: String) :
 
 class FluxEngine(
     private val client: OkHttpClient,
-    private val learnedWorkers: Int = 4
+    private val learnedWorkers: Int = 4,
+    // F3.2 (P03): experimental header-gated parallel activation.
+    // OFF by default: sequential probe-then-parallel behavior is
+    // unchanged unless a caller explicitly opts in.
+    private val headerGatedActivation: Boolean = false
 ) {
 
     val controller = FluxController()
@@ -1173,6 +1177,17 @@ class FluxEngine(
 
         var fallbackReason = "Single stream fallback"
 
+        // F3.2: header-gated parallel phase started from inside
+        // the probe block (after headers validate, before the
+        // prefix body finishes). Null when the flag is off or
+        // the planner grants no additional workers.
+        var gatedThread: Thread? = null
+
+        val gatedOutcome =
+            java.util.concurrent.atomic.AtomicReference<
+                Result<Int>?
+            >(null)
+
         val immediate = withHttpRetry {
             execute<FluxResult?>(probe) { response ->
 
@@ -1304,12 +1319,77 @@ class FluxEngine(
 
             channel = destination
 
-            copy(
-                response,
-                destination,
-                0L,
-                firstLength
-            )
+            // F3.2: headers are validated (206, Content-Range,
+            // strong ETag, total size). The prefix stays
+            // exclusively owned by this probe stream; additional
+            // workers may start on the remaining interval now
+            // instead of after the prefix body completes.
+            if (headerGatedActivation) {
+
+                val plan = BurstActivationPlanner.plan(
+                    size,
+                    firstLength,
+                    maxWorkers,
+                    MIN_SEGMENT
+                )
+
+                if (plan.additionalWorkerBudget >= 1) {
+
+                    val thread = Thread {
+
+                        try {
+
+                            gatedOutcome.set(
+                                Result.success(
+                                    parallel(
+                                        resolved,
+                                        firstLength,
+                                        size,
+                                        validator,
+                                        destination,
+                                        initialWorkers,
+                                        maxWorkers,
+                                        isAdaptive
+                                    )
+                                )
+                            )
+
+                        } catch (t: Throwable) {
+
+                            gatedOutcome.set(
+                                Result.failure(t)
+                            )
+                        }
+                    }
+
+                    gatedThread = thread
+                    thread.start()
+                }
+            }
+
+            try {
+
+                copy(
+                    response,
+                    destination,
+                    0L,
+                    firstLength
+                )
+
+            } catch (t: Throwable) {
+
+                // Prefix failed: stop gated workers, wait for
+                // their cleanup, then propagate the original
+                // failure. No fallback can reuse a half-written
+                // prefix under a broken probe stream.
+                gatedThread?.let { thread ->
+
+                    cancel()
+                    thread.join()
+                }
+
+                throw t
+            }
 
             // F2.4: probe body fully transferred; parallel
             // workers may now start. This is the measured
@@ -1338,16 +1418,36 @@ class FluxEngine(
 
         val usedWorkers = try {
 
-            parallel(
-                resolved,
-                firstLength,
-                size,
-                validator,
-                destination,
-                initialWorkers,
-                maxWorkers,
-                isAdaptive
-            )
+            val thread = gatedThread
+
+            if (thread != null) {
+
+                // F3.2: prefix already transferred concurrently;
+                // join the gated parallel phase and surface its
+                // outcome (RangeRejected handled below exactly
+                // like the sequential path).
+                thread.join()
+
+                val outcome = gatedOutcome.get()
+                    ?: throw IOException(
+                        "Parallel activation lost"
+                    )
+
+                outcome.getOrThrow()
+
+            } else {
+
+                parallel(
+                    resolved,
+                    firstLength,
+                    size,
+                    validator,
+                    destination,
+                    initialWorkers,
+                    maxWorkers,
+                    isAdaptive
+                )
+            }
 
         } catch (e: RangeRejected) {
 

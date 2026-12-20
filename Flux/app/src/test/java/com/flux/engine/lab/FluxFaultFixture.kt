@@ -31,7 +31,10 @@ class FluxFaultFixture(
     var changeETagAfterSegments: Int = -1,
     var failSegmentsWith: Int? = null,
     var redirectPath: String? = null,
-    var throttleBytesPerSecond: Long? = null
+    var throttleBytesPerSecond: Long? = null,
+    // F3.2: throttle only the probe/prefix response (range
+    // starting at 0) to prove header-gated overlap ordering.
+    var probeThrottleBytesPerSecond: Long? = null
 ) {
 
     val segmentRequests = AtomicInteger(0)
@@ -130,7 +133,7 @@ class FluxFaultFixture(
                 .setBody(slice)
 
             applyTruncation(response, sliceLength)
-            applyThrottle(response)
+            applyThrottle(response, start == 0)
 
             if (malformedContentRange) {
 
@@ -185,9 +188,17 @@ class FluxFaultFixture(
             }
         }
 
-        private fun applyThrottle(response: MockResponse) {
+        private fun applyThrottle(
+            response: MockResponse,
+            isProbeRange: Boolean = false
+        ) {
 
-            val rate = throttleBytesPerSecond ?: return
+            val rate = if (isProbeRange) {
+                probeThrottleBytesPerSecond
+                    ?: throttleBytesPerSecond
+            } else {
+                throttleBytesPerSecond
+            } ?: return
 
             val chunk = 65_536L
             val periodMs = (chunk * 1000L / rate)
