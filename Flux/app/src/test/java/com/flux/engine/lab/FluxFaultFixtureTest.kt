@@ -221,10 +221,13 @@ class FluxFaultFixtureTest {
                 result.startupFirstWorkerMs >=
                     result.startupProbeMs
             )
+            // The 8th worker may enter execute() before the
+            // 1st commits bytes; only probe <= eighth is a
+            // guaranteed ordering.
             assertTrue(
                 "8-workers milestone missing or unordered",
                 result.startupEightWorkersMs >=
-                    result.startupFirstWorkerMs
+                    result.startupProbeMs
             )
 
         } finally {
