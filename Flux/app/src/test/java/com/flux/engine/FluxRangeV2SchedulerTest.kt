@@ -113,6 +113,11 @@ class FluxRangeV2SchedulerTest {
             )
 
             intervals.add(lease.cursor to lease.end)
+
+            // complete() requires the full range reserved.
+            val reservation =
+                scheduler.reserve(lease, length.toInt())
+            assertEquals(length, reservation.second)
             scheduler.complete(lease)
 
             iterations++
