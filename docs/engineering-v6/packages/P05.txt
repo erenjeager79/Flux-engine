@@ -1,0 +1,507 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P05  title: FLUX RANGE V2 — DURATION-TARGETED SEGMENTATION (T05)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 05 ================
+
+FLUX RANGE V2
+DURATION-TARGETED SEGMENTATION AND REQUEST EFFICIENCY
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T05
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Maintain high productive throughput while minimizing:
+- Idle workers.
+- Range request turnaround.
+- Excessive HTTP requests.
+- Fragmentation.
+- Scheduler overhead.
+- Slow final workers.
+- Unnecessary discarded data.
+
+Preserve exact exclusive ownership.
+
+========================================================
+02. INVESTIGATE EXISTING BEHAVIOR
+========================================================
+
+Previously observed range-selection logic used:
+Initial ranges around 3, 4 or 8 MiB.
+Throughput-dependent changes.
+Reduced ranges around 65 percent completion.
+Further reduction around 80 percent completion.
+
+Investigate actual current source.
+
+A percentage threshold alone does not describe the remaining scheduling problem.
+
+For a 10 GiB resource:
+80 percent completion still leaves approximately 2 GiB remaining.
+A fixed reduction to 2 MiB may generate substantially more requests than justified.
+
+For a 20 MiB resource:
+80 percent completion leaves only 4 MiB.
+
+These situations require different decisions.
+
+Replace unjustified percentage-only policy with a measured remaining-work model where beneficial.
+
+========================================================
+03. DURATION-TARGETED RANGE MODEL
+========================================================
+
+Definitions:
+
+V = Estimated productive worker bytes per second.
+D = Target productive range duration.
+L = Estimated uncovered request turnaround seconds.
+E = Desired productive efficiency.
+
+DurationCandidate = V * D
+
+EfficiencyCandidate = V * L * E / (1 - E)
+
+RawCandidate = max(DurationCandidate, EfficiencyCandidate)
+
+Then apply:
+- Minimum range.
+- Maximum range.
+- Available unassigned work.
+- Required parallel opportunities.
+- Recovery and server constraints.
+- Storage pressure.
+- Confidence in worker estimates.
+
+CandidateRangeBytes is a scheduling proposal.
+
+It never determines ownership by itself.
+
+========================================================
+04. IMPORTANT RATE DISTINCTION
+========================================================
+
+Measure separately:
+
+BodyRate: Useful bytes during productive body transfer.
+CycleRate: Useful bytes divided by complete assignment cycle.
+AssignmentTurnaround: Time from eligible assignment to useful body progress.
+
+Use BodyRate when explicitly adding uncovered request turnaround to the model.
+
+Avoid incorporating turnaround into CycleRate and then adding the same turnaround cost again.
+
+Record overlapping and nonoverlapping delays separately.
+
+Use conservative fallback estimates when observations are unavailable.
+
+========================================================
+05. REFERENCE KOTLIN RANGE POLICY
+========================================================
+
+package com.flux.engine
+
+import kotlin.math.ceil
+
+data class FluxRangeConfig(
+    val minimumBytes: Long = 1_048_576L,
+    val maximumBytes: Long = 33_554_432L,
+    val alignmentBytes: Long = 65_536L,
+    val targetSeconds: Double = 2.0,
+    val desiredEfficiency: Double = 0.90,
+    val fallbackBytes: Long = 4_194_304L
+) {
+    init {
+        require(minimumBytes > 0L)
+        require(maximumBytes >= minimumBytes)
+        require(alignmentBytes > 0L)
+        require(alignmentBytes <= maximumBytes)
+        require(targetSeconds.isFinite())
+        require(targetSeconds > 0.0)
+        require(desiredEfficiency.isFinite())
+        require(desiredEfficiency > 0.0)
+        require(desiredEfficiency < 1.0)
+        require(fallbackBytes in minimumBytes..maximumBytes)
+    }
+}
+
+data class FluxRangeInput(
+    val unassignedBytes: Long,
+    val workersNeedingAssignments: Int,
+    val workerBodyRate: Double?,
+    val uncoveredTurnaroundSeconds: Double?
+)
+
+object FluxRangePolicy {
+
+    fun chooseBytes(
+        input: FluxRangeInput,
+        config: FluxRangeConfig = FluxRangeConfig()
+    ): Long {
+
+        require(input.unassignedBytes >= 0L)
+        require(input.workersNeedingAssignments in 1..16)
+
+        val remaining = input.unassignedBytes
+
+        if (remaining == 0L) {
+            return 0L
+        }
+
+        val slots = minOf(input.workersNeedingAssignments.toLong(), remaining)
+
+        val fairBound = remaining / slots + if (remaining % slots == 0L) 0L else 1L
+
+        val upperBound = minOf(remaining, config.maximumBytes, fairBound)
+
+        if (upperBound <= config.minimumBytes) {
+            return upperBound
+        }
+
+        val rate = input.workerBodyRate?.takeIf { it.isFinite() && it > 0.0 }
+
+        val latency = input.uncoveredTurnaroundSeconds
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+
+        val raw = if (rate == null) {
+            config.fallbackBytes.toDouble()
+        } else {
+            val durationCandidate = rate * config.targetSeconds
+            val efficiencyCandidate = if (latency != null) {
+                rate * latency * config.desiredEfficiency / (1.0 - config.desiredEfficiency)
+            } else {
+                0.0
+            }
+            maxOf(durationCandidate, efficiencyCandidate)
+        }
+
+        val bounded = if (!raw.isFinite()) {
+            upperBound
+        } else {
+            ceil(raw).toLong().coerceIn(config.minimumBytes, upperBound)
+        }
+
+        val aligned = bounded - bounded % config.alignmentBytes
+
+        return aligned.coerceIn(config.minimumBytes, upperBound)
+    }
+}
+
+========================================================
+06. EXPLANATION OF THE FAIRNESS BOUND
+========================================================
+
+workersNeedingAssignments does not mean every worker currently downloading.
+
+It represents eligible workers that require work from the currently considered unassigned range.
+
+Example:
+Unassigned work: 64 MiB.
+Idle eligible workers: 8.
+
+Do not allow the first worker to consume a 32 MiB assignment if doing so would unnecessarily starve the remaining workers.
+
+The equal-share upper bound is a conservative starting policy, not necessarily optimal for heterogeneous workers.
+
+Evaluate a weighted alternative where demonstrated worker-rate differences justify it.
+
+For fragmented pending intervals:
+Compute assignments against the selected contiguous interval and actual allocator state.
+
+Do not pretend that disjoint gaps form one continuous HTTP range.
+
+========================================================
+07. WEIGHTED HETEROGENEOUS ALLOCATION
+========================================================
+
+For simultaneous eligible workers with reliable rates:
+
+v1, v2, ..., vn
+
+TotalProductiveRate = sum(vi)
+
+CandidateShare(i) = RemainingPoolBytes * vi / TotalProductiveRate
+
+Faster workers can receive larger assignments.
+
+Slower workers can receive smaller assignments.
+
+This approximates synchronized completion if worker rates remain stable and independently productive.
+
+However:
+- Rates can change.
+- Connections can compete.
+- HTTP streams can share capacity.
+- New workers lack reliable history.
+- Small samples can mislead.
+- Long assignments can reduce flexibility.
+
+Use confidence weighting.
+
+Example:
+
+AdjustedRate = Confidence * ObservedRate + (1 - Confidence) * ConservativePeerRate
+
+Clamp individual allocation ratios.
+
+Do not starve any eligible worker because of a brief measurement anomaly.
+
+Compare:
+Equal share.
+Weighted share.
+Dynamic bounded queue.
+Long-lived range plus cooperative stealing.
+Hybrid policy.
+
+========================================================
+08. ADAPTIVE RANGE DURATION
+========================================================
+
+Investigate target productive durations such as:
+0.5 seconds.
+1 second.
+2 seconds.
+4 seconds.
+8 seconds.
+
+These are laboratory candidates.
+
+Short ranges may be preferable when:
+- Rates are changing rapidly.
+- Workers have unreliable histories.
+- Server response failure probability is elevated.
+- Remaining work requires flexibility.
+
+Longer ranges may be preferable when:
+- Throughput is stable.
+- Request turnaround is expensive.
+- Resource identity is reliable.
+- Network bandwidth is high.
+- Enough parallel work remains available.
+- Existing scheduler can safely redistribute work.
+
+Do not let shorter HTTP ranges substitute for durable checkpoint implementation.
+
+Recovery checkpoint granularity and HTTP request range length are independent design dimensions.
+
+A 32 MiB range may still checkpoint smaller verified write intervals where safe.
+
+========================================================
+09. RANGE TURNAROUND REDUCTION
+========================================================
+
+Investigate whether scheduling work can be prepared before the worker finishes its current range.
+
+Potential mechanisms:
+- Precompute eligible next assignment candidates.
+- Avoid expensive allocations inside transfer loops.
+- Reuse clients and supported connections.
+- Maintain ready scheduler metadata.
+- Avoid unnecessary sleeps and polling.
+- Notify idle workers immediately when work appears.
+- Avoid serializing expensive calculations under locks.
+
+Do not prefetch unauthorized bytes merely to reduce visible request gaps.
+
+Do not permit overlapping unowned writes.
+
+Do not create unbounded speculative HTTP requests.
+
+Any request prefetch experiment must have explicit ownership, permits, memory bounds and cancellation.
+
+========================================================
+10. REFERENCE UNIT TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+class FluxRangePolicyTest {
+
+    private val mib = 1_048_576L
+
+    @Test
+    fun noRemainingWorkProducesNoRange() {
+        val result = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(0L, 4, 10_000_000.0, 0.1)
+        )
+        assertEquals(0L, result)
+    }
+
+    @Test
+    fun finalByteIsNotLost() {
+        val result = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(1L, 8, 10_000_000.0, 0.1)
+        )
+        assertEquals(1L, result)
+    }
+
+    @Test
+    fun initialUnknownRateUsesFallback() {
+        val result = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(100L * mib, 4, null, null)
+        )
+        assertEquals(4L * mib, result)
+    }
+
+    @Test
+    fun preservesParallelOpportunities() {
+        val result = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(64L * mib, 8, 100_000_000.0, 0.1)
+        )
+        assertTrue(result <= 8L * mib)
+    }
+
+    @Test
+    fun fasterWorkerReceivesLargerCandidate() {
+        val slow = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(1024L * mib, 4, 2_000_000.0, 0.05)
+        )
+        val fast = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(1024L * mib, 4, 10_000_000.0, 0.05)
+        )
+        assertTrue(fast > slow)
+    }
+
+    @Test
+    fun expensiveTurnaroundCanIncreaseRange() {
+        val config = FluxRangeConfig(targetSeconds = 0.5)
+
+        val lowLatency = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(1024L * mib, 4, 4_000_000.0, 0.01),
+            config
+        )
+
+        val highLatency = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(1024L * mib, 4, 4_000_000.0, 0.5),
+            config
+        )
+
+        assertTrue(highLatency > lowLatency)
+    }
+
+    @Test
+    fun supportsLongMaximum() {
+        val result = FluxRangePolicy.chooseBytes(
+            FluxRangeInput(Long.MAX_VALUE, 16, 100_000_000.0, 0.2)
+        )
+        assertTrue(result > 0L)
+        assertTrue(result <= 32L * mib)
+    }
+
+    @Test
+    fun deterministicRandomizedBounds() {
+        val random = Random(732051)
+
+        repeat(10_000) {
+            val remaining = random.nextLong(1L, Long.MAX_VALUE)
+            val workers = random.nextInt(1, 17)
+            val rate = random.nextDouble(1.0, 200_000_000.0)
+            val delay = random.nextDouble(0.0, 2.0)
+
+            val result = FluxRangePolicy.chooseBytes(
+                FluxRangeInput(remaining, workers, rate, delay)
+            )
+
+            assertTrue(result > 0L)
+            assertTrue(result <= remaining)
+            assertTrue(result <= 32L * mib)
+        }
+    }
+}
+
+These tests verify planning properties only.
+
+They do not prove scheduler integration correctness.
+
+========================================================
+11. ALLOCATOR INTEGRATION
+========================================================
+
+Calculate candidate size before assignment.
+
+Atomically under scheduler ownership coordination:
+
+1. Select an eligible contiguous unassigned interval.
+2. Revalidate generation.
+3. Revalidate worker permit.
+4. Calculate actual available bytes.
+5. Clamp candidate size to selected interval.
+6. Allocate a unique lease identifier.
+7. Register definitive range ownership.
+8. Publish the lease to exactly one worker.
+
+Avoid overflow:
+
+Prefer:
+available = endExclusive - startInclusive
+length = min(candidateLength, available)
+end = startInclusive + length
+
+Do not add an unchecked candidateLength to a large offset before bounds validation.
+
+Handle allocation and resource cancellation consistently.
+
+========================================================
+12. ADDITIONAL CORRECTNESS TESTS
+========================================================
+
+Implement:
+- Randomized allocation until complete coverage.
+- Uneven ranges.
+- Single-byte resources.
+- Exact alignment boundaries.
+- 4 GiB boundaries.
+- 10 GiB simulated resources.
+- Large Long offsets.
+- Requeued fragmented gaps.
+- Simultaneous acquisition.
+- Cancellation during acquisition.
+- Failure during allocation.
+- Zero and negative invalid sizes.
+- Extremely high and low rate estimates.
+- NaN and infinite numeric inputs.
+- Invalid latency measurements.
+- Ownership conservation.
+
+After every randomized operation verify:
+No overlapping leases.
+No missing ownership.
+No double counting.
+No negative remaining work.
+No invalid interval.
+No stale generation allocation.
+
+========================================================
+13. SCIENTIFIC COMPARISON
+========================================================
+
+Record:
+Ranges assigned.
+Median range bytes.
+P95 range bytes.
+Median range duration.
+P95 request turnaround.
+Worker idle fraction.
+Requests per GiB.
+Discarded bytes.
+Tail redistribution count.
+Estimated storage wait.
+Verified completion time.
+
+Compare against existing production behavior.
+
+Do not select an approach solely because it produces fewer requests.
+
+Fewer requests are useful only if they improve relevant performance without harming correctness and recovery.
+
+================= END FLUX PACKAGE 05 =================

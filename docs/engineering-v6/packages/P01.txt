@@ -1,0 +1,767 @@
+# =============================================================================
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P01  title: PROJECT MEMORY AND CONTINUATION DOSSIER — ENGINEERING CONTEXT V6.0
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 01 ================
+
+
+FLUX ENGINE
+
+PROJECT MEMORY AND CONTINUATION DOSSIER
+
+ENGINEERING CONTEXT V6.0
+
+
+This document preserves previous engineering knowledge.
+
+Repository inspection remains authoritative for current
+source implementation.
+
+Historical observations are evidence from previous
+development and owner testing, not permission to assume
+the current repository is unchanged.
+
+========================================================
+01. PROJECT HISTORY
+========================================================
+
+Repository:
+
+https://github.com/erenjeager79/Flux-engine
+
+Default branch:
+
+main
+
+Production Android source:
+
+Flux/
+
+Historical APK progression:
+
+V0.1   First working single-stream engine.
+V0.2   Parallel downloading.
+V0.2.1 Integrity improvements.
+V0.3   Adaptive development.
+V0.4   Performance development.
+V0.5   Intelligent engine development.
+V0.5.1 Withdrawn.
+V0.5.2 Stability development.
+V0.5.3 Current engineering direction.
+
+Do not interpret version numbers as completion percentage.
+
+The original specification has nine major checkpoints:
+
+A First working APK.
+B Correct HTTP engine.
+C Parallel engine.
+D Persistent engine.
+E Adaptive engine.
+F Optimized engine.
+G Dual transport.
+H Intelligent engine.
+I Competitive delivery.
+
+The project has historically reached checkpoint C
+stabilization with experimental elements of E, F and H.
+
+Persistent recovery and Android background architecture
+remain major incomplete areas.
+
+Re-audit actual implementation against all requirements.
+
+========================================================
+02. PROJECT FOUNDATION
+========================================================
+
+Previously confirmed migration:
+
+PR #2:
+Direct tracked source foundation merged.
+
+PR #3:
+Adaptive scheduler measurement corrections merged.
+
+Verify these facts in actual Git history.
+
+Historical generator:
+
+generate.sh
+
+The generator is not the current production source.
+
+Do not modify it to implement new application features.
+
+Previously observed project configuration:
+
+Android namespace:
+com.flux.engine
+
+V0.5.2 application ID:
+com.flux.engine.passive
+
+V0.5.2 versionCode:
+8
+
+V0.5.2 label:
+FLUX Stability
+
+Gradle:
+8.7
+
+Android Gradle Plugin:
+8.5.2
+
+Kotlin:
+1.9.24
+
+JDK:
+17
+
+Minimum SDK:
+29
+
+Compile SDK:
+34
+
+Target SDK:
+34
+
+OkHttp:
+4.12.0
+
+MockWebServer:
+4.12.0
+
+JUnit:
+4.13.2
+
+These are previously observed versions.
+
+Verify before relying on them.
+
+Do not upgrade all dependencies simultaneously.
+
+Preserve buildability while introducing required
+architecture changes through controlled migrations.
+
+Only :app existed during the earlier foundation inspection.
+
+The final requirement is :app and :engine.
+
+Avoid large source relocation before baseline verification
+and regression protection.
+
+========================================================
+03. EXISTING ENGINE COMPONENTS
+========================================================
+
+FluxCore.kt historically contained:
+
+- FluxController
+- Atomic generation management
+- FluxBuffers
+- FluxRetry
+- Connection metrics
+- FluxScheduler
+- FluxLease
+- Range allocation
+- Worker ownership
+- Adaptive tuning
+- Global backoff
+
+FluxEngine.kt historically contained:
+
+- OkHttp synchronous execution
+- Single-stream downloading
+- Initial useful range probe
+- Parallel workers
+- Positional FileChannel writes
+- Retry handling
+- Range validation
+- Resource identity checks
+- Range fallback
+- Transfer result generation
+
+FluxIntelligence.kt historically contained:
+
+- FluxPolicy
+- FluxMetrics
+- FluxWatchdog
+- Connection and scheduler intelligence
+- Performance reporting
+
+FluxLearning.kt historically contained:
+
+- Local SharedPreferences learning
+- Network category detection
+- Host-profile selection
+- Performance recording
+- Failure recording
+- Profile expiry
+
+MainActivity.kt historically contained:
+
+- Programmatic user interface
+- Download initiation
+- Transport selection
+- Task execution
+- Temporary stage management
+- Publication to MediaStore
+- SHA-256 generation
+- Performance display
+- Learning integration
+
+Inspect actual current component ownership.
+
+Avoid introducing multiple competing controllers,
+schedulers, metric systems or learning authorities.
+
+========================================================
+04. AUTOMATED REGRESSION HISTORY
+========================================================
+
+Earlier test inventory:
+
+FluxCoreTest                 13
+FluxEngineTest               11
+FluxEngineV3Test              2
+FluxGuardTest                 9
+FluxIntelligenceTest         10
+FluxPassiveWatchdogTest       7
+FluxSchedulerClockTest       10
+FluxBackoffTrialTest          1
+
+Historical subtotal:
+63 tests.
+
+Later development added approximately 10 scheduler
+measurement-window tests.
+
+Expected total:
+73 tests, subject to repository verification.
+
+Previously confirmed regression:
+
+Test:
+serverBackoffMustInvalidateActiveTrial
+
+Expected:
+4 workers.
+
+Actual:
+8 workers.
+
+Root problem:
+A stale adaptive trial remained active after server
+backoff and subsequently restored obsolete concurrency.
+
+Correction included invalidating trial state and
+associated measurements under scheduler coordination.
+
+Later corrections targeted:
+
+- Probe contamination of adaptive measurements.
+- Partial measurement windows.
+- Previous throughput state after backoff.
+- Exclusion of backoff duration.
+- In-flight progress during global backoff.
+- Reordered worker commits.
+- Repeated backoff deadlines.
+- Obsolete adaptive trial restoration.
+- Manual-mode behavior.
+
+Do not reintroduce these defects.
+
+Do not silently remove or weaken existing tests.
+
+Historical tests remain essential regression protection.
+
+========================================================
+05. CRITICAL WATCHDOG HISTORY
+========================================================
+
+V0.5 introduced active watchdog cancellation.
+
+Previously observed behavior:
+
+HTTP/2 downloads failed repeatedly.
+
+Three failures included approximately:
+
+24 retries and 25 watchdog cancellations.
+10 retries and 12 watchdog cancellations.
+12 retries and 13 watchdog cancellations.
+
+Combined:
+46 retries.
+50 watchdog cancellations.
+
+The watchdog used aggressive thresholds while OkHttp
+already had its own read timeout.
+
+Active cancellation could become a retry amplification
+mechanism.
+
+V0.5.2 changed the watchdog to passive observation.
+
+This restored successful tested transfers.
+
+MANDATORY:
+
+Preserve passive watchdog behavior by default.
+
+Do not reintroduce aggressive cancellation on the
+assumption that any temporary lack of progress means
+a dead worker.
+
+Before introducing active recovery:
+
+- Classify the exact cause of inactivity.
+- Distinguish server delay from storage backpressure.
+- Distinguish queued calls from established transfers.
+- Distinguish worker inactivity from aggregate stalls.
+- Establish explicit cancellation reasons.
+- Prevent cancellation from generating retry storms.
+- Coordinate recovery with scheduler ownership.
+- Prove improvement with controlled fault injection.
+- Run all passive watchdog regression tests.
+
+========================================================
+06. EXISTING PERFORMANCE MEASUREMENTS
+========================================================
+
+Previously device-tested resource:
+
+https://thetestdata.com/assets/video/mp4/highquality/4k_Thetestdata.mp4
+
+Observed size:
+161975738 bytes.
+
+Observed MIME:
+video/mp4.
+
+Previously supported HTTP byte ranges.
+
+Do not assume current availability without verification.
+
+V0.4 Wi-Fi historical results:
+
+Single HTTP/2:
+2.27 MB/s
+71.30 seconds.
+
+AUTO HTTP/2:
+2.12 MB/s
+76.40 seconds.
+
+HTTP/1.1 fixed 4:
+4.77 MB/s
+33.98 seconds.
+
+HTTP/1.1 fixed 8:
+3.38 MB/s
+47.95 seconds.
+
+HTTP/1.1 AUTO:
+3.23 MB/s
+50.07 seconds.
+
+V0.5 HTTP/1.1 historical results:
+
+Cold AUTO:
+approximately 2.10 MB/s effective.
+
+Fixed 4:
+approximately 2.81 MB/s effective.
+
+Learned AUTO:
+approximately 2.78 MB/s effective.
+
+These are historical measurements, not controlled
+proof of universal configuration superiority.
+
+========================================================
+07. V0.5.2 DEVICE EVIDENCE
+========================================================
+
+Observed mobile-network ABBA sequence.
+
+Resource size for each:
+161975738 bytes.
+
+A HTTP/1.1:
+7.54 MB/s.
+21.49 seconds.
+
+B HTTP/2:
+3.74 MB/s.
+43.30 seconds.
+
+C HTTP/2:
+4.21 MB/s.
+38.45 seconds.
+
+D HTTP/1.1:
+7.03 MB/s.
+23.05 seconds.
+
+Four transfers:
+
+Reference checksum matched.
+
+HTTP 206 observed.
+
+Four peak workers.
+
+No reported duplicate payload.
+
+No retries.
+
+No watchdog cancellations.
+
+No reported stalls.
+
+Combined effective performance:
+
+HTTP/1.1:
+approximately 7.27 MB/s.
+
+HTTP/2:
+approximately 3.96 MB/s.
+
+Under these specific observations HTTP/1.1 was
+approximately 83.5 percent faster.
+
+Do not generalize this result to every host.
+
+Additional tablet test through hotspot:
+
+HTTP/1.1 fixed 4.
+
+7.51 MB/s.
+
+21.56 seconds.
+
+SHA-256 generated.
+
+External reference comparison not established for
+that individual tablet run.
+
+Important observation:
+
+HTTP/1.1 tests historically recorded approximately
+41 ranges and 1 tail split.
+
+HTTP/2 tests historically recorded approximately
+48 ranges and 8 tail splits.
+
+Determine whether excessive splitting was a cause,
+a symptom or unrelated.
+
+Do not assume causation.
+
+========================================================
+08. LARGE FILE COMPETITIVE OBSERVATION
+========================================================
+
+Owner-reported partial transfer comparison:
+
+DMPro:
+1.87 GB in approximately 60 seconds.
+64 parts and 64 connections displayed.
+
+FLUX AUTO:
+1024 MB in approximately 60 seconds.
+
+FLUX manual 16 workers:
+2015 MB in approximately 62 seconds.
+
+Assuming comparable decimal units:
+
+DMPro:
+31.17 MB/s.
+
+FLUX AUTO:
+17.07 MB/s.
+
+FLUX manual 16:
+32.50 MB/s.
+
+This suggests a potentially substantial AUTO-mode
+performance limitation.
+
+However:
+
+- Transfers were not verified complete.
+- Exact measurement units are uncertain.
+- Actual negotiated protocol is unconfirmed.
+- Productive worker count is unconfirmed.
+- Direct network equivalence is unconfirmed.
+- Server behavior is unconfirmed.
+
+Treat these observations as hypothesis-generating
+evidence only.
+
+DMPro appeared to accelerate earlier.
+
+Investigate FLUX initialization, bandwidth discovery,
+concurrency restrictions, request scheduling, chunk
+turnaround and displayed speed calculations.
+
+Do not assume 64 workers are automatically superior.
+
+========================================================
+09. DMPRO ENGINEERING RESEARCH
+========================================================
+
+Previous DMPro source inspection indicated an engine
+derived from AB Download Manager.
+
+Historical source namespace:
+
+ir.amirab.downloader
+
+Potential upstream:
+
+https://github.com/amir1376/ab-download-manager
+
+The exact DMPro fork and upstream version are unknown.
+
+Research actual available source.
+
+Study:
+
+- Parallel scheduling.
+- Transfer initialization.
+- Initial segment assignment.
+- Worker startup.
+- Connection reuse.
+- Range lengths.
+- Slow segment handling.
+- Work redistribution.
+- Storage architecture.
+- Retry behavior.
+- Progress accounting.
+- Average and peak speed calculation.
+
+Compare against FLUX at the algorithmic level.
+
+Do not blindly replicate upstream applications.
+
+Verify licensing before using external source.
+
+Preserve FLUX's independent custom architecture.
+
+========================================================
+10. PREVIOUSLY IDENTIFIED CORRECTNESS RISKS
+========================================================
+
+Investigate these against actual current source:
+
+1. Learning failure may refresh expired profiles and
+   resurrect stale performance information.
+
+2. Learning may attribute outcomes to requested or
+   initially learned workers rather than productive
+   effective concurrency.
+
+3. Selected transport may be recorded instead of the
+   actual negotiated protocol.
+
+4. Range fallback may retain stale timing milestones.
+
+5. Measurement clocks may use inconsistent origins.
+
+6. Download initiation timing may begin after learning,
+   client selection and engine setup.
+
+7. Valid staged files may be deleted after publication
+   failure.
+
+8. Temporary cleanup failures may be ignored.
+
+9. Space checks may incorrectly account for existing
+   staging data during fallback.
+
+10. Filename truncation may discard extensions.
+
+11. Cross-origin request reconstruction could reapply
+    sensitive headers.
+
+12. Unexpected encoding and HTML responses may be
+    incorrectly classified as retryable.
+
+13. Storage exceptions may lose their original causes.
+
+14. Legitimate zero-byte downloads may be rejected.
+
+15. Activity destruction may terminate downloads.
+
+16. Progress accepted for writing may be confused with
+    successfully written or durable progress.
+
+17. File-format prefixes do not independently establish
+    complete file integrity.
+
+18. SHA-256 calculated while copying a stage does not
+    independently verify destination readback.
+
+19. Resource identity requirements must survive
+    redirects, transport changes and resumed transfers.
+
+20. Unbounded allocation must not be disguised as a
+    bounded buffer pool.
+
+Reproduce or establish each defect before correction.
+
+Add deterministic regression coverage.
+
+========================================================
+11. FIRST PENDING ENGINEERING TASKS
+========================================================
+
+Previously planned:
+
+C.06 Learning profile correctness.
+
+C.07 Effective worker attribution.
+
+C.08 Negotiated protocol attribution.
+
+A learning correction package was previously proposed
+but was not confirmed implemented.
+
+Inspect actual source.
+
+Do not assume proposed code exists.
+
+For learning correctness:
+
+- Expired successful profiles must remain expired.
+- A later failure must not revive previous speed data.
+- Reject malformed, future or invalid timestamps.
+- Reject invalid numeric performance data.
+- Reject nonfinite throughput.
+- Preserve correct successful observation timestamps.
+- Distinguish failure evidence from performance samples.
+- Reject unsuitable network observations.
+- Avoid misleading learning from short transfers.
+- Make preference updates internally consistent.
+- Add deterministic tests.
+- Preserve compatibility where practical.
+
+========================================================
+12. MOST IMPORTANT PERFORMANCE HYPOTHESIS
+========================================================
+
+Previously observed AUTO scheduling appeared to have:
+
+- Conservative initial worker selection.
+- Approximately three-second tuning windows.
+- Multiple stability windows before exploration.
+- One-worker-at-a-time exploratory increases.
+- Cooldown after accepted or rejected trials.
+- Additional transport-specific worker limits.
+- Reduced scaling opportunities late in a transfer.
+
+An idealized prior calculation suggested that gradual
+single-worker exploration could require far longer than
+the duration of many large downloads.
+
+Actual engine integration also imposed lower caps.
+
+This may explain why manual high concurrency performed
+substantially better than AUTO in one large-file test.
+
+This hypothesis must be evaluated against actual source,
+deterministic simulation and controlled performance tests.
+
+Do not merely increase every limit.
+
+The objective is rapid discovery of PRODUCTIVE
+concurrency followed by efficient sustained operation.
+
+========================================================
+13. NEXT ENGINEERING DIRECTION
+========================================================
+
+Develop and evaluate:
+
+FLUX BURST:
+Startup and first useful byte acceleration.
+
+FLUX ADAPTIVE V2:
+Rapid bounded bandwidth discovery.
+
+FLUX RANGE V2:
+Duration-targeted intelligent range allocation.
+
+FLUX FINISH:
+Cost-aware slow-tail redistribution.
+
+FLUX PRESSURE:
+Storage, memory, retry and transport pressure detection.
+
+FLUX GOVERNOR:
+Global and per-host resource coordination.
+
+FLUX LEARN V2:
+Reliable historical configuration guidance.
+
+FLUX BENCH:
+Accurate, consistent measurement.
+
+FLUX LAB:
+Deterministic simulation and fault injection.
+
+These are proposed logical capabilities.
+
+Avoid creating unnecessary classes or modules simply
+because a capability has a name.
+
+========================================================
+14. OWNER CONSTRAINTS
+========================================================
+
+Personal Android application.
+
+Free development services only.
+
+Mobile/tablet owner.
+
+Avoid paid infrastructure and mandatory cloud services.
+
+Avoid requiring repeated manual source edits.
+
+Avoid unnecessary real-world downloads.
+
+Use local deterministic simulation and controlled
+test resources before expensive device benchmarks.
+
+Large transfers require owner approval.
+
+Preserve previous working APKs.
+
+Protect update signing compatibility.
+
+Never publish sensitive signed download URLs.
+
+No ads.
+
+No tracking.
+
+No subscriptions.
+
+No mandatory account.
+
+No unrelated browser features.
+
+The desired result is a real daily-use downloader
+with exceptional verified sustained performance.
+
+================= END FLUX PACKAGE 01 =================

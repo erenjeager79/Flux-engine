@@ -1,0 +1,611 @@
+# FLUX ENGINE — V6.0 engineering backlog (machine-readable form of P19 §03)
+#
+# Conventions
+#   id:        stable task id, never reused
+#   phase:     0..8 per P19 master sequence
+#   pkgs:      originating packages
+#   deps:      task ids that must be COMPILED+TESTED first
+#   evidence:  CI  = compile+tests on GitHub Actions (Level 0/1 gate)
+#              L1  = deterministic simulation
+#              L2  = controlled HTTP integration (MockWebServer / local fault server)
+#              L3  = physical Android device (owner-executed; agent cannot produce)
+#   status:    one of the vocabulary in SPEC-DIGEST §6
+#   gate:      invariant ids from SPEC-DIGEST §1 that this task must not violate
+#
+# Rule: no task is COMPLETED while any dep is unfinished, and no L3 claim may be
+# derived from CI/L1/L2 evidence (SPEC-DIGEST §6).
+
+schema: flux.engineering.backlog
+version: 1
+target_repo: erenjeager79/Flux-engine
+target_branch_rule: "isolated flux-dev-* branch; never force-push main"
+modules_allowed: [":app", ":engine"]
+
+milestones:
+  - id: M1
+    name: Performance Engineering APK
+    after_phase: 3
+    requires: [F3.9]
+    label_rule: "installable, verified, explicitly NOT final-stable"
+  - id: M2
+    name: Daily Driver APK
+    after_phase: 5
+    requires: [F4.11, F5.6]
+  - id: M3
+    name: V1.0 Release Candidate
+    after_phase: 8
+    requires: [F8.5]
+
+tasks:
+
+  # ---------------------------------------------------------------- phase 0
+  - id: F0.1
+    phase: 0
+    title: Baseline evidence run pinned to current main
+    pkgs: [P00, P19]
+    deps: []
+    deliverable: "run id, commit sha, test totals, APK sha256, screenshot of green gate recorded in docs/engineering-v6/VERIFICATION.md"
+    evidence: [CI]
+    gate: [N-11, N-12]
+    status: NOT STARTED
+
+  - id: F0.2
+    phase: 0
+    title: Version/provenance stamping (versionCode/versionName/badge from real commit)
+    pkgs: [P00, P19]
+    deps: [F0.1]
+    deliverable: "artifact self-identifies source commit; run report carries sha256 + version fields"
+    evidence: [CI]
+    gate: [N-11]
+    status: NOT STARTED
+
+  - id: F0.3
+    phase: 0
+    title: CI gates — test-report validator, APK metadata/signature inspection, fail-closed
+    pkgs: [P18]
+    deps: [F0.1]
+    deliverable: "scripts/check_test_reports.py (min = verified count), scripts/inspect-apk.sh, gates wired into build.yml"
+    evidence: [CI]
+    gate: [N-11, N-12, N-18]
+    status: NOT STARTED
+
+  - id: F0.4
+    phase: 0
+    title: Persistent engineering memory (docs/engineering-v6/*, continuation record)
+    pkgs: [P00, P18, P19]
+    deps: [F0.1]
+    deliverable: "INDEX, VERIFICATION, EXPERIMENTS, RECOVERY, continuation record kept current per checkpoint"
+    evidence: [CI]
+    gate: [N-12]
+    status: IN PROGRESS
+
+  # ---------------------------------------------------------------- phase 1
+  - id: F1.1
+    phase: 1
+    title: Learning profile correctness (failure must not resurrect expired success)
+    pkgs: [P09, P01]
+    deps: [F0.3]
+    deliverable: "FluxLearnRulesV2 integrated or equivalent fix + failing-first regression tests (expiry boundary, future/zero timestamps, NaN/Inf, negative speed, sample caps)"
+    evidence: [CI, L2]
+    gate: [N-05, N-12]
+    status: NOT STARTED
+
+  - id: F1.2
+    phase: 1
+    title: Effective worker attribution (productive histogram, not requested count)
+    pkgs: [P04, P09]
+    deps: [F1.1]
+    deliverable: "worker-time/worker-bytes histogram; dominant productive concurrency; no learning from peak-only or requested-only counts"
+    evidence: [CI, L2]
+    gate: [N-13, N-15]
+    status: NOT STARTED
+
+  - id: F1.3
+    phase: 1
+    title: Negotiated-protocol attribution (selected != negotiated)
+    pkgs: [P09, P07]
+    deps: [F1.2]
+    deliverable: "protocol recorded from the actual response; learning keyed on negotiated protocol"
+    evidence: [CI, L2]
+    gate: [N-15]
+    status: NOT STARTED
+
+  - id: F1.4
+    phase: 1
+    title: Single monotonic clock origin + injectable clock
+    pkgs: [P10, P01]
+    deps: [F0.3]
+    deliverable: "one origin for end-to-end timing; injected clock in tests; no wall-clock durations; unavailable milestones stay unavailable"
+    evidence: [CI]
+    gate: [N-15]
+    status: NOT STARTED
+
+  - id: F1.5
+    phase: 1
+    title: Range-fallback measurement contamination removed
+    pkgs: [P01, P03]
+    deps: [F1.4]
+    deliverable: "stale milestones discarded on fallback; adaptive trials invalidated on representation change"
+    evidence: [CI, L2]
+    gate: [N-05, N-19]
+    status: NOT STARTED
+
+  - id: F1.6
+    phase: 1
+    title: Publication failure must preserve a valid stage
+    pkgs: [P15, P01]
+    deps: [F0.3]
+    deliverable: "no stage deletion on publication failure; retry publication without network; regression test"
+    evidence: [CI, L2]
+    gate: [N-01, N-03]
+    status: NOT STARTED
+
+  - id: F1.7
+    phase: 1
+    title: Retry/error classification (416, 429, 503, 200-on-resume, 401/403, encoding, TLS)
+    pkgs: [P07]
+    deps: [F0.3]
+    deliverable: "typed error model; no blind retry of non-retryable; Retry-After honoured centrally; user-cancel never consumes retry budget"
+    evidence: [CI, L2]
+    gate: [N-07, N-19]
+    status: NOT STARTED
+
+  - id: F1.8
+    phase: 1
+    title: Filename safety (traversal, control/bidi, extension-preserving truncation, collisions)
+    pkgs: [P15]
+    deps: [F0.3]
+    deliverable: "FluxSafeName-style sanitizer + UTF-8 byte budget + compound-extension preservation + collision policy; untrusted-input tests"
+    evidence: [CI]
+    gate: [N-09, N-20]
+    status: NOT STARTED
+
+  - id: F1.9
+    phase: 1
+    title: Zero-byte and tiny-remainder handling
+    pkgs: [P03, P05]
+    deps: [F0.3]
+    deliverable: "legitimate empty file completes; final byte never lost; minimum-size policy cannot drop the tail"
+    evidence: [CI, L2]
+    gate: [N-20]
+    status: NOT STARTED
+
+  - id: F1.10
+    phase: 1
+    title: Resource-identity revalidation across redirect/transport/resume/fallback
+    pkgs: [P13, P07]
+    deps: [F1.7]
+    deliverable: "strong ETag (or equivalent) enforced across all continuations; differing representation never combined"
+    evidence: [CI, L2]
+    gate: [N-19, N-01]
+    status: NOT STARTED
+
+  - id: F1.11
+    phase: 1
+    title: Arithmetic and numeric hardening of existing scheduler paths
+    pkgs: [P05, P13, P08]
+    deps: [F0.3]
+    deliverable: "overflow-safe interval math, NaN/Inf rejection at policy boundaries, no optimistic committed counters"
+    evidence: [CI, L1]
+    gate: [N-02, N-18]
+    status: NOT STARTED
+
+  # ---------------------------------------------------------------- phase 2
+  - id: F2.1
+    phase: 2
+    title: Deterministic lab simulator + reference tests
+    pkgs: [P11]
+    deps: [F0.3]
+    deliverable: "virtual-clock discrete-event simulator, seeded, bounded event budget; reference tests green; documented limitations"
+    evidence: [CI, L1]
+    gate: [N-12]
+    status: NOT STARTED
+
+  - id: F2.2
+    phase: 2
+    title: Controlled HTTP fault-injection fixture suite
+    pkgs: [P11, P03, P07]
+    deps: [F0.3]
+    deliverable: "MockWebServer-based fixture: ranges, latency, throttle, 200-fallback, malformed Content-Range, identity change, truncated body, 416/429/503, Retry-After, redirects"
+    evidence: [CI, L2]
+    gate: [N-01, N-19]
+    status: NOT STARTED
+
+  - id: F2.3
+    phase: 2
+    title: Ownership property tests (ledger conservation oracle)
+    pkgs: [P11, P05, P06]
+    deps: [F2.1]
+    deliverable: "randomized alloc/split/write/fail/cancel sequences asserting disjoint coverage + no double-count + no stale generation"
+    evidence: [CI, L1]
+    gate: [N-02, N-05]
+    status: NOT STARTED
+
+  - id: F2.4
+    phase: 2
+    title: Startup critical-path instrumentation and baseline
+    pkgs: [P03, P10]
+    deps: [F1.4]
+    deliverable: "milestone trace from user action to 8th productive worker; measured existing sequential dependency"
+    evidence: [CI, L2]
+    gate: [N-15]
+    status: NOT STARTED
+
+  # ---------------------------------------------------------------- phase 3
+  - id: F3.1
+    phase: 3
+    title: Bounded buffer pool + positional write loop
+    pkgs: [P08]
+    deps: [F1.11]
+    deliverable: "strictly bounded pool (no allocate-on-exhaustion), partial/zero-progress write handling, no use-after-release"
+    evidence: [CI, L2]
+    gate: [N-14, N-01]
+    status: NOT STARTED
+
+  - id: F3.2
+    phase: 3
+    title: Header-gated parallel activation (experimental, flag-gated)
+    pkgs: [P03]
+    deps: [F2.2, F2.4, F3.1]
+    deliverable: "activation planner + controlled tests A..J (delayed prefix, malformed Content-Range, ETag mismatch, prefix failure, cancel-after-headers, 200, 429/503, storage init failure, tiny remainder, randomized ordering)"
+    evidence: [CI, L2]
+    gate: [N-01, N-02, N-07]
+    status: NOT STARTED
+
+  - id: F3.3
+    phase: 3
+    title: Adaptive V2 controller (phases, trial policy, discovery ladder, exploration benefit)
+    pkgs: [P04]
+    deps: [F1.2, F2.1, F2.2]
+    deliverable: "BOOT/DISCOVER/SETTLE/CRUISE/PRESSURE/RECOVER/FINISH; trial records with deadlines; obsoleted-trial invalidation; one concurrency authority; passive-watchdog protection preserved"
+    evidence: [CI, L1, L2]
+    gate: [N-06, N-07, N-08, N-13]
+    status: NOT STARTED
+
+  - id: F3.4
+    phase: 3
+    title: Range V2 duration-targeted allocation wired into allocator
+    pkgs: [P05]
+    deps: [F2.3, F3.3]
+    deliverable: "BodyRate-based range sizing with fairness bound; allocator property tests; request-count and tail metrics recorded"
+    evidence: [CI, L1, L2]
+    gate: [N-02, N-20]
+    status: NOT STARTED
+
+  - id: F3.5
+    phase: 3
+    title: Predictive tail planning — observe-only, then single helper
+    pkgs: [P06]
+    deps: [F3.4]
+    deliverable: "planner decisions logged vs existing split policy; single-helper integration with reservation-safe boundary; discard-vs-useful accounting"
+    evidence: [CI, L1, L2]
+    gate: [N-02, N-01]
+    status: NOT STARTED
+
+  - id: F3.6
+    phase: 3
+    title: Storage-pressure signal into PRESSURE phase
+    pkgs: [P08, P15]
+    deps: [F3.3]
+    deliverable: "write-latency/queue signals throttle new assignments without corrupting accounting"
+    evidence: [CI, L2]
+    gate: [N-01, N-13]
+    status: NOT STARTED
+
+  - id: F3.7
+    phase: 3
+    title: Policy comparison report + keep/revert decisions
+    pkgs: [P02, P11, P19]
+    deps: [F3.2, F3.3, F3.4, F3.5, F3.6]
+    deliverable: "regret table vs fixed 1/2/4/8/16 and previous AUTO; explicit decisions retained or reverted with evidence"
+    evidence: [CI, L1, L2]
+    gate: [N-18]
+    status: NOT STARTED
+
+  - id: F3.8
+    phase: 3
+    title: Diagnostics surface for new instrumentation
+    pkgs: [P16, P10]
+    deps: [F3.7]
+    deliverable: "textual diagnostics (pre-Compose acceptable) exposing milestones, workers, decisions, backoff"
+    evidence: [CI]
+    gate: [N-09]
+    status: NOT STARTED
+
+  - id: F3.9
+    phase: 3
+    title: Build and publish M1 Performance Engineering APK
+    pkgs: [P19, P18]
+    deps: [F0.2, F3.8]
+    deliverable: "artifact + sha256 + test totals + known limitations + required device checks; labelled not-final"
+    evidence: [CI]
+    gate: [N-11, N-12]
+    status: NOT STARTED
+
+  # ---------------------------------------------------------------- phase 4
+  - id: F4.1
+    phase: 4
+    title: Controller extraction; transfer ownership leaves the Activity
+    pkgs: [P12, P14]
+    deps: [F1.1, F1.2, F1.3, F1.4, F1.5, F1.6, F1.7, F1.8, F1.9, F1.10, F1.11, F3.9]
+    deliverable: "application-scoped controller + per-task execution; UI is a client only"
+    evidence: [CI, L2]
+    gate: [N-04, N-13]
+    status: NOT STARTED
+
+  - id: F4.2
+    phase: 4
+    title: Room persistence (tasks, durable ranges, publication journal) + migrations
+    pkgs: [P13, P15]
+    deps: [F4.1]
+    deliverable: "versioned schema, migration tests, no destructive migration, journal columns required by P15 (see SPEC-DIGEST §8.2)"
+    evidence: [CI]
+    gate: [N-03, N-11]
+    status: NOT STARTED
+
+  - id: F4.3
+    phase: 4
+    title: Checkpoint protocol (fsync-before-transaction) + cadence experiment
+    pkgs: [P13, P08]
+    deps: [F4.2]
+    deliverable: "durable coverage never ahead of storage; cadence measured for overhead vs worst-case loss"
+    evidence: [CI, L2]
+    gate: [N-03]
+    status: NOT STARTED
+
+  - id: F4.4
+    phase: 4
+    title: Pause/cancel/resume protocols with quiescence
+    pkgs: [P12, P01]
+    deps: [F4.3]
+    deliverable: "no PAUSED before quiescence; no delete under active writer; resume continues exact gaps only"
+    evidence: [CI, L2]
+    gate: [N-02, N-04, N-05]
+    status: NOT STARTED
+
+  - id: F4.5
+    phase: 4
+    title: Startup reconciliation and missing/contradictory file handling
+    pkgs: [P13]
+    deps: [F4.4]
+    deliverable: "interrupted DOWNLOADING reconciled; short/long/preallocated/unexpected files handled; never revive paused/cancelled"
+    evidence: [CI, L2]
+    gate: [N-01, N-04]
+    status: NOT STARTED
+
+  - id: F4.6
+    phase: 4
+    title: Generation tokens + execution registry everywhere
+    pkgs: [P12]
+    deps: [F4.4]
+    deliverable: "all async callbacks token-checked; stale cleanup cannot remove a new execution; concurrency stress tests"
+    evidence: [CI, L2]
+    gate: [N-05, N-04]
+    status: NOT STARTED
+
+  - id: F4.7
+    phase: 4
+    title: Foreground-service execution host + notification channel/actions
+    pkgs: [P14]
+    deps: [F4.1]
+    deliverable: "dataSync FGS, manifest permissions, throttled notification updates, generation-safe actions, URL-free text"
+    evidence: [CI, L3]
+    gate: [N-04, N-09]
+    status: NOT STARTED
+    device_checks: ["screen off 1 min", "screen off 10 min", "home during download", "notification pause/resume/cancel"]
+
+  - id: F4.8
+    phase: 4
+    title: Network observation + policy (wifi-only, metered, validated, generation)
+    pkgs: [P14]
+    deps: [F4.7]
+    deliverable: "single network authority, generation bump on change, adaptive trials invalidated, no silent cellular under wifi-only"
+    evidence: [CI, L3]
+    gate: [N-07, N-08]
+    status: NOT STARTED
+
+  - id: F4.9
+    phase: 4
+    title: Process-death reconciliation; reboot recovery where the platform permits
+    pkgs: [P14, P13]
+    deps: [F4.5, F4.8]
+    deliverable: "honest recovery policy, documented limitations, no FGS-rule evasion"
+    evidence: [CI, L3]
+    gate: [N-04, N-12]
+    status: NOT STARTED
+
+  - id: F4.10
+    phase: 4
+    title: Crash-injection test suite (15 termination points)
+    pkgs: [P13]
+    deps: [F4.5]
+    deliverable: "each termination point verified for exact content + checksum + no mixed representation"
+    evidence: [CI, L2]
+    gate: [N-01, N-03]
+    status: NOT STARTED
+
+  - id: F4.11
+    phase: 4
+    title: Build and publish M2 Daily Driver APK
+    pkgs: [P19]
+    deps: [F4.10, F5.6]
+    deliverable: "working pause/resume/persist/background evidenced by owner device report"
+    evidence: [CI, L3]
+    gate: [N-12]
+    status: NOT STARTED
+
+  # ---------------------------------------------------------------- phase 5
+  - id: F5.1
+    phase: 5
+    title: Controlled Compose Material 3 build migration
+    pkgs: [P16]
+    deps: [F3.9]
+    deliverable: "isolated dependency/plugin migration, compile-verified, existing tests still green"
+    evidence: [CI]
+    gate: [N-10, N-11]
+    status: NOT STARTED
+
+  - id: F5.2
+    phase: 5
+    title: Downloads screen + card model bound to controller snapshots
+    pkgs: [P16]
+    deps: [F5.1, F4.1]
+    deliverable: "immutable card models, stable keys, no per-buffer recomposition, honest labels (resolving/verifying/saving)"
+    evidence: [CI, L3]
+    gate: [N-04, N-15]
+    status: NOT STARTED
+
+  - id: F5.3
+    phase: 5
+    title: Settings (workers, simultaneous, wifi-only, limits, learning reset) + DataStore
+    pkgs: [P16]
+    deps: [F5.2]
+    deliverable: "persisted settings; ceiling semantics distinct from actual configuration"
+    evidence: [CI]
+    gate: [N-08]
+    status: NOT STARTED
+
+  - id: F5.4
+    phase: 5
+    title: Diagnostics screen from real instrumentation
+    pkgs: [P16, P10]
+    deps: [F5.2, F3.8]
+    deliverable: "no fabricated fields; redacted export; bounded history"
+    evidence: [CI, L3]
+    gate: [N-09, N-12]
+    status: NOT STARTED
+
+  - id: F5.5
+    phase: 5
+    title: Paste & Download, batch URLs, shared links
+    pkgs: [P16]
+    deps: [F5.2]
+    deliverable: "explicit action only; validation; immediate enqueue; duplicate policy; no arbitrary scheme handling"
+    evidence: [CI, L3]
+    gate: [N-16]
+    status: NOT STARTED
+
+  - id: F5.6
+    phase: 5
+    title: Coordinated speed limits + notification/UI throttling
+    pkgs: [P16, P08]
+    deps: [F5.2]
+    deliverable: "single global token bucket authority; limits never contaminate AUTO learning; measured UI overhead"
+    evidence: [CI, L3]
+    gate: [N-13, N-15]
+    status: NOT STARTED
+
+  # ---------------------------------------------------------------- phase 6
+  - id: F6.1
+    phase: 6
+    title: Transport contract extraction (OkHttp behind FluxHttpTransport)
+    pkgs: [P07, P17]
+    deps: [F4.11]
+    deliverable: "blocking transport contract + shared conformance suite; no scheduler/storage rewrite"
+    evidence: [CI, L2]
+    gate: [N-10, N-19]
+    status: NOT STARTED
+
+  - id: F6.2
+    phase: 6
+    title: Cronet/HTTP-3 evaluation behind the contract
+    pkgs: [P17]
+    deps: [F6.1]
+    deliverable: "isolated experiment; conformance suite result; APK size/startup/throughput comparison; explicit accept/reject report"
+    evidence: [CI, L2, L3]
+    gate: [N-09, N-12]
+    status: NOT STARTED
+
+  - id: F6.3
+    phase: 6
+    title: Direct-pending-destination storage evaluation
+    pkgs: [P15]
+    deps: [F4.11]
+    deliverable: "capability-proven direct write only; publication journal preserved; measured peak storage and completion"
+    evidence: [CI, L2, L3]
+    gate: [N-01, N-03]
+    status: NOT STARTED
+
+  - id: F6.4
+    phase: 6
+    title: Profiling pass and Amdahl triage of native candidates
+    pkgs: [P17]
+    deps: [F4.11]
+    deliverable: "CPU/allocation/thermal data; native work proposed only where predicted end-to-end gain exceeds noise"
+    evidence: [CI, L3]
+    gate: [N-12, N-18]
+    status: NOT STARTED
+
+  # ---------------------------------------------------------------- phase 7
+  - id: F7.1
+    phase: 7
+    title: Competitive paired benchmark protocol (DMPro et al.) on device
+    pkgs: [P19, P10]
+    deps: [F6.2, F6.3]
+    deliverable: "ABBA blocks, checksums, failures included, median/dispersion reported; no universality claims"
+    evidence: [L3]
+    gate: [N-12, N-18]
+    status: BLOCKED
+    blocker: owner device + network time
+
+  - id: F7.2
+    phase: 7
+    title: Endurance and failure-recovery runs (1-10 GB, network loss, storage exhaustion)
+    pkgs: [P19, P10]
+    deps: [F6.3]
+    deliverable: "paired results, recovery correctness, no data loss"
+    evidence: [L3]
+    gate: [N-01, N-12]
+    status: BLOCKED
+    blocker: owner approval for large transfers
+
+  # ---------------------------------------------------------------- phase 8
+  - id: F8.1
+    phase: 8
+    title: Independent review passes A..J (self-performed, documented)
+    pkgs: [P19]
+    deps: [F4.11]
+    deliverable: "per-area findings with reproduction + regression coverage for each accepted defect"
+    evidence: [CI]
+    gate: [N-12]
+    status: NOT STARTED
+
+  - id: F8.2
+    phase: 8
+    title: Security/privacy audit checklist
+    pkgs: [P19]
+    deps: [F8.1]
+    deliverable: "evidence per checklist line; no secrets in artifacts or logs"
+    evidence: [CI]
+    gate: [N-09]
+    status: NOT STARTED
+
+  - id: F8.3
+    phase: 8
+    title: Requirements traceability matrix (V5.0 §01-26 + P00-P19 -> code + tests)
+    pkgs: [P19, P00]
+    deps: [F8.1]
+    deliverable: "matrix with evidence links; gaps explicit"
+    evidence: [CI]
+    gate: [N-12]
+    status: NOT STARTED
+
+  - id: F8.4
+    phase: 8
+    title: Deliverables pack (APKs, checksums, signing info, build/recovery instructions, limitations)
+    pkgs: [P19]
+    deps: [F8.3]
+    deliverable: "complete, non-fabricated deliverable set"
+    evidence: [CI]
+    gate: [N-11, N-12]
+    status: NOT STARTED
+
+  - id: F8.5
+    phase: 8
+    title: V1.0 RC gate
+    pkgs: [P19]
+    deps: [F7.1, F7.2, F8.4]
+    deliverable: "no release-blocking defects; intentional version progression"
+    evidence: [CI, L3]
+    gate: [N-01, N-11, N-12]
+    status: NOT STARTED

@@ -1,0 +1,200 @@
+# FLUX ENGINE — V6.0 package registry
+#
+# Purpose: traceability from received engineering package -> digest section -> backlog tasks.
+# IMPORTANT: verbatim package text is NOT stored in the repository. Only this registry and
+# SPEC-DIGEST.md exist. See README.md for the archiving decision.
+
+schema: flux.engineering.packages
+version: 1
+received_total: 20
+received_range: [0, 19]
+received_complete: true
+verbatim_archived: false
+delivery_notes:
+  - pkg: 3
+    note: "Paste artifact: a second copy of the package is embedded starting mid-§13. Content complete; no missing sections."
+  - pkg: 11
+    note: "Delivered twice in full (identical). One canonical intent."
+  - pkg: 0
+    note: "Complete, BEGIN/END markers present."
+
+packages:
+  - id: 0
+    title: Master Engineering Continuation Directive V6.0
+    kind: process
+    scope: "capability verification, repo inspection, evidence contract, package memory, autonomy rules"
+    digest: ["§0", "§6", "§9"]
+    tasks: [F0.1, F0.2, F0.4]
+    reference_code: []
+    status: received
+
+  - id: 1
+    title: Project Memory and Continuation Dossier
+    kind: memory
+    scope: "history V0.1-V0.5.3, prior measurements, DMPro observation, 20 correctness risks, learning/priority hypotheses"
+    digest: ["§0", "§5", "§8", "§9"]
+    tasks: [F1.5, F1.6]
+    reference_code: []
+    status: received
+
+  - id: 2
+    title: Master Engineering Intelligence Protocol V6.0
+    kind: process
+    scope: "critical-path model, range/scaling/exploration math, 5 scheduler architectures, experiment format, 7 review roles, observation vs inference"
+    digest: ["§5", "§7"]
+    tasks: [F3.7, F8.1]
+    reference_code: []
+    status: received
+
+  - id: 3
+    title: FLUX BURST — startup critical path (T01)
+    kind: blueprint
+    scope: "startup dependency graph, header-gated parallel activation, prefix lease semantics, startup instrumentation, integration tests A-J"
+    digest: ["§3", "§5", "§8"]
+    tasks: [F2.4, F3.2, F1.5, F1.9]
+    reference_code: [BurstInterval, BurstActivationPlan, BurstActivationPlanner, BurstActivationPlannerTest]
+    status: received
+
+  - id: 4
+    title: FLUX ADAPTIVE V2 — discovery and saturation control (T02-T04)
+    kind: blueprint
+    scope: "7-phase controller, separated concurrency measures, noise-aware trials, discovery ladder, exploration benefit model, trial invalidation"
+    digest: ["§2", "§3", "§8"]
+    tasks: [F3.3, F1.2]
+    reference_code: [FluxTrialDecision, FluxTrialEvidence, FluxTrialConfig, FluxTrialPolicy, FluxDiscoveryPlanner, FluxExplorationBenefit, FluxTrialPolicyTest]
+    status: received
+
+  - id: 5
+    title: FLUX RANGE V2 — duration-targeted segmentation (T05)
+    kind: blueprint
+    scope: "duration/efficiency range model, Body vs Cycle rate, fairness bound, weighted allocation, allocator integration, randomized bounds"
+    digest: ["§3", "§8"]
+    tasks: [F3.4, F1.11, F2.3]
+    reference_code: [FluxRangeConfig, FluxRangeInput, FluxRangePolicy, FluxRangePolicyTest]
+    status: received
+
+  - id: 6
+    title: FLUX FINISH — predictive slow-tail redistribution (T06)
+    kind: blueprint
+    scope: "two-worker completion model, shared-capacity model, reservation-safe split transaction, early-close consequences, tail metrics"
+    digest: ["§3", "§8"]
+    tasks: [F3.5]
+    reference_code: [FluxTailInput, FluxTailConfig, FluxTailPlan, FluxTailPlanner, FluxTailPlannerTest]
+    status: received
+
+  - id: 7
+    title: FLUX TRANSPORT — connection, HTTP, network engineering (T07)
+    kind: blueprint
+    scope: "connect/worker reality, transport matrix, transport contract, strict Content-Range parsing, typed errors, retry amplification, EventListener metrics"
+    digest: ["§1", "§3", "§8"]
+    tasks: [F1.7, F1.10, F6.1]
+    reference_code: [FluxHttpRequest, FluxTransportCall, FluxTransportResponse, FluxHttpTransport, FluxSatisfiedRange, FluxContentRangeParser]
+    status: received
+
+  - id: 8
+    title: FLUX BUFFER — memory, storage, backpressure (T08)
+    kind: blueprint
+    scope: "buffer budget, strict pool, partial-write loop, three write architectures, pressure signals, buffer benchmark matrix, checkpoint ordering"
+    digest: ["§1", "§3"]
+    tasks: [F3.1, F3.6, F4.3]
+    reference_code: [FluxBoundedBuffers, FluxPositionWriter, FluxChannelWriter, FluxWriteLoop]
+    status: received
+
+  - id: 9
+    title: FLUX LEARN V2 — local performance intelligence (T09)
+    kind: blueprint
+    scope: "expired-profile resurrection fix, profile dimensions, productive attribution histogram, confidence scoring, learning test matrix"
+    digest: ["§3", "§8"]
+    tasks: [F1.1, F1.2, F1.3]
+    reference_code: [FluxLearnState, FluxLearnObservation, FluxLearnRulesV2]
+    status: received
+
+  - id: 10
+    title: FLUX BENCH — scientific measurement (T10)
+    kind: blueprint
+    scope: "single monotonic origin, named speed definitions, milestone list, rolling meter, unit conventions, byte accounting, report schema, ABBA protocol"
+    digest: ["§5"]
+    tasks: [F1.4, F2.4, F7.1]
+    reference_code: [FluxRollingRate]
+    status: received
+
+  - id: 11
+    title: FLUX LAB — simulation and fault injection (T11)
+    kind: blueprint
+    scope: "3 evidence levels, discrete-event simulator, reference tests, experiment matrix, policy tournament, regret metric, holdout discipline, ownership property testing"
+    digest: ["§6", "§8"]
+    tasks: [F2.1, F2.2, F2.3, F3.7]
+    reference_code: [FluxLabScenario, FluxLabResult, FluxReferenceSimulator, FluxReferenceSimulatorTest]
+    status: received
+
+  - id: 12
+    title: FLUX CONTROLLER — lifecycle and concurrency (T12)
+    kind: blueprint
+    scope: "single control plane, engine contract, 16-state machine, generation tokens, execution registry, command serialization, pause/cancel/resume/fairness"
+    digest: ["§2", "§4", "§8"]
+    tasks: [F4.1, F4.4, F4.6]
+    reference_code: [FluxTaskId, FluxTaskState, FluxTaskSnapshot, FluxEnqueueRequest, FluxDownloadController, FluxStateMachine, FluxExecutionToken, FluxExecutionRegistry, FluxControllerPolicyTest]
+    status: received
+
+  - id: 13
+    title: FLUX RECOVERY — persistent queue and crash-safe recovery (T13-T14)
+    kind: blueprint
+    scope: "Room entities/DAO CAS, durable interval math, fsync-before-commit protocol, checkpoint cadence, startup reconciliation, identity revalidation, migrations, crash injection"
+    digest: ["§4", "§8"]
+    tasks: [F4.2, F4.3, F4.5, F4.10, F1.10]
+    reference_code: [FluxTaskEntity, FluxDurableRangeEntity, FluxTaskDao, FluxCoverageInterval, FluxCoverage, FluxCoverageTest]
+    status: received
+
+  - id: 14
+    title: FLUX BACKGROUND — Android execution and network continuity (T15)
+    kind: blueprint
+    scope: "execution host selection, dataSync FGS manifest, version compatibility, notifications, network policy/monitoring, network-change protocol, screen-off, process death, reboot"
+    digest: ["§4", "§9"]
+    tasks: [F4.7, F4.8, F4.9]
+    reference_code: [FluxExecutionHost, FluxNetworkSnapshot, FluxNetworkDecision, FluxNetworkPolicy]
+    status: received
+
+  - id: 15
+    title: FLUX STORAGE — recoverable publication and integrity (T16)
+    kind: blueprint
+    scope: "stage vs direct-pending vs hybrid, capability model, publication journal/phases, crash windows, space model, filename safety, integrity semantics, parallel hashing warning, SAF limits"
+    digest: ["§1", "§3", "§4", "§8"]
+    tasks: [F1.6, F1.8, F3.6, F4.2, F6.3]
+    reference_code: [FluxStorageStrategy, FluxStorageCapabilities, FluxStoragePlanner, FluxPublicationPhase, FluxSpaceDecision, FluxSpacePolicy, FluxSafeName]
+    status: received
+
+  - id: 16
+    title: FLUX INTERFACE — professional Android UX (T17-T18)
+    kind: blueprint
+    scope: "design system/palette, 3 destinations, card content, immutable UI model, display math, Compose references, UI performance budgets, paste&download, settings, speed limits, diagnostics, accessibility"
+    digest: ["§2", "§3", "§8"]
+    tasks: [F5.1, F5.2, F5.3, F5.4, F5.5, F5.6, F3.8]
+    reference_code: [FluxPalette, FluxDarkColors, FluxDownloadCardModel, FluxDisplayMath, FluxDownloadCard, FluxTransportPreference, FluxSettings]
+    status: received
+
+  - id: 17
+    title: FLUX ADVANCED TRANSPORT — Cronet/HTTP-3/native (T19)
+    kind: blueprint
+    scope: "Cronet streaming architecture, transport cost & break-even models, failover protocol, contract conformance suite, profiling, Amdahl triage, packaging isolation"
+    digest: ["§5", "§7", "§8"]
+    tasks: [F6.1, F6.2, F6.4]
+    reference_code: [FluxTransportEstimate, FluxTransportCost]
+    status: received
+
+  - id: 18
+    title: FLUX ENGINEERING GUARDIAN — autonomous verification (process)
+    kind: process
+    scope: "14-step micro-task loop, verify script, test-report validator, APK inspection, CI strategy, regression gates, surgical debugging, property/concurrency oracles, memory docs"
+    digest: ["§6", "§7"]
+    tasks: [F0.3, F0.4, F8.1]
+    reference_code: [verify-flux.sh, check_test_reports.py, inspect-apk.sh]
+    status: received
+
+  - id: 19
+    title: Master Integration, Competitive Verification, Autonomous Delivery Contract (T20)
+    kind: integration
+    scope: "authority/precedence, 8 phases + 3 milestones, delivery budgets, performance hierarchy, benchmark protocol, regret target, diagnosis tree, 10 review passes, security checklist, reproducibility, deliverables"
+    digest: ["§0", "§5", "§6", "§7", "§9"]
+    tasks: [F7.1, F7.2, F8.1, F8.2, F8.3, F8.4, F8.5]
+    reference_code: []
+    status: received

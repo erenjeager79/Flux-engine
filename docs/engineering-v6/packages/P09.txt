@@ -1,0 +1,401 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P09  title: FLUX LEARN V2 — LOCAL PERFORMANCE INTELLIGENCE (T09)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 09 ================
+
+FLUX LEARN V2
+LOCAL PERFORMANCE INTELLIGENCE
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T09
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Allow FLUX to improve initial configuration selection using reliable local historical evidence.
+
+No cloud AI.
+No remote telemetry.
+No mandatory account.
+No heavyweight ML framework.
+
+Learning provides guidance.
+
+It does not override:
+- Resource integrity.
+- Current server limits.
+- Current network conditions.
+- Manual configuration.
+- Storage safety.
+- Global concurrency budgets.
+
+========================================================
+02. FIRST FIX EXISTING LEARNING CORRECTNESS
+========================================================
+
+Inspect FluxLearning.kt and its integration.
+
+Investigate previously identified failure behavior:
+
+A successful profile expires.
+A subsequent failure updates its timestamp without clearing obsolete performance information.
+An old profile may become valid again.
+
+This is a correctness defect if still present.
+
+Failure must never resurrect expired success evidence.
+
+Separate:
+Last successful observation timestamp.
+Last failure timestamp.
+Valid successful observations.
+Reliability evidence.
+
+Do not refresh successful performance expiry merely because another failure occurred.
+
+========================================================
+03. PROFILE DIMENSIONS
+========================================================
+
+Evaluate profile dimensions:
+Normalized final resource host.
+Network category.
+File size category.
+Transport implementation.
+Actual negotiated protocol.
+Effective productive worker configuration.
+Effective range configuration.
+
+Potential file-size categories:
+SMALL
+MEDIUM
+LARGE
+VERY_LARGE
+
+Establish boundaries using measured behavior.
+
+Do not create unnecessarily sparse profile dimensions.
+
+Provide hierarchical fallback:
+Exact compatible profile.
+Host and network profile.
+Host-level profile.
+Conservative global default.
+
+Do not use a stale unrelated configuration merely because an exact profile is unavailable.
+
+Never store:
+Signed resource URLs.
+Authorization headers.
+Cookies.
+Passwords.
+Private query strings.
+Raw credentials.
+Unnecessary network identifiers.
+
+========================================================
+04. ACTUAL CONFIGURATION ATTRIBUTION
+========================================================
+
+Do not learn:
+Requested 16 workers as productive 16 when only 6 were allowed or productive.
+Selected HTTP/2 as actual HTTP/2 when HTTP/1.1 was negotiated.
+A single peak worker count as the entire transfer's operating configuration.
+
+Collect a productive concurrency histogram.
+
+For each eligible observation window record:
+Duration.
+Useful bytes.
+Productive workers.
+Negotiated protocol.
+Range configuration.
+Relevant pressure.
+
+Calculate:
+
+WorkerTime[n] = sum of eligible observation duration at n workers.
+
+WorkerBytes[n] = sum of useful bytes committed at n workers.
+
+DominantProductiveWorkers = worker count with greatest eligible useful byte share.
+
+Do not assign a whole adaptive transfer to a fixed worker configuration if no configuration dominates.
+
+Store adaptive policy performance separately where appropriate.
+
+========================================================
+05. REFERENCE PURE KOTLIN LEARNING MODEL
+========================================================
+
+package com.flux.engine
+
+data class FluxLearnState(
+    val successfulSamples: Int = 0,
+    val failedSamples: Int = 0,
+    val speedBytesPerSecond: Double = 0.0,
+    val lastSuccessMs: Long = 0L,
+    val lastFailureMs: Long = 0L
+)
+
+data class FluxLearnObservation(
+    val usefulBytes: Long,
+    val elapsedMs: Long,
+    val verified: Boolean,
+    val published: Boolean,
+    val speedLimited: Boolean,
+    val networkUnchanged: Boolean,
+    val attributionValid: Boolean
+)
+
+object FluxLearnRulesV2 {
+
+    const val EXPIRY_MS = 7L * 24L * 60L * 60L * 1000L
+
+    private const val MINIMUM_BYTES = 8_000_000L
+    private const val MINIMUM_DURATION_MS = 5_000L
+
+    private fun validTimestamp(timestamp: Long, now: Long): Boolean {
+        return now > 0L &&
+            timestamp > 0L &&
+            timestamp <= now &&
+            now - timestamp <= EXPIRY_MS
+    }
+
+    fun normalize(state: FluxLearnState, now: Long): FluxLearnState {
+
+        val validSuccess =
+            validTimestamp(state.lastSuccessMs, now) &&
+            state.successfulSamples in 1..100 &&
+            state.speedBytesPerSecond.isFinite() &&
+            state.speedBytesPerSecond > 0.0
+
+        val validFailure =
+            validTimestamp(state.lastFailureMs, now) &&
+            state.failedSamples in 1..20
+
+        return FluxLearnState(
+            successfulSamples = if (validSuccess) state.successfulSamples else 0,
+            failedSamples = if (validFailure) state.failedSamples else 0,
+            speedBytesPerSecond = if (validSuccess) state.speedBytesPerSecond else 0.0,
+            lastSuccessMs = if (validSuccess) state.lastSuccessMs else 0L,
+            lastFailureMs = if (validFailure) state.lastFailureMs else 0L
+        )
+    }
+
+    fun failure(previous: FluxLearnState, now: Long): FluxLearnState {
+
+        val clean = normalize(previous, now)
+
+        if (now <= 0L) return clean
+
+        return clean.copy(
+            failedSamples = minOf(20, clean.failedSamples + 1),
+            lastFailureMs = now
+        )
+    }
+
+    fun success(
+        previous: FluxLearnState,
+        observation: FluxLearnObservation,
+        now: Long
+    ): FluxLearnState {
+
+        val clean = normalize(previous, now)
+        val o = observation
+
+        if (
+            now <= 0L ||
+            !o.verified ||
+            !o.published ||
+            o.speedLimited ||
+            !o.networkUnchanged ||
+            !o.attributionValid ||
+            o.usefulBytes < MINIMUM_BYTES ||
+            o.elapsedMs < MINIMUM_DURATION_MS
+        ) {
+            return clean
+        }
+
+        val rate = o.usefulBytes.toDouble() * 1000.0 / o.elapsedMs.toDouble()
+
+        if (!rate.isFinite() || rate <= 0.0) {
+            return clean
+        }
+
+        val alpha = when {
+            clean.successfulSamples == 0 -> 1.0
+            clean.successfulSamples < 4 -> 0.40
+            else -> 0.22
+        }
+
+        val updated =
+            clean.speedBytesPerSecond * (1.0 - alpha) + rate * alpha
+
+        if (!updated.isFinite() || updated <= 0.0) {
+            return clean
+        }
+
+        val failures = maxOf(0, clean.failedSamples - 1)
+
+        return clean.copy(
+            successfulSamples = minOf(100, clean.successfulSamples + 1),
+            failedSamples = failures,
+            speedBytesPerSecond = updated,
+            lastSuccessMs = now,
+            lastFailureMs = if (failures == 0) 0L else clean.lastFailureMs
+        )
+    }
+}
+
+This is a proposed starting model.
+
+Do not discard existing valid retry and reliability statistics during migration.
+
+The minimum duration and byte requirements require experimental validation.
+
+Support legitimate small downloads without learning misleading throughput from them.
+
+========================================================
+06. FAILURE ATTRIBUTION
+========================================================
+
+Not every failed transfer is evidence that a network configuration is bad.
+
+Do not penalize transport performance for:
+User cancellation.
+User pause.
+Storage full.
+Destination permission loss.
+Expired authorization.
+Local publication failure.
+Unrelated task replacement.
+Device network being intentionally disabled.
+
+Consider reliability evidence for:
+Repeated connection failures.
+Configuration-related timeouts.
+Range unreliability.
+Server backpressure.
+Transport-specific failures.
+
+Do not learn a successful speed from failed or corrupt transfers.
+
+Maintain separate reliability evidence where justified.
+
+========================================================
+07. CONFIDENCE AND CONFIGURATION SELECTION
+========================================================
+
+Evaluate a conservative scoring model:
+
+Reliability = (Successes + 1) / (Successes + Failures + 2)
+
+EvidenceConfidence = Successes / (Successes + K)
+
+Freshness = exp(-Age / DecayConstant)
+
+ConfigurationScore =
+    EstimatedUsefulRate *
+    Reliability *
+    ConfidenceAdjustment *
+    FreshnessAdjustment
+
+This is a heuristic model, not a mathematically proven posterior estimate of actual download throughput.
+
+Avoid selecting configurations solely on one exceptionally fast observation.
+
+Require sufficient comparable successful measurements.
+
+Use initialization latency and resource size when predicting completion time.
+
+For a simple candidate:
+
+PredictedCompletion =
+    ExpectedStartup +
+    RemainingBytes / ExpectedTransferRate +
+    ExpectedCompletionCosts
+
+Avoid double-counting startup and publication if the rate already represents end-to-end performance.
+
+Prefer the configuration predicted to complete the specific task efficiently, not necessarily the one with the highest historical body-transfer rate.
+
+========================================================
+08. REGRESSION AND ROLLBACK
+========================================================
+
+Evaluate learned configurations against current signals.
+
+If recently productive transfer speed falls materially below compatible historical expectations:
+- Check network changes.
+- Check server throttling.
+- Check resource differences.
+- Check storage pressure.
+- Check confidence and sample size.
+
+Do not permanently erase good profiles after one unlucky observation.
+
+Permit conservative fallback and fresh discovery.
+
+Do not lock future downloads to a historically selected protocol or worker count.
+
+========================================================
+09. REQUIRED LEARNING TESTS
+========================================================
+
+Test:
+- Expired profile followed by failure.
+- Valid profile followed by failure.
+- Failed observations preserve success timestamps.
+- Failure-only profiles contain zero successful speed.
+- Zero timestamp.
+- Future timestamp.
+- Exact expiry boundary.
+- Beyond expiry boundary.
+- Malformed numeric values.
+- NaN.
+- Infinity.
+- Negative speed.
+- Excessive sample counts.
+- Cancelled transfer.
+- Speed-limited transfer.
+- Corrupt transfer.
+- Publication failure.
+- Changed network.
+- Unknown network.
+- Short transfer.
+- Requested versus productive workers.
+- Selected versus negotiated protocol.
+- Dominant configuration absent.
+- Legacy preference migration.
+- Concurrent profile updates.
+- Reset during observation.
+- Learning disabled.
+
+Preserve compatible existing behavior.
+
+Use a single authoritative transactional update path.
+
+========================================================
+10. PERSISTENCE
+========================================================
+
+Initially correct the existing persistence mechanism if doing so permits small verifiable changes.
+
+Evaluate Room for structured performance observations when the persistent engine is introduced.
+
+Use DataStore for settings.
+
+Bound retained history.
+
+Do not write individual packet-level performance observations to persistent storage.
+
+Aggregate before persistence.
+
+Avoid database transactions on the network transfer critical path.
+
+================= END FLUX PACKAGE 09 =================
