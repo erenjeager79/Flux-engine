@@ -1418,6 +1418,16 @@ class FluxEngine(
 
                         } else if (failure != null) {
 
+                            // User cancellation surfaces as
+                            // CancellationException (F1.7 contract),
+                            // never as a worker's Canceled IOException.
+                            if (isCancelled()) {
+
+                                throw CancellationException(
+                                    "Cancelled"
+                                )
+                            }
+
                             throw failure
                         }
                     }
