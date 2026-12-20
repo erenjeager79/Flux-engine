@@ -291,7 +291,11 @@ class FluxScheduler(
     // F3.5 tail planner mode: 0 = legacy midpoint split,
     // 1 = observe-only (plan evaluated + logged, legacy
     // boundary executed), 2 = active single-helper split.
-    private val tailPlanMode: Int = 0
+    private val tailPlanMode: Int = 0,
+    // F3.6 (P08 SS07): storage-pressure gate. When on,
+    // sustained positional-write latency throttles NEW
+    // assignments (active leases are never revoked).
+    private val storageGate: Boolean = false
 ) {
 
     private val gate = Object()
@@ -349,6 +353,13 @@ class FluxScheduler(
     private var predictiveSplits = 0
 
     private var tailPredictedSavingsSeconds = 0.0
+
+    // F3.6 storage-pressure latch + recent write-latency ring
+    // (P08 SS07). Ring keeps the last 32 positional-write
+    // latencies; pressure is sustained-median based.
+    private val storageLatenciesNs = ArrayDeque<Long>()
+
+    private var storagePressureLatched = false
 
     private var cooldownUntil = 0L
 
@@ -459,6 +470,98 @@ class FluxScheduler(
                 0L
             } else {
                 val sorted = grantSizes.sorted()
+                val rank = kotlin.math.ceil(
+                    0.95 * sorted.size
+                ).toInt().coerceIn(1, sorted.size)
+                sorted[rank - 1]
+            }
+        }
+
+    /**
+     * F3.6 (P08 SS07): record one positional-write latency
+     * sample. Sustained median latency above 50 ms (at least
+     * 8 samples in the 32-sample ring) latches storage
+     * pressure: phase enters PRESSURE and new assignments
+     * throttle in acquire(); clearing returns to RECOVER and
+     * wakes waiters. No-op when the gate is off. Caller must
+     * not hold the gate.
+     */
+    fun storageWriteSample(latencyNs: Long, bytes: Int) {
+
+        if (!storageGate) return
+        if (latencyNs < 0L || bytes <= 0) return
+
+        synchronized(gate) {
+
+            storageLatenciesNs.addLast(latencyNs)
+
+            while (storageLatenciesNs.size > 32) {
+                storageLatenciesNs.removeFirst()
+            }
+
+            val wasPressured = storagePressureLatched
+
+            storagePressureLatched =
+                computeStoragePressureLocked()
+
+            if (storagePressureLatched) {
+
+                if (phase != FluxPhase.FINISH) {
+                    phase = FluxPhase.PRESSURE
+                }
+
+            } else if (
+                wasPressured &&
+                phase == FluxPhase.PRESSURE
+            ) {
+
+                phase = FluxPhase.RECOVER
+                gate.notifyAll()
+            }
+        }
+    }
+
+    private fun computeStoragePressureLocked(): Boolean {
+
+        if (storageLatenciesNs.size < 8) {
+            return false
+        }
+
+        return medianOf(storageLatenciesNs) >
+            50_000_000L
+    }
+
+    private fun medianOf(values: Collection<Long>): Long {
+
+        if (values.isEmpty()) return 0L
+
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2L
+        }
+    }
+
+    /** F3.6 observable storage signals (P08 SS07). */
+    fun storagePressureActive(): Boolean =
+        synchronized(gate) { storagePressureLatched }
+
+    fun storageSampleCount(): Int =
+        synchronized(gate) { storageLatenciesNs.size }
+
+    fun storageMedianLatencyNs(): Long =
+        synchronized(gate) { medianOf(storageLatenciesNs) }
+
+    fun storageP95LatencyNs(): Long =
+        synchronized(gate) {
+
+            if (storageLatenciesNs.isEmpty()) {
+                0L
+            } else {
+                val sorted = storageLatenciesNs.sorted()
                 val rank = kotlin.math.ceil(
                     0.95 * sorted.size
                 ).toInt().coerceIn(1, sorted.size)
@@ -601,6 +704,22 @@ class FluxScheduler(
                 if (worker >= target) {
 
                     gate.wait()
+                    continue
+                }
+
+                // F3.6 (P08 SS07): sustained storage pressure
+                // throttles NEW assignments only. Active
+                // leases keep flowing (their writes are the
+                // pressure-clearing evidence); with nobody
+                // active there is nothing to throttle against,
+                // so grants proceed and cannot deadlock.
+                if (
+                    storageGate &&
+                    storagePressureLatched &&
+                    active.isNotEmpty()
+                ) {
+
+                    gate.wait(250L)
                     continue
                 }
 

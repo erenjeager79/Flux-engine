@@ -114,7 +114,11 @@ class FluxEngine(
     // F3.5 (P06): predictive tail planning, single helper.
     // OFF by default: legacy midpoint split is unchanged
     // unless a caller explicitly opts in (active mode).
-    private val tailPlanV2: Boolean = false
+    private val tailPlanV2: Boolean = false,
+    // F3.6 (P08): storage-pressure gate on write latency.
+    // OFF by default: positional-write timing is sampled but
+    // never throttles assignments unless opted in.
+    private val storageGate: Boolean = false
 ) {
 
     val controller = FluxController()
@@ -788,6 +792,12 @@ class FluxEngine(
 
                     if (amount <= 0) break
 
+                    // F3.6 (P08 SS07): time the positional
+                    // write; the scheduler turns sustained
+                    // latency into an assignment throttle.
+                    // No-op cost when the gate is off.
+                    val writeStartNs = System.nanoTime()
+
                     try {
 
                         write(
@@ -800,6 +810,11 @@ class FluxEngine(
                     } catch (e: IOException) {
                         throw FluxStorageException(e)
                     }
+
+                    schedule.storageWriteSample(
+                        System.nanoTime() - writeStartNs,
+                        amount
+                    )
 
                     val successful =
                         downloaded.addAndGet(
@@ -879,7 +894,8 @@ class FluxEngine(
             adaptive,
             adaptiveV2 = adaptiveV2,
             rangeV2 = rangeV2,
-            tailPlanMode = if (tailPlanV2) 2 else 0
+            tailPlanMode = if (tailPlanV2) 2 else 0,
+            storageGate = storageGate
         )
 
         scheduler = schedule
