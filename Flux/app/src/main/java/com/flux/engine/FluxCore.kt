@@ -740,24 +740,6 @@ class FluxScheduler(
                 smoothed * 0.65 + rate * 0.35
             }
 
-            // F3.3 V2: retain recent window rates for the
-            // robust relative-noise estimate (P04 SS05).
-            windowRates.add(rate)
-
-            if (windowRates.size > 12) {
-                windowRates.removeAt(0)
-            }
-
-            if (
-                phase == FluxPhase.PRESSURE &&
-                now >= retryUntil
-            ) {
-                // Pressure cleared: re-derive concurrency from
-                // fresh evidence; never restore the obsolete
-                // pre-backoff trial (P04 SS02 RECOVER).
-                phase = FluxPhase.RECOVER
-            }
-
             // F1.11: never emit NaN/Inf fractions from degenerate
             // interval bounds into policy comparisons.
             if (endExclusive <= 0L) return
@@ -765,26 +747,7 @@ class FluxScheduler(
             val fraction =
                 totalBytes.toDouble() / endExclusive
 
-            // F3.3 V2 FINISH: stop exploration when the
-            // estimated remaining time is too short for a
-            // trial to repay its startup cost (P04 SS02/SS08),
-            // not only at a fixed fraction.
-            val remainingBytes =
-                (endExclusive - totalBytes).coerceAtLeast(0L)
-
-            val etaSeconds =
-                if (smoothed > 0.0) {
-                    remainingBytes.toDouble() / smoothed
-                } else {
-                    Double.MAX_VALUE
-                }
-
-            if (
-                fraction >= 0.80 ||
-                (adaptiveV2 && etaSeconds < 12.0)
-            ) {
-
-                phase = FluxPhase.FINISH
+            if (fraction >= 0.80) {
 
                 chunk = 2L * 1024 * 1024
 
@@ -874,9 +837,6 @@ class FluxScheduler(
                     peak = maxOf(peak, target)
 
                     stableWindows = 0
-
-                    trialStartNs = now
-                    phase = FluxPhase.SETTLE
 
                 } else if (
                     ratio < 0.60 &&
