@@ -839,7 +839,13 @@ class FluxEngine(
         channel: FileChannel,
         initialWorkers: Int,
         maxWorkers: Int,
-        adaptive: Boolean
+        adaptive: Boolean,
+        // F3.2: true when the prefix stream is still transferring
+        // concurrently (header-gated). The final coverage check
+        // below must then be skipped: downloaded lags size until
+        // the prefix completes. download() re-checks coverage
+        // after joining both phases, so safety is unchanged.
+        gatedPrefixPending: Boolean = false
     ): Int {
 
         val schedule = FluxScheduler(
@@ -1013,7 +1019,7 @@ class FluxEngine(
 
             failure.get()?.let { throw it }
 
-            if (downloaded.get() != size) {
+            if (!gatedPrefixPending && downloaded.get() != size) {
                 throw IOException(
                     "Incomplete range coverage"
                 )
@@ -1349,7 +1355,8 @@ class FluxEngine(
                                         destination,
                                         initialWorkers,
                                         maxWorkers,
-                                        isAdaptive
+                                        isAdaptive,
+                                        gatedPrefixPending = true
                                     )
                                 )
                             )
