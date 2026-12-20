@@ -141,6 +141,12 @@ class FluxMetrics(
 
     val payloadBytes = AtomicLong(0L)
 
+    // F3.5 (P06 SS10/SS14): payload read from the wire but not
+    // written because lease ownership was shortened (tail
+    // split) between read and reservation. Useful bytes are
+    // payloadBytes - discardedPayloadBytes.
+    val discardedPayloadBytes = AtomicLong(0L)
+
     val longestStall = AtomicLong(0L)
 
     private val half = AtomicLong(-1)

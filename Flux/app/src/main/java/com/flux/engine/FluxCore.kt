@@ -287,7 +287,11 @@ class FluxScheduler(
         System.nanoTime()
     },
     private val adaptiveV2: Boolean = false,
-    private val rangeV2: Boolean = false
+    private val rangeV2: Boolean = false,
+    // F3.5 tail planner mode: 0 = legacy midpoint split,
+    // 1 = observe-only (plan evaluated + logged, legacy
+    // boundary executed), 2 = active single-helper split.
+    private val tailPlanMode: Int = 0
 ) {
 
     private val gate = Object()
@@ -332,6 +336,19 @@ class FluxScheduler(
     private var turnaroundEmaSeconds = -1.0
 
     private val grantSizes = mutableListOf<Long>()
+
+    // F3.5 predictive tail counters (P06 SS14). Inert in
+    // legacy mode 0; predictiveSplits caps active splits at
+    // one outstanding helper for this transfer (SS11).
+    private var tailProposals = 0
+
+    private var tailAccepted = 0
+
+    private var tailRejected = 0
+
+    private var predictiveSplits = 0
+
+    private var tailPredictedSavingsSeconds = 0.0
 
     private var cooldownUntil = 0L
 
@@ -421,6 +438,19 @@ class FluxScheduler(
                 }
             }
         }
+
+    /** F3.5 predictive-tail decision counters (P06 SS14). */
+    fun tailProposals(): Int =
+        synchronized(gate) { tailProposals }
+
+    fun tailAccepted(): Int =
+        synchronized(gate) { tailAccepted }
+
+    fun tailRejected(): Int =
+        synchronized(gate) { tailRejected }
+
+    fun tailPredictedSavingsSeconds(): Double =
+        synchronized(gate) { tailPredictedSavingsSeconds }
 
     fun p95GrantBytes(): Long =
         synchronized(gate) {
@@ -693,22 +723,69 @@ class FluxScheduler(
                             candidate.cursor +
                             candidate.remaining / 2
 
-                        candidate.end = midpoint
+                        // F3.5 (P06 SS09): the split transaction
+                        // runs under this gate; the boundary is
+                        // at or after candidate.cursor (the
+                        // reservation frontier), so outstanding
+                        // reservations are never intersected.
+                        var splitPoint = midpoint
+                        var doSplit = true
+                        var predictive = false
 
-                        val lease = FluxLease(
-                            ++nextId,
-                            worker,
-                            midpoint,
-                            oldEnd
-                        )
+                        if (tailPlanMode > 0) {
 
-                        lease.lastTime = nanoTime()
-                        lease.assignedNs = lease.lastTime
-                        active[worker] = lease
+                            tailProposals++
 
-                        splits.incrementAndGet()
+                            val plan = predictivePlan(
+                                candidate
+                            )
 
-                        return lease
+                            if (plan != null) {
+
+                                tailAccepted++
+                                tailPredictedSavingsSeconds +=
+                                    plan.predictedSavingsSeconds
+
+                                if (tailPlanMode == 2) {
+
+                                    splitPoint =
+                                        oldEnd - plan.helperBytes
+                                    predictive = true
+                                }
+
+                            } else {
+
+                                tailRejected++
+
+                                if (tailPlanMode == 2) {
+                                    doSplit = false
+                                }
+                            }
+                        }
+
+                        if (doSplit) {
+
+                            candidate.end = splitPoint
+
+                            val lease = FluxLease(
+                                ++nextId,
+                                worker,
+                                splitPoint,
+                                oldEnd
+                            )
+
+                            lease.lastTime = nanoTime()
+                            lease.assignedNs = lease.lastTime
+                            active[worker] = lease
+
+                            if (predictive) {
+                                predictiveSplits++
+                            }
+
+                            splits.incrementAndGet()
+
+                            return lease
+                        }
                     }
                 }
 
@@ -717,6 +794,56 @@ class FluxScheduler(
 
             return null
         }
+    }
+
+    /**
+     * F3.5: conservative predictive split proposal for the
+     * straggler candidate (P06 SS05/SS07). Rates are derated
+     * (original keeps 85% after the helper starts; helper rate
+     * is the peer mean), startup uses the measured uncovered
+     * turnaround EMA with a 0.5s conservative fallback, and a
+     * fixed 0.25s execution-cost allowance is charged. Active
+     * mode allows one predictive split per transfer (SS11).
+     * Caller must hold the gate.
+     */
+    private fun predictivePlan(
+        candidate: FluxLease
+    ): FluxTailPlan? {
+
+        if (tailPlanMode == 2 && predictiveSplits >= 1) {
+            return null
+        }
+
+        val a0 = candidate.rate
+
+        if (!a0.isFinite() || a0 <= 0.0) {
+            return null
+        }
+
+        val peers = active.values
+            .filter { it !== candidate }
+            .map { it.rate }
+            .filter { it > 0.0 && it.isFinite() }
+
+        val helperRate = if (peers.isNotEmpty()) {
+            peers.average()
+        } else {
+            a0
+        }
+
+        val startup = turnaroundEmaSeconds
+            .takeIf { it >= 0.0 } ?: 0.5
+
+        return FluxTailPlanner.plan(
+            FluxTailInput(
+                transferableBytes = candidate.remaining,
+                originalRateBefore = a0,
+                originalRateAfter = a0 * 0.85,
+                helperRate = helperRate,
+                helperStartupSeconds = startup,
+                additionalCostSeconds = 0.25
+            )
+        )
     }
 
     fun bounds(lease: FluxLease): Pair<Long, Long> {
@@ -786,7 +913,10 @@ class FluxScheduler(
             // F3.4 Range V2: first body progress ends the
             // uncovered assignment-turnaround measurement
             // (P05 SS04); retained as a conservative EMA.
-            if (rangeV2 && amount > 0 && !lease.bodyStarted) {
+            if (
+                (rangeV2 || tailPlanMode > 0) &&
+                amount > 0 && !lease.bodyStarted
+            ) {
 
                 lease.bodyStarted = true
 

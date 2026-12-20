@@ -110,7 +110,11 @@ class FluxEngine(
     // F3.4 (P05): Range V2 duration-targeted allocation. OFF
     // by default: legacy chunk sizing is unchanged unless a
     // caller explicitly opts in.
-    private val rangeV2: Boolean = false
+    private val rangeV2: Boolean = false,
+    // F3.5 (P06): predictive tail planning, single helper.
+    // OFF by default: legacy midpoint split is unchanged
+    // unless a caller explicitly opts in (active mode).
+    private val tailPlanV2: Boolean = false
 ) {
 
     val controller = FluxController()
@@ -771,6 +775,17 @@ class FluxEngine(
 
                     val amount = reservation.second
 
+                    // F3.5 (P06 SS10): bytes read beyond the
+                    // (possibly shortened) ownership boundary
+                    // are discarded payload, never useful bytes.
+                    if (count > amount) {
+
+                        metrics.discardedPayloadBytes
+                            .addAndGet(
+                                (count - amount).toLong()
+                            )
+                    }
+
                     if (amount <= 0) break
 
                     try {
@@ -863,7 +878,8 @@ class FluxEngine(
             maxWorkers,
             adaptive,
             adaptiveV2 = adaptiveV2,
-            rangeV2 = rangeV2
+            rangeV2 = rangeV2,
+            tailPlanMode = if (tailPlanV2) 2 else 0
         )
 
         scheduler = schedule
