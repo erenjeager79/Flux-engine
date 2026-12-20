@@ -719,7 +719,7 @@ jobs:
                   ]
               )
 
-          def source_excerpt(name):
+                    def source_excerpt(name):
 
               text = files[name]
 
@@ -756,4 +756,99 @@ jobs:
 
               if not block:
                   raise RuntimeError(
-       
+                      "Single source line exceeds limit"
+                  )
+
+              last = first + len(block) - 1
+
+              heading(name)
+
+              add(
+                  f"Lines {first} to {last} "
+                  f"of {len(lines)}"
+              )
+
+              add()
+              begin()
+
+              for item in block:
+                  add(item)
+
+              end()
+              add()
+
+              if last < len(lines):
+                  add(
+                      f"Next first_line: {last + 1}"
+                  )
+              else:
+                  add("END OF FILE")
+
+          add("# FLUX ENGINE INSPECTION V2")
+          add()
+
+          add(f"Mode: {mode}")
+          add()
+
+          add(
+              "Commit: `" +
+              os.environ["GITHUB_SHA"] +
+              "`"
+          )
+
+          if mode == "Overview":
+
+              project_memory()
+              build_inventory()
+              source_inventory()
+              manifest_inventory()
+              architecture()
+              test_inventory()
+
+          elif mode == "Architecture":
+
+              for name in names:
+                  declarations(name)
+
+          elif mode == "Performance":
+
+              performance()
+
+          elif mode == "Recovery":
+
+              recovery()
+
+          elif mode == "Tests":
+
+              test_inventory()
+
+          elif mode in names:
+
+              source_excerpt(mode)
+
+          else:
+
+              raise RuntimeError(
+                  "Unsupported inspection mode"
+              )
+
+          heading("VERIFICATION STATUS")
+
+          add("- Generator executed successfully.")
+          add("- Final generated source inspected.")
+          add("- Marker detection is not proof of correctness.")
+          add("- Compilation not performed.")
+          add("- Unit tests not performed.")
+          add("- Device tests not performed.")
+          add("- No application changes committed.")
+
+          report.write_text(
+              "\n".join(output) + "\n",
+              encoding="utf-8"
+          )
+
+          print("================================")
+          print("FLUX INSPECTION COMPLETE")
+          print("Open workflow run summary")
+          print("================================")
+          PY
