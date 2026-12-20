@@ -40,12 +40,13 @@ Present in the folder and imported (16 package texts):
 | P14.txt | FLUX BACKGROUND — Android execution (T15) | 13242 |
 | P16.txt | FLUX INTERFACE — professional Android UX (T17–T18) | 17210 |
 | P17.txt | FLUX ADVANCED TRANSPORT — Cronet/HTTP-3/native (T19) | 12344 |
+| P15.txt | FLUX STORAGE — recoverable publication & integrity (T16) | 18706 |
 | P18.txt | FLUX ENGINEERING GUARDIAN — verification/debugging (automation) | 17448 |
 | P19.txt | MASTER INTEGRATION & DELIVERY CONTRACT (T20) | 19283 |
 | P20.txt | Integration Amendment V6.1 — cross-system corrections | 20456 |
 
-Post-import supplements: **P16.txt**, **P17.txt**, **P18.txt**, and
-**P19.txt** were not in the Drive folder. The owner delivered their full
+Post-import supplements: **P15.txt**, **P16.txt**, **P17.txt**, **P18.txt**,
+and **P19.txt** were not in the Drive folder. The owner delivered their full
 texts in chat on 2026-12-20 (after `MANIFEST.txt` was written); they are
 archived here as supplied, with only the chat client's markup normalized
 (auto-links `[x](http://…)` back to plain names/URLs, code fences removed).
@@ -59,16 +60,16 @@ through the roadmap") with no END marker in the delivery; archived
 exactly as supplied — if a trailing line/marker was lost in transit it
 can be appended on re-delivery.
 
-Not present — cannot be imported, and not fabricated:
+Archive complete (2026-12-20): with P15 delivered in chat, all 21 package
+texts (P00–P20) are now present in this folder — 16 byte-exact Drive files
+(P00–P14, P20) plus 5 owner-supplied chat supplements (P15–P19). Nothing
+was fabricated; P15's publication design remains additionally corrected by
+P20 (§01–§07) where they conflict.
 
-- **P15 FLUX STORAGE (T16)** — no such file exists in
-  the Drive folder and their texts have not yet been re-delivered. Per
-  `MANIFEST.txt` they are NOT ARCHIVED: their delivered
-  text was no longer present in the archiving session's context, so only
-  titles/task mappings survive in `SPEC-DIGEST.md`/`packages.index.yaml`.
-  They remain un-archived until the text is re-delivered. Everything known
-  about them in this repo comes from those two index/digest files — treat
-  P15's publication design as additionally corrected by P20 (§01–§07).
+Historical note: at Drive-import time P15–P19 were NOT ARCHIVED per
+`MANIFEST.txt` (their delivered text was no longer present in the archiving
+session's context). They were re-delivered by the owner in chat on
+2026-12-20 and archived as supplements, one per commit.
 
 ## Also imported (canonical machine forms + archive records)
 
@@ -83,7 +84,7 @@ Not present — cannot be imported, and not fabricated:
 Total: 21 files, matching the 21 files in the Drive folder. Nothing added,
 nothing omitted, nothing edited. `CHECKSUMS.md5` (same folder) lists the MD5
 of every imported file; `md5sum -c CHECKSUMS.md5` from `docs/engineering-v6/`
-verifies all 21 — plus the post-import P16–P19 supplements (25 entries).
+verifies all 21 — plus the post-import P15–P19 supplements (26 entries).
 
 ## One stale statement in the Drive files, left untouched on purpose
 
