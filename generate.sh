@@ -8414,3 +8414,718 @@ echo "Awaiting compilation and tests"
 echo "=========================================="
 
 find app/src -type f
+# ============================================================
+# FLUX ENGINE V0.5.2 - PASSIVE WATCHDOG STABILITY BASELINE
+# Specification V5.0 | S.09-S.11
+# BEGIN FLUX V0.5.2 PATCH
+# ============================================================
+
+echo "Preparing FLUX V0.5.2 stability baseline"
+
+SRC="app/src/main/java/com/flux/engine"
+TEST="app/src/test/java/com/flux/engine"
+
+test -s "$SRC/FluxIntelligence.kt"
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/FluxCore.kt"
+test -s "$SRC/MainActivity.kt"
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/FluxLearning.kt"
+
+mkdir -p "$TEST"
+
+# ------------------------------------------------------------
+# Verify inspected V0.5 implementation before modifying it.
+# ------------------------------------------------------------
+
+python3 <<'PY'
+from pathlib import Path
+import hashlib
+
+root = Path("app/src/main/java/com/flux/engine")
+
+path = root / "FluxIntelligence.kt"
+
+text = path.read_text(encoding="utf-8")
+
+actual = hashlib.sha256(
+    text.encode("utf-8")
+).hexdigest()
+
+expected = (
+    "52c33f252cbb2aa7b3a9a82ac707db07"
+    "38f318c1471d9879fbf262d3a4651393"
+)
+
+if actual != expected:
+    raise RuntimeError(
+        "V0.5.2 source fingerprint mismatch. "
+        "No watchdog changes applied. "
+        "Expected=" + expected +
+        " Actual=" + actual
+    )
+
+if text.count("class FluxWatchdog(") != 1:
+    raise RuntimeError(
+        "Unexpected FluxWatchdog declaration count"
+    )
+
+if text.count("entry.call.cancel()") != 1:
+    raise RuntimeError(
+        "Unexpected active watchdog cancellation count"
+    )
+
+print("Verified inspected V0.5 intelligence source")
+print("SHA-256:", actual)
+PY
+
+# ------------------------------------------------------------
+# Regression tests for passive watchdog behavior.
+# ------------------------------------------------------------
+
+cat > "$TEST/FluxPassiveWatchdogTest.kt" <<'EOF'
+package com.flux.engine
+
+import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
+
+class FluxPassiveWatchdogTest {
+
+    private val client = OkHttpClient()
+
+    private fun newCall(): Call {
+
+        val request = Request.Builder()
+            .url("https://example.com/fixture.bin")
+            .build()
+
+        return client.newCall(request)
+    }
+
+    private class TestClock {
+
+        private val time = AtomicLong(0L)
+
+        fun now(): Long = time.get()
+
+        fun advance(milliseconds: Long) {
+
+            require(milliseconds >= 0L)
+
+            time.addAndGet(
+                milliseconds * 1_000_000L
+            )
+        }
+    }
+
+    @Test
+    fun slowCallIsObservedButNeverCancelled() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val call = newCall()
+
+        watchdog.register(call)
+
+        clock.advance(30_000L)
+
+        watchdog.inspect(10L, 100L)
+
+        assertFalse(call.isCanceled())
+
+        assertEquals(
+            1,
+            metrics.stalls.get()
+        )
+
+        assertEquals(
+            0,
+            metrics.rescued.get()
+        )
+
+        assertEquals(
+            30_000L,
+            metrics.longestStall.get()
+        )
+
+        watchdog.remove(call)
+    }
+
+    @Test
+    fun continuousStallIsCountedOnlyOnce() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val call = newCall()
+
+        watchdog.register(call)
+
+        repeat(100) {
+
+            clock.advance(1_000L)
+
+            watchdog.inspect(20L, 100L)
+        }
+
+        assertEquals(
+            1,
+            metrics.stalls.get()
+        )
+
+        assertFalse(call.isCanceled())
+
+        assertEquals(
+            0,
+            metrics.rescued.get()
+        )
+
+        assertEquals(
+            100_000L,
+            metrics.longestStall.get()
+        )
+
+        watchdog.remove(call)
+    }
+
+    @Test
+    fun progressAllowsANewStallEpisode() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val call = newCall()
+
+        watchdog.register(call)
+
+        clock.advance(25_000L)
+        watchdog.inspect(10L, 100L)
+
+        assertEquals(
+            1,
+            metrics.stalls.get()
+        )
+
+        watchdog.progress(call)
+
+        clock.advance(25_000L)
+        watchdog.inspect(40L, 100L)
+
+        assertEquals(
+            2,
+            metrics.stalls.get()
+        )
+
+        assertFalse(call.isCanceled())
+
+        watchdog.remove(call)
+    }
+
+    @Test
+    fun tailStallDoesNotCancelCall() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val slow = newCall()
+        val moving = newCall()
+
+        watchdog.register(slow)
+        watchdog.register(moving)
+
+        clock.advance(7_000L)
+
+        watchdog.progress(moving)
+
+        watchdog.inspect(95L, 100L)
+
+        assertFalse(slow.isCanceled())
+        assertFalse(moving.isCanceled())
+
+        assertEquals(
+            1,
+            metrics.stalls.get()
+        )
+
+        assertEquals(
+            0,
+            metrics.rescued.get()
+        )
+
+        watchdog.remove(slow)
+        watchdog.remove(moving)
+    }
+
+    @Test
+    fun simultaneousStallsDoNotCancelAnyWorker() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val calls = List(8) {
+            newCall()
+        }
+
+        calls.forEach {
+            watchdog.register(it)
+        }
+
+        clock.advance(45_000L)
+
+        watchdog.inspect(50L, 100L)
+
+        calls.forEach {
+
+            assertFalse(it.isCanceled())
+
+            watchdog.remove(it)
+        }
+
+        assertEquals(
+            8,
+            metrics.stalls.get()
+        )
+
+        assertEquals(
+            0,
+            metrics.rescued.get()
+        )
+    }
+
+    @Test
+    fun removedCallIsNotMonitored() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val call = newCall()
+
+        watchdog.register(call)
+        watchdog.remove(call)
+
+        clock.advance(60_000L)
+
+        watchdog.inspect(95L, 100L)
+
+        assertEquals(
+            0,
+            metrics.stalls.get()
+        )
+
+        assertFalse(call.isCanceled())
+    }
+
+    @Test
+    fun explicitCancellationRemainsEffective() {
+
+        val clock = TestClock()
+        val metrics = FluxMetrics()
+
+        val watchdog = FluxWatchdog(
+            metrics,
+            clock::now
+        )
+
+        val call = newCall()
+
+        watchdog.register(call)
+
+        call.cancel()
+
+        clock.advance(30_000L)
+
+        watchdog.inspect(80L, 100L)
+
+        assertTrue(call.isCanceled())
+
+        assertEquals(
+            0,
+            metrics.rescued.get()
+        )
+
+        watchdog.remove(call)
+    }
+}
+EOF
+
+# ------------------------------------------------------------
+# Replace only the inspected watchdog implementation.
+# Preserve policy, metrics and other intelligence classes.
+# ------------------------------------------------------------
+
+python3 <<'PY'
+from pathlib import Path
+
+root = Path("app/src/main/java/com/flux/engine")
+
+path = root / "FluxIntelligence.kt"
+
+text = path.read_text(encoding="utf-8")
+
+start = text.index("class FluxWatchdog(")
+
+old = text[start:]
+
+if old.count("entry.call.cancel()") != 1:
+    raise RuntimeError(
+        "Watchdog cancellation anchor mismatch"
+    )
+
+if old.count("class FluxWatchdog(") != 1:
+    raise RuntimeError(
+        "Unexpected watchdog source"
+    )
+
+if not old.rstrip().endswith("}"):
+    raise RuntimeError(
+        "Unexpected watchdog ending"
+    )
+
+replacement = r'''class FluxWatchdog(
+    private val metrics: FluxMetrics,
+    private val nanoTime: () -> Long = {
+        System.nanoTime()
+    }
+) {
+
+    private class Entry(
+        initialTime: Long
+    ) {
+
+        @Volatile
+        var lastProgress = initialTime
+
+        @Volatile
+        var closed = false
+
+        var reported = false
+    }
+
+    private val entries =
+        ConcurrentHashMap<Call, Entry>()
+
+    fun register(call: Call) {
+
+        entries[call] = Entry(nanoTime())
+    }
+
+    fun progress(call: Call) {
+
+        val entry = entries[call] ?: return
+
+        synchronized(entry) {
+
+            if (!entry.closed) {
+
+                entry.lastProgress = nanoTime()
+
+                entry.reported = false
+            }
+        }
+    }
+
+    fun remove(call: Call) {
+
+        val entry = entries.remove(call) ?: return
+
+        synchronized(entry) {
+            entry.closed = true
+        }
+    }
+
+    private fun observeLongest(duration: Long) {
+
+        while (true) {
+
+            val old = metrics.longestStall.get()
+
+            if (old >= duration) return
+
+            if (
+                metrics.longestStall.compareAndSet(
+                    old,
+                    duration
+                )
+            ) return
+        }
+    }
+
+    fun inspect(
+        done: Long,
+        total: Long
+    ) {
+
+        if (entries.isEmpty()) return
+
+        val now = nanoTime()
+
+        val peersMoving = entries.entries.any {
+
+            !it.value.closed &&
+                !it.key.isCanceled() &&
+                now - it.value.lastProgress <
+                    1_500_000_000L
+        }
+
+        val tail =
+            total > 0L &&
+                done.toDouble() /
+                total.toDouble() >= 0.85
+
+        val threshold = when {
+
+            tail && peersMoving -> 6_000L
+
+            tail -> 10_000L
+
+            peersMoving -> 9_000L
+
+            else -> 18_000L
+        }
+
+        for ((call, entry) in entries) {
+
+            synchronized(entry) {
+
+                if (
+                    entry.closed ||
+                    call.isCanceled()
+                ) {
+                    return@synchronized
+                }
+
+                val age = (
+                    (now - entry.lastProgress)
+                        .coerceAtLeast(0L)
+                ) / 1_000_000L
+
+                if (age >= threshold) {
+
+                    if (!entry.reported) {
+
+                        entry.reported = true
+
+                        metrics.recordStall(age)
+
+                    } else {
+
+                        observeLongest(age)
+                    }
+                }
+            }
+        }
+    }
+}
+'''
+
+updated = text[:start] + replacement
+
+if "entry.call.cancel()" in updated:
+    raise RuntimeError(
+        "Active watchdog cancellation remains"
+    )
+
+if updated.count("class FluxWatchdog(") != 1:
+    raise RuntimeError(
+        "Unexpected generated watchdog count"
+    )
+
+path.write_text(
+    updated,
+    encoding="utf-8"
+)
+
+print("Passive watchdog generated")
+print("One observation per inactivity episode")
+print("No automatic watchdog cancellations")
+PY
+
+# ------------------------------------------------------------
+# Isolated experimental APK identity.
+# ------------------------------------------------------------
+
+python3 <<'PY'
+from pathlib import Path
+import re
+
+gradle = Path("app/build.gradle")
+
+manifest = Path(
+    "app/src/main/AndroidManifest.xml"
+)
+
+activity = Path(
+    "app/src/main/java/com/flux/engine/MainActivity.kt"
+)
+
+def replace_once(text, old, new):
+
+    count = text.count(old)
+
+    if count != 1:
+
+        raise RuntimeError(
+            "V0.5.2 identity mismatch: " +
+            repr(old) +
+            " matches=" + str(count)
+        )
+
+    return text.replace(old, new, 1)
+
+g = gradle.read_text()
+
+g = replace_once(
+    g,
+    "applicationId 'com.flux.engine.intelligent'",
+    "applicationId 'com.flux.engine.passive'"
+)
+
+g = replace_once(
+    g,
+    "versionCode 6",
+    "versionCode 8"
+)
+
+g = replace_once(
+    g,
+    "versionName '0.5.0'",
+    "versionName '0.5.2'"
+)
+
+a = activity.read_text()
+
+a = replace_once(
+    a,
+    "INTELLIGENT CORE  •  V0.5.0",
+    "STABILITY CORE  •  V0.5.2"
+)
+
+m = manifest.read_text()
+
+pattern = (
+    r'(<application\b[^>]*?'
+    r'android:label=")[^"]*(")'
+)
+
+m, count = re.subn(
+    pattern,
+    r'\g<1>FLUX Stability\g<2>',
+    m,
+    count=1,
+    flags=re.DOTALL
+)
+
+if count != 1:
+
+    raise RuntimeError(
+        "Application label not found"
+    )
+
+gradle.write_text(g)
+activity.write_text(a)
+manifest.write_text(m)
+
+print("V0.5.2 application identity configured")
+PY
+
+# ------------------------------------------------------------
+# Final source-level safety checks.
+# ------------------------------------------------------------
+
+test -s "$SRC/FluxEngine.kt"
+test -s "$SRC/FluxCore.kt"
+test -s "$SRC/FluxIntelligence.kt"
+test -s "$SRC/FluxLearning.kt"
+test -s "$SRC/FluxGuard.kt"
+test -s "$SRC/MainActivity.kt"
+
+test -s "$TEST/FluxPassiveWatchdogTest.kt"
+test -s "$TEST/FluxIntelligenceTest.kt"
+test -s "$TEST/FluxEngineTest.kt"
+test -s "$TEST/FluxCoreTest.kt"
+test -s "$TEST/FluxGuardTest.kt"
+test -s "$TEST/FluxEngineV3Test.kt"
+
+grep -Fq \
+    "versionName '0.5.2'" \
+    app/build.gradle
+
+grep -Fq \
+    "applicationId 'com.flux.engine.passive'" \
+    app/build.gradle
+
+grep -Fq \
+    "FLUX Stability" \
+    app/src/main/AndroidManifest.xml
+
+grep -Fq \
+    "STABILITY CORE" \
+    "$SRC/MainActivity.kt"
+
+grep -Fq \
+    "watchdog.inspect(" \
+    "$SRC/FluxEngine.kt"
+
+grep -Fq \
+    "metrics.recordStall(age)" \
+    "$SRC/FluxIntelligence.kt"
+
+if grep -Fq \
+    "entry.call.cancel()" \
+    "$SRC/FluxIntelligence.kt"; then
+
+    echo "ERROR: active watchdog remains"
+    exit 1
+fi
+
+echo "=========================================="
+echo "FLUX ENGINE V0.5.2 STABILITY BASELINE"
+echo "Passive watchdog generated"
+echo "Automatic watchdog cancellation removed"
+echo "User cancellation preserved in engine"
+echo "Adaptive scheduler unchanged"
+echo "HTTP transport unchanged"
+echo "Storage pipeline unchanged"
+echo "Integrity pipeline unchanged"
+echo "Seven regression tests generated"
+echo "Awaiting compilation and test execution"
+echo "=========================================="
+
+# END FLUX V0.5.2 PATCH
