@@ -117,7 +117,62 @@ class FluxTransferService : Service() {
     }
 
     private fun startPoller() {
-        // STUB for bisect
+
+        poller?.cancel()
+
+        poller = scope.launch {
+
+            // Bounded hosting window; the controller remains
+            // the owner, this loop only mirrors progress.
+            var polls = 0
+
+            while (isActive && polls < MAX_POLLS) {
+
+                polls++
+
+                val myToken = token
+                val engine = controller.active
+
+                if (engine != null) {
+                    lastEngine = engine
+                }
+
+                if (engine == null) {
+                    postTerminal(engine = lastEngine)
+                    stopSelf()
+                    break
+                }
+
+                if (myToken == null ||
+                    !controller.accepts(myToken)
+                ) {
+                    // Superseded by a newer execution; that
+                    // execution's start refreshed this service.
+                    break
+                }
+
+                val rendered = FluxNotificationPolicy.render(
+                    displayName = displayName,
+                    state = "DOWNLOADING",
+                    downloaded = engine.downloaded.get(),
+                    total = null
+                )
+
+                if (throttle.shouldPost(
+                        SystemClock.elapsedRealtime(),
+                        rendered.progressPercent
+                    )
+                ) {
+
+                    notify(
+                        NOTIFICATION_ID,
+                        buildNotification(rendered)
+                    )
+                }
+
+                delay(POLL_MS)
+            }
+        }
     }
 
     private fun postTerminal(engine: FluxEngine?) {
@@ -176,14 +231,36 @@ class FluxTransferService : Service() {
         terminal: Boolean = false
     ): Notification {
 
-        // STUB intent block for bisect
+        val openIntent = Intent(
+            this,
+            MainActivity::class.java
+        ).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TASK
+            putExtra(
+                EXTRA_TOKEN_GENERATION,
+                token?.generation ?: -1L
+            )
+            putExtra(
+                EXTRA_TOKEN_TASK,
+                token?.taskId?.value ?: ""
+            )
+        }
+
+        val openPending = PendingIntent.getActivity(
+            this,
+            REQUEST_OPEN,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
 
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(rendered.title)
             .setContentText(rendered.body)
+            .setContentIntent(openPending)
             .setOngoing(!terminal)
-            .setSilent(true)
 
         val percent = rendered.progressPercent
         if (percent != null) {
@@ -215,7 +292,6 @@ class FluxTransferService : Service() {
                 ).build()
             )
         }
-
 
         return builder.build()
     }
