@@ -433,7 +433,7 @@ tasks:
     evidence: [CI, L3]
     gate: [N-12]
     status: BLOCKED
-    blocker: owner device retest round 4 — recents-clear resume/reattach, background/screen-off, reboot recovery (rounds 1-3 in F4.11-DEVICE-REPORT.md)
+    blocker: owner device retest round 5 — BUG-R4 script (invalid-tap survival, recents offers, screen-off) per MASTER-PROMPT.md SS5
 
   # ---------------------------------------------------------------- phase 5
   - id: F5.1

@@ -717,6 +717,25 @@ class MainActivity : Activity() {
 
                 status.text = "Paused"
 
+                // BUG-R4: snapshot IMMEDIATELY on pause —
+                // coverage snapshots are conservative (they
+                // discount in-flight reservations), so this
+                // is safe mid-flight, and a recents-clear
+                // inside the settle window below still
+                // finds a fresh session.
+                val immediateUrl = activeSessionUrl
+                val immediateTotal = activeSessionTotal
+
+                if (immediateUrl != null && immediateTotal > 0L) {
+
+                    saveSessionSnapshot(
+                        immediateUrl,
+                        activeSessionEtag,
+                        immediateTotal,
+                        current.snapshotCoverage()
+                    )
+                }
+
                 // F4.11: persist a durable session once
                 // workers have parked at buffer boundaries
                 // (settle), so coverage is exact even if
@@ -880,14 +899,19 @@ class MainActivity : Activity() {
                 " | Stalls: " +
                 task.metrics.stalls.get()
 
-            // F4.11: honest paused state in the status line.
+            // F4.11 + BUG-R4: the monitor owns the status
+            // line during a live transfer — stale texts
+            // (offer, invalid-URL error, Paused/Resuming)
+            // must not persist over running progress.
             if (task.isPaused()) {
 
                 status.text = "Paused"
 
             } else if (
                 status.text == "Paused" ||
-                status.text == "Resuming..."
+                status.text == "Resuming..." ||
+                status.text == "Invalid HTTPS URL" ||
+                status.text.startsWith("Paused download found")
             ) {
 
                 status.text = "Downloading to private stage"
@@ -970,17 +994,12 @@ class MainActivity : Activity() {
 
         if (engine != null) return
 
-        // F4.11: a fresh start supersedes any persisted
-        // session that was offered for resume.
-        if (resume == null) {
-
-            pendingResume = null
-
-            try {
-                FluxTransferSessionStore.clear(sessionDir())
-            } catch (_: Exception) {
-            }
-        }
+        // BUG-R4 (MASTER-PROMPT SS5): the persisted session
+        // is cleared ONLY once a fresh transfer actually
+        // starts (just before controller.start below) —
+        // never before URL/hash validation. Previously an
+        // invalid Start/Paste tap while a resume was merely
+        // offered destroyed the session and the offer.
 
         val url = link.toHttpUrlOrNull()
 
@@ -1049,6 +1068,19 @@ class MainActivity : Activity() {
         // F4.1: transfer ownership lives in the application-
         // scoped controller; the Activity only holds the
         // returned handle for polling/rendering.
+        // BUG-R4: validation passed and a fresh transfer
+        // is about to start — only now may it supersede a
+        // persisted session offered for resume.
+        if (resume == null) {
+
+            pendingResume = null
+
+            try {
+                FluxTransferSessionStore.clear(sessionDir())
+            } catch (_: Exception) {
+            }
+        }
+
         val task = FluxTaskRegistry.controller.start(
             FluxTaskConfig(
                 client = transferClient,

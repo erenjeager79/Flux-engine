@@ -109,7 +109,7 @@ FIFO (one active transfer), persisted queue surviving process
 death, list UI with per-item remove, Pause all / Resume all,
 batch paste enqueue. Do NOT start Phase 9 while §5 is open.
 
-## 5. KNOWN BUG BUG-R4 — recents cycling loses the transfer (OPEN)
+## 5. KNOWN BUG BUG-R4 — recents cycling loses the transfer (FIX SHIPPED, owner round-5 retest owed)
 
 Owner round 4 (2026-12-21, screenshots): pause/resume verified
 working, but *pause → resume → clear-from-recents cycles at
@@ -149,6 +149,11 @@ Diagnosis (ranked; verify before coding — rule 6):
    engine (BOOT/zeros + a sampled dominant). Cosmetic; revisit
    after 1–3 (refresh retained text on every render, label
    capture time/engine generation).
+
+Status: fixes 1-3 implemented (clear-after-validation,
+monitor status ownership, immediate pause snapshot) with
+FluxBugR4Test Robolectric regression coverage (offer
+survives invalid tap; valid start clears session).
 
 Verification for the fix: regression-test the *decision logic*
 where extractable; real proof = owner round-5 retest script
