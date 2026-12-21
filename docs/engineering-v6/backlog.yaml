@@ -534,7 +534,7 @@ tasks:
     deliverable: "CPU/allocation/thermal data; native work proposed only where predicted end-to-end gain exceeds noise"
     evidence: [CI, L3]
     gate: [N-12, N-18]
-    status: NOT STARTED
+    status: COMPLETE
 
   # ---------------------------------------------------------------- phase 7
   - id: F7.1
