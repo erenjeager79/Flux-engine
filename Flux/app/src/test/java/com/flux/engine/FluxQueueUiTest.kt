@@ -190,9 +190,19 @@ class FluxQueueUiTest {
                     "but was: $persisted",
                 persisted.isEmpty()
             )
+            // The waiting ROW is gone. (The status line
+            // reads "Removed from queue: second.bin" — that
+            // confirmation text must not count as the row.)
             assertFalse(
                 hasTextContaining(
-                    activity.window.decorView, "second.bin"
+                    activity.window.decorView,
+                    "second.bin — Queued"
+                )
+            )
+            assertTrue(
+                hasTextContaining(
+                    activity.window.decorView,
+                    "Removed from queue"
                 )
             )
 
