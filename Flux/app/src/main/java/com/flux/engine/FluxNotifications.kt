@@ -54,8 +54,38 @@ object FluxNotificationPolicy {
         if (bytes.size <= MAX_BODY_BYTES) return cleaned
 
         var end = MAX_BODY_BYTES
-        while (end > 0 && (bytes[end - 1].toInt() and 0xC0) == 0x80) {
+
+        // Walk back over continuation bytes to the lead
+        // byte of the last (possibly partial) character.
+        while (end > 0 &&
+            (bytes[end - 1].toInt() and 0xC0) == 0x80
+        ) {
             end--
+        }
+
+        if (end > 0) {
+
+            val lead = bytes[end - 1].toInt() and 0xFF
+
+            val expected = when {
+
+                lead and 0xE0 == 0xC0 -> 2
+                lead and 0xF0 == 0xE0 -> 3
+                lead and 0xF8 == 0xF0 -> 4
+                else -> 1
+            }
+
+            // Bytes available from the lead byte to the
+            // budget end. If the character is cut short,
+            // drop it entirely (never emit a replacement
+            // character into UI text); otherwise keep the
+            // full budget slice through the complete char.
+            val available = MAX_BODY_BYTES - (end - 1)
+            end = if (available < expected) {
+                end - 1
+            } else {
+                MAX_BODY_BYTES
+            }
         }
 
         return String(bytes, 0, end, Charsets.UTF_8).trimEnd()
