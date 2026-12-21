@@ -118,6 +118,15 @@ class FluxTransferService : Service() {
         // STUB for bisect
     }
 
+    private fun enterForeground() {
+        // STUB for bisect
+    }
+
+    private fun acceptsIntent(intent: Intent): Boolean {
+        // STUB for bisect
+        return false
+    }
+
     private fun ensureChannel() {
 
         val manager = notificationManager()
