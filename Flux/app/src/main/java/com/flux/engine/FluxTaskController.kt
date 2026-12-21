@@ -47,17 +47,32 @@ class FluxTaskController(
     var active: FluxEngine? = null
         private set
 
+    // F4.6: generation-token registry. The controller owns a
+    // single-task execution slot today; the token still
+    // distinguishes generations so stale cleanup can never
+    // unregister a newer execution.
+    private val registry = FluxExecutionRegistry()
+
+    private var activeToken: FluxExecutionToken? = null
+
     @Synchronized
     fun start(config: FluxTaskConfig): FluxEngine {
 
         // A new generation invalidates the previous task:
         // supersede it before registering the new one.
         active?.cancel()
+        activeToken?.let { registry.release(it) }
 
         generation++
 
         val task = factory(config)
+        val token = FluxExecutionToken(PRIMARY_TASK_ID, generation)
+        check(registry.register(token)) {
+            "Duplicate execution registration"
+        }
+
         active = task
+        activeToken = token
 
         return task
     }
@@ -66,9 +81,40 @@ class FluxTaskController(
     fun finish(task: FluxEngine) {
 
         if (active === task) {
+            activeToken?.let { registry.release(it) }
             active = null
+            activeToken = null
         }
     }
+
+    /**
+     * F4.6: token-checked finish. A stale completion callback
+     * carrying an old generation returns false and leaves the
+     * current execution registered and active.
+     */
+    @Synchronized
+    fun finish(token: FluxExecutionToken): Boolean {
+
+        if (!registry.release(token)) {
+            return false
+        }
+
+        if (activeToken == token) {
+            active = null
+            activeToken = null
+        }
+
+        return true
+    }
+
+    /** F4.6: current execution token, if any. */
+    @Synchronized
+    fun currentToken(): FluxExecutionToken? = activeToken
+
+    /** F4.6: callback gate — true only for the live generation. */
+    @Synchronized
+    fun accepts(token: FluxExecutionToken): Boolean =
+        registry.owns(token)
 
     @Synchronized
     fun cancelActive(): Boolean {
@@ -77,6 +123,9 @@ class FluxTaskController(
         task.cancel()
         return true
     }
+
+    @Synchronized
+    fun registryActiveCount(): Int = registry.activeCount()
 
     @Synchronized
     fun diagnosticsText(): String {
@@ -105,3 +154,7 @@ object FluxTaskRegistry {
 
     val controller: FluxTaskController = FluxTaskController()
 }
+
+/** Single-task slot identity (multi-task budgets arrive with
+ *  the service host, F4.7+); generations distinguish runs. */
+private val PRIMARY_TASK_ID = FluxTaskId("primary")
