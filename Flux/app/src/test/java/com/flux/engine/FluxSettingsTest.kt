@@ -122,7 +122,7 @@ class FluxSettingsTest {
         )
 
         val prefs = emptyPreferences().toMutablePreferences()
-        prefs.apply(original)
+        prefs.writeSettings(original)
 
         assertEquals(
             original,

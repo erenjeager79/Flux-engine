@@ -2,6 +2,7 @@ package com.flux.engine
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -188,7 +189,7 @@ object FluxSettingsCodec {
         )
     }
 
-    fun MutablePreferences.apply(settings: FluxSettings) {
+    fun MutablePreferences.writeSettings(settings: FluxSettings) {
 
         this[KEY_AUTOMATIC_PERFORMANCE] =
             settings.automaticPerformance
@@ -243,14 +244,14 @@ class FluxSettingsStore(
 
             val current =
                 FluxSettingsCodec.fromPreferences(prefs)
-            prefs.apply(transform(current))
+            prefs.writeSettings(transform(current))
         }
     }
 
     suspend fun set(settings: FluxSettings) {
 
         dataStore.edit { prefs ->
-            prefs.apply(settings)
+            prefs.writeSettings(settings)
         }
     }
 
