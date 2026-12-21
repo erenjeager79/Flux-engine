@@ -240,7 +240,7 @@ jobs:
       - name: Compile and execute regression tests
         # Round 12: a hung test must fail fast with
         # annotations, never burn a runner for 25 min.
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: |
           set -euo pipefail
 
@@ -248,11 +248,6 @@ jobs:
 
           ./gradlew \
             :app:testDebugUnitTest \
-            --tests "com.flux.engine.FluxNoEtagResumeTest" \
-            --tests "com.flux.engine.FluxOwnershipPropertyTest" \
-            --tests "com.flux.engine.FluxQueueUiTest" \
-            --tests "com.flux.engine.FluxResumeTest" \
-            --tests "com.flux.engine.FluxPauseResumeTest" \
             --no-daemon \
             --stacktrace \
             --console=plain \
@@ -305,6 +300,15 @@ jobs:
 
               rows.append(
                   f"| {name} | {n} | {n-f-e-s} | {f+e} | {s} |"
+              )
+
+              # TEMPORARY round-12 bisect: emit one notice
+              # per COMPLETED suite so the hanging class
+              # is identifiable from check annotations
+              # after a step timeout. Remove after.
+              print(
+                  "::notice title=SuiteComplete::" +
+                  name + " tests=" + str(n)
               )
 
               for case in suite.findall("testcase"):
