@@ -28,6 +28,13 @@ data class FluxTransferSession(
     val stageFileName: String,
     val coverage: List<FluxCoverageInterval>,
 
+    // Round 12 step 2: direct-mode transfers write into a
+    // pending MediaStore item in Downloads/Flux; this is
+    // that item's content URI (string form), persisted so
+    // resume-after-death reopens the same destination.
+    // Optional for v1 compatibility: null = private stage.
+    val destinationUri: String? = null,
+
     // Round 10 (background-kill trace loss): Last-Modified
     // companion validator. Servers of very large files
     // often send no strong ETag; without any persisted
@@ -82,6 +89,14 @@ object FluxTransferSessionStore {
                     )
                 } ?: "-")
             )
+            if (session.destinationUri != null) {
+                appendLine(
+                    "destination=" + URLEncoder.encode(
+                        session.destinationUri,
+                        StandardCharsets.UTF_8.name()
+                    )
+                )
+            }
             appendLine("total=${session.totalBytes}")
             appendLine("stage=${session.stageFileName}")
             appendLine(
@@ -157,6 +172,22 @@ object FluxTransferSessionStore {
                 )
             }
 
+            // Round 12 step 2 (optional, v1-compatible):
+            // absent destination loads as null (stage
+            // mode), exactly like lastModified.
+            val destinationRaw = fields["destination"]
+            val destinationUri = if (
+                destinationRaw == null ||
+                destinationRaw == "-"
+            ) {
+                null
+            } else {
+                URLDecoder.decode(
+                    destinationRaw,
+                    StandardCharsets.UTF_8.name()
+                )
+            }
+
             val total = fields["total"]
                 ?.toLongOrNull()
                 ?: return null
@@ -204,7 +235,8 @@ object FluxTransferSessionStore {
                 totalBytes = total,
                 stageFileName = stage,
                 coverage = FluxCoverage.normalize(coverage),
-                lastModified = lastModified
+                lastModified = lastModified,
+                destinationUri = destinationUri
             )
 
         } catch (e: Exception) {

@@ -134,6 +134,13 @@ class MainActivity : Activity() {
     @Volatile
     private var activeSessionTotal = -1L
 
+    // Round 12 step 2: pending MediaStore destination URI
+    // (string form) for direct-mode transfers; null in
+    // stage mode. Seeded from a resumed session and set
+    // when the direct destination is created, so every
+    // checkpoint snapshot persists it.
+    private var activeSessionDestinationUri: String? = null
+
     @Volatile
     private var lastCheckpointBytes = 0L
 
@@ -185,18 +192,27 @@ class MainActivity : Activity() {
      */
     private fun storageStrategy(): FluxStorageStrategy {
 
+        // Round 12 step 2: runtime probe on THIS device
+        // (FluxDirectDestination). The probe inserts a
+        // pending fixture into Downloads/Flux and proves
+        // pending queryability, "rw" positional random
+        // access, fsync and reopen-readback against the
+        // real provider; any doubt keeps PRIVATE_STAGE.
+        // Result is cached process-wide.
+        val direct = FluxDirectDestination.isCapable(this)
+
         return FluxStoragePlanner.choose(
 
             FluxStorageCapabilities(
 
                 applicationOwned = true,
-                pendingVisibilitySupported = false,
-                randomAccessVerified = false,
-                truncationVerified = false,
-                reopeningVerified = false,
-                durabilitySupported = false,
-                recoveryReferencePersistable = false,
-                destinationReadbackSupported = false
+                pendingVisibilitySupported = direct,
+                randomAccessVerified = direct,
+                truncationVerified = direct,
+                reopeningVerified = direct,
+                durabilitySupported = direct,
+                recoveryReferencePersistable = direct,
+                destinationReadbackSupported = direct
             )
         )
     }
@@ -207,8 +223,17 @@ class MainActivity : Activity() {
         total: Long,
         coverage: List<FluxCoverageInterval>,
         lastModified: String? = null,
-        source: String = "checkpoint"
+        source: String = "checkpoint",
+        destinationUri: String? = null
     ) {
+
+        // Round 12 step 2: captured synchronously (not on
+        // the session executor) so a following download's
+        // reset can never leak into this snapshot. Call
+        // sites that do not pass it explicitly inherit
+        // the active session's direct destination.
+        val effectiveDestination =
+            destinationUri ?: activeSessionDestinationUri
 
         val dir = sessionDir()
 
@@ -226,7 +251,8 @@ class MainActivity : Activity() {
                             FluxTransferSessionStore
                                 .STAGE_FILE_NAME,
                         coverage = coverage,
-                        lastModified = lastModified
+                        lastModified = lastModified,
+                        destinationUri = effectiveDestination
                     )
                 )
 
@@ -242,7 +268,13 @@ class MainActivity : Activity() {
                         else -> "strong"
                     } +
                     " modified=" +
-                        if (lastModified != null) "yes" else "no"
+                        if (lastModified != null) "yes" else "no" +
+                    " dest=" +
+                        if (effectiveDestination != null) {
+                            "yes"
+                        } else {
+                            "no"
+                        }
                 )
 
             } catch (_: Exception) {
@@ -282,7 +314,28 @@ class MainActivity : Activity() {
             session.stageFileName
         )
 
-        if (!stage.isFile || stage.length() == 0L) {
+        // Round 12 step 2: direct-mode sessions have no
+        // private stage file; the pending destination IS
+        // the resumable byte store.
+        val destinationOk =
+            session.destinationUri?.let { stored ->
+
+                try {
+
+                    contentResolver.openFileDescriptor(
+                        Uri.parse(stored), "r"
+                    )?.use { it.statSize > 0L } ?: false
+
+                } catch (_: Exception) {
+
+                    false
+                }
+
+            } ?: false
+
+        if (!destinationOk &&
+            (!stage.isFile || stage.length() == 0L)
+        ) {
 
             journal(
                 "SESSION_LOAD",
@@ -1922,6 +1975,8 @@ class MainActivity : Activity() {
         activeSessionEtag = null
         activeSessionLastModified = null
         activeSessionTotal = -1L
+        activeSessionDestinationUri =
+            resume?.destinationUri
         peakSpeed = 0.0
         sampleGeneration = 0
 
@@ -2008,6 +2063,21 @@ class MainActivity : Activity() {
 
             var stageRandom: java.io.RandomAccessFile? = null
 
+            // Round 12 step 2: direct destination state
+            // for this transfer (see FluxDirectDestination).
+            var directUri: Uri? = null
+
+            var directStream:
+                ParcelFileDescriptor.AutoCloseOutputStream? =
+                    null
+
+            var directChannel: FileChannel? = null
+
+            val directMode =
+                storageStrategy() ==
+                    FluxStorageStrategy
+                        .DIRECT_PENDING_DESTINATION
+
             var stageResponse: Response? = null
 
             var stageSize = -1L
@@ -2048,6 +2118,20 @@ class MainActivity : Activity() {
 
                     pending?.let { uri ->
 
+                        if (directMode && uri == directUri) {
+
+                            // Round 12 step 2: this pending
+                            // item IS the transfer's byte
+                            // store. A publication-phase
+                            // failure must preserve it so
+                            // the persisted session can
+                            // resume into it; only the
+                            // finally discard path
+                            // (success/cancel/mismatch)
+                            // may delete it.
+                            return@let
+                        }
+
                         val deleted = contentResolver.delete(
                             uri,
                             null,
@@ -2063,6 +2147,156 @@ class MainActivity : Activity() {
 
                     pending = null
                 }
+            }
+
+            // Round 12 step 2: create (or reopen, when
+            // resuming) the pending MediaStore destination
+            // and return its positional channel. The
+            // engine writes 1x bytes straight into
+            // Downloads/Flux; publication later just
+            // flips IS_PENDING. Idempotent within a
+            // transfer: the engine may open more than
+            // once (probe + transfer), so an existing
+            // channel is reused, never re-truncated.
+            fun openDirectDestination(
+                response: Response
+            ): FileChannel {
+
+                directChannel?.let { return it }
+
+                val storedUri = resume?.destinationUri
+
+                val uri = if (storedUri != null) {
+
+                    val parsed = try {
+                        Uri.parse(storedUri)
+                    } catch (_: Exception) {
+                        null
+                    }
+
+                    if (parsed == null) {
+                        error("Direct destination invalid")
+                    }
+
+                    parsed
+
+                } else {
+
+                    val mime = response.body
+                        ?.contentType()
+                        ?.toString()
+                        ?.substringBefore(';')
+                        ?: "application/octet-stream"
+
+                    val provisional = FluxSafeName.sanitize(
+                        FluxFileNameResolver.resolve(
+                            response.header(
+                                "Content-Disposition"
+                            ),
+                            response.request.url.toString(),
+                            url.toString(),
+                            mime
+                        )
+                    )
+
+                    val values = ContentValues().apply {
+
+                        put(
+                            MediaStore.Downloads.DISPLAY_NAME,
+                            provisional
+                        )
+
+                        put(
+                            MediaStore.Downloads.MIME_TYPE,
+                            mime
+                        )
+
+                        put(
+                            MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS +
+                                "/Flux"
+                        )
+
+                        put(
+                            MediaStore.Downloads.IS_PENDING,
+                            1
+                        )
+                    }
+
+                    try {
+
+                        contentResolver.insert(
+                            MediaStore.Downloads
+                                .EXTERNAL_CONTENT_URI,
+                            values
+                        )
+
+                    } catch (_: IllegalStateException) {
+
+                        val dot = provisional
+                            .lastIndexOf('.')
+
+                        val base = if (dot > 0) {
+                            provisional.substring(0, dot)
+                        } else {
+                            provisional
+                        }
+
+                        val ext = if (dot > 0) {
+                            provisional.substring(dot)
+                        } else {
+                            ""
+                        }
+
+                        val uniqueName =
+                            FluxSafeName.sanitize(
+                                "${base.take(80)}_" +
+                                (System.currentTimeMillis() %
+                                    1000000) + ext
+                            )
+
+                        values.put(
+                            MediaStore.Downloads
+                                .DISPLAY_NAME,
+                            uniqueName
+                        )
+
+                        contentResolver.insert(
+                            MediaStore.Downloads
+                                .EXTERNAL_CONTENT_URI,
+                            values
+                        )
+                    } ?: error("Cannot create direct destination")
+                }
+
+                val descriptor =
+                    contentResolver.openFileDescriptor(
+                        uri, "rw"
+                    ) ?: error("Cannot open direct destination")
+
+                val stream =
+                    ParcelFileDescriptor
+                        .AutoCloseOutputStream(descriptor)
+
+                directUri = uri
+                directStream = stream
+                activeSessionDestinationUri = uri.toString()
+
+                val channel = stream.channel
+
+                directChannel = channel
+
+                if (resume == null) {
+                    channel.truncate(0)
+                }
+
+                journal(
+                    "DIRECT_OPEN",
+                    "host=" + journalHost(url.toString()) +
+                        " resumed=" + (resume != null)
+                )
+
+                return channel
             }
 
             fun openDestination(
@@ -2327,8 +2561,16 @@ class MainActivity : Activity() {
                                 "Not enough free space: " +
                                 "needs about " +
                                 gb(required) +
-                                " (stage + final copy), " +
-                                "only " + gb(available) +
+                                " (" +
+                                if (strategy ==
+                                    FluxStorageStrategy
+                                        .DIRECT_PENDING_DESTINATION
+                                ) {
+                                    "direct to Downloads/Flux"
+                                } else {
+                                    "stage + final copy"
+                                } +
+                                "), only " + gb(available) +
                                 " free. Free up space, " +
                                 "then try again."
                             )
@@ -2354,6 +2596,18 @@ class MainActivity : Activity() {
                         response.header("Last-Modified")
                     activeSessionTotal = expected
 
+                    // Round 12 step 2: create/reopen the
+                    // direct destination BEFORE the initial
+                    // snapshot below, so the persisted
+                    // session carries its URI from the
+                    // very first checkpoint.
+                    if (directMode &&
+                        directChannel == null
+                    ) {
+
+                        openDirectDestination(response)
+                    }
+
                     if (resume == null && expected >= 0L) {
 
                         saveSessionSnapshot(
@@ -2366,22 +2620,35 @@ class MainActivity : Activity() {
                         )
                     }
 
-                    val random =
-                        java.io.RandomAccessFile(
-                            stageFile, "rw"
-                        )
+                    val channel = if (directMode) {
 
-                    // Fresh downloads truncate the stable
-                    // stage file; resumes preserve staged
-                    // bytes and rely on absolute positional
-                    // writes (append mode would force EOF
-                    // writes on Linux and corrupt resume).
-                    if (resume == null) {
+                        directChannel
+                            ?: error(
+                                "Direct destination not opened"
+                            )
 
-                        random.setLength(0L)
+                    } else {
+
+                        val random =
+                            java.io.RandomAccessFile(
+                                stageFile, "rw"
+                            )
+
+                        // Fresh downloads truncate the stable
+                        // stage file; resumes preserve staged
+                        // bytes and rely on absolute positional
+                        // writes (append mode would
+                        // force EOF writes on Linux and
+                        // corrupt resume).
+                        if (resume == null) {
+
+                            random.setLength(0L)
+                        }
+
+                        stageRandom = random
+
+                        random.channel
                     }
-
-                    stageRandom = random
 
                     val host = response.request.url.host
 
@@ -2396,7 +2663,15 @@ class MainActivity : Activity() {
                         ) {
 
                             status.text =
-                                "Downloading to private stage"
+                                if (directMode) {
+
+                                    "Downloading directly " +
+                                    "to Downloads/Flux"
+
+                                } else {
+
+                                    "Downloading to private stage"
+                                }
 
                             diagnostics.text =
                                 "Host: $host" +
@@ -2407,7 +2682,7 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    random.channel
+                    channel
                     }
 
                 } catch (e: ResumeMismatchException) {
@@ -2435,7 +2710,24 @@ class MainActivity : Activity() {
                 val transferFinished =
                     SystemClock.elapsedRealtime()
 
-                if (stageFile.length() != result.bytes) {
+                if (directMode) {
+
+                    val directSize =
+                        directChannel?.size() ?: -1L
+
+                    runCatching {
+                        directChannel?.force(false)
+                    }
+
+                    directStream?.close()
+                    directStream = null
+                    directChannel = null
+
+                    if (directSize != result.bytes) {
+                        error("Direct destination size mismatch")
+                    }
+
+                } else if (stageFile.length() != result.bytes) {
                     error("Staging size mismatch")
                 }
 
@@ -2446,10 +2738,60 @@ class MainActivity : Activity() {
                 val metadata = stageResponse
                     ?: error("Missing response metadata")
 
-                openDestination(metadata, stageSize)
+                if (directMode) {
+
+                    // Round 12 step 2: the bytes already
+                    // live in the pending destination.
+                    // Align its name with the transfer
+                    // response (rename while still
+                    // pending), then fall through to the
+                    // shared verify-statSize-publish block
+                    // with pending pointing at it.
+                    val destUri = directUri
+                        ?: error("Missing direct destination")
+
+                    pending = destUri
+
+                    val mime = metadata.body
+                        ?.contentType()
+                        ?.toString()
+                        ?.substringBefore(';')
+                        ?: "application/octet-stream"
+
+                    name = FluxSafeName.sanitize(
+                        FluxFileNameResolver.resolve(
+                            metadata.header(
+                                "Content-Disposition"
+                            ),
+                            metadata.request.url.toString(),
+                            url.toString(),
+                            mime
+                        )
+                    )
+
+                    try {
+
+                        val rename = ContentValues().apply {
+                            put(
+                                MediaStore.Downloads
+                                    .DISPLAY_NAME,
+                                name
+                            )
+                        }
+
+                        contentResolver.update(
+                            destUri, rename, null, null
+                        )
+
+                    } catch (_: Exception) {
+                    }
+
+                } else {
+
+                    openDestination(metadata, stageSize)
+                }
 
                 val publicationOutput = output
-                    ?: error("Cannot open publication stream")
 
                 if (task.isCancelled()) {
                     error("Cancelled")
@@ -2504,7 +2846,31 @@ class MainActivity : Activity() {
 
                 preserveStage = true
 
-                val integrity =
+                val integrity = if (directMode) {
+
+                    // Direct destination holds the bytes:
+                    // verify in place, no second copy.
+                    val destinationInput =
+                        contentResolver.openInputStream(
+                            pending
+                                ?: error("Missing destination")
+                        ) ?: error("Cannot read destination")
+
+                    destinationInput.use { input ->
+
+                        FluxGuard.verify(
+                            input,
+                            actualName,
+                            result.bytes,
+                            expectedHash,
+                            null
+                        ) {
+                            task.isCancelled()
+                        }
+                    }
+
+                } else {
+
                     java.io.FileInputStream(
                         stageFile
                     ).use { stagedInput ->
@@ -2515,18 +2881,25 @@ class MainActivity : Activity() {
                             result.bytes,
                             expectedHash,
                             publicationOutput
+                                ?: error(
+                                    "Cannot open publication stream"
+                                )
                         ) {
                             task.isCancelled()
                         }
                     }
+                }
 
-                publicationOutput.flush()
+                if (!directMode) {
 
-                publicationOutput.channel.force(false)
+                    publicationOutput!!.flush()
 
-                publicationOutput.close()
+                    publicationOutput.channel.force(false)
 
-                output = null
+                    publicationOutput.close()
+
+                    output = null
+                }
 
                 val stored = contentResolver
                     .openFileDescriptor(uri, "r")
@@ -2912,6 +3285,26 @@ class MainActivity : Activity() {
 
                     runCatching {
                         stage?.delete()
+                    }
+
+                    // Round 12 step 2: a discarded direct
+                    // transfer must not leave its pending
+                    // item behind. On success the item was
+                    // published (pending == null) and is
+                    // never deleted here.
+                    if (directMode &&
+                        !completedSuccessfully
+                    ) {
+
+                        directUri?.let { stuck ->
+
+                            runCatching {
+
+                                contentResolver.delete(
+                                    stuck, null, null
+                                )
+                            }
+                        }
                     }
 
                     runCatching {

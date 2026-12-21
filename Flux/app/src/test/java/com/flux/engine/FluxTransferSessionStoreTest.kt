@@ -196,6 +196,44 @@ class FluxTransferSessionStoreTest {
         assertNullCompat(legacy!!.lastModified)
     }
 
+    @Test
+    fun destinationUriRoundTrip() {
+
+        // Round 12 step 2: direct-mode destination URI
+        // must survive save/load so resume-after-death
+        // reopens the same pending MediaStore item.
+        val dir = tempDir()
+
+        val uri =
+            "content://media/external_primary/downloads/12345"
+
+        val session = sample().copy(
+            destinationUri = uri
+        )
+
+        FluxTransferSessionStore.save(dir, session)
+        val loaded = FluxTransferSessionStore.load(dir)
+
+        assertNotNull(loaded)
+        assertEquals(uri, loaded!!.destinationUri)
+        assertEquals(session.coverage, loaded.coverage)
+    }
+
+    @Test
+    fun destinationAbsentLoadsNull() {
+
+        // Stage-mode / legacy records carry no
+        // destination line and must load as null.
+        val dir = tempDir()
+        val session = sample()
+
+        FluxTransferSessionStore.save(dir, session)
+        val loaded = FluxTransferSessionStore.load(dir)
+
+        assertNotNull(loaded)
+        assertNull(loaded!!.destinationUri)
+    }
+
     private fun assertNullCompat(value: Any?) {
 
         org.junit.Assert.assertNull(value)
