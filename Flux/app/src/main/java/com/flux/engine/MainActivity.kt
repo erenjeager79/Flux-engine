@@ -93,6 +93,13 @@ class MainActivity : Activity() {
     // are only the in-process mirrors).
     private var pendingResume: FluxTransferSession? = null
 
+    // F4.11 round 3: set ONLY by the explicit Cancel
+    // button. Download-thread cleanup discards the stage
+    // + session only on this flag (or success/mismatch) —
+    // lifecycle and failure paths preserve them for resume.
+    @Volatile
+    private var userRequestedDiscard = false
+
     @Volatile
     private var activeSessionUrl: String? = null
 
@@ -189,8 +196,71 @@ class MainActivity : Activity() {
             "Paused download found ($pct%) — " +
                 "tap Resume Download"
 
+        // F4.11 round 3: prefill the link field too — the
+        // owner reported "even the link isn't appearing".
+        if (input.text.isEmpty()) {
+
+            input.setText(session.url)
+        }
+
         pauseResume.isEnabled = true
         pauseResume.text = "Resume Download"
+    }
+
+    /**
+     * F4.11 round 3: this Activity instance is new, but
+     * the process-scoped controller still owns a live
+     * transfer (relaunch after recents-clear with the
+     * process kept alive). Rebind controls + monitor to
+     * the running engine instead of showing an idle UI
+     * over an invisible download.
+     */
+    private fun reattachToRunning(task: FluxEngine) {
+
+        engine = task
+
+        val now = SystemClock.elapsedRealtime()
+
+        started = now -
+            task.metrics.elapsed().coerceAtLeast(0L)
+        previousTime = now
+        previousBytes = task.downloaded.get()
+        peakSpeed = 0.0
+        sampleGeneration = task.generation
+        lastCheckpointBytes = previousBytes
+
+        start.isEnabled = false
+        paste.isEnabled = false
+        selector.isEnabled = false
+        transport.isEnabled = false
+        clearLearning.isEnabled = false
+        input.isEnabled = false
+        expectedHashInput.isEnabled = false
+
+        cancel.isEnabled = true
+        pauseResume.isEnabled = true
+        pauseResume.text = if (task.isPaused()) {
+
+            "Resume Download"
+
+        } else {
+
+            "Pause Download"
+        }
+
+        status.text = if (task.isPaused()) {
+
+            "Paused"
+
+        } else {
+
+            "Downloading to private stage"
+        }
+
+        bar.isIndeterminate = task.total < 0L
+
+        handler.removeCallbacks(monitor)
+        handler.postDelayed(monitor, 500L)
     }
 
     private var started = 0L
@@ -680,6 +750,10 @@ class MainActivity : Activity() {
 
             val current = engine
 
+            // Explicit user discard: thread cleanup may
+            // delete stage + session (F4.11 round 3).
+            userRequestedDiscard = true
+
             FluxTaskRegistry.controller.cancelActive()
 
             cancel.isEnabled = false
@@ -694,7 +768,22 @@ class MainActivity : Activity() {
                 "Finalizing publication..."
             }
         }
-        offerResumeIfAvailable()
+        // F4.11 round 3 relaunch logic: if the process
+        // survived (e.g. recents-clear kept it cached), a
+        // transfer may still be running under the
+        // controller — reattach this UI to it. Only when
+        // no transfer is live do we offer durable resume
+        // from the persisted session.
+        val running = FluxTaskRegistry.controller.active
+
+        if (running != null && !running.isCancelled()) {
+
+            reattachToRunning(running)
+
+        } else {
+
+            offerResumeIfAvailable()
+        }
     }
 
     private val monitor = object : Runnable {
@@ -704,6 +793,42 @@ class MainActivity : Activity() {
             val task = engine ?: return
 
             if (verifying) return
+
+            // F4.11 round 3: reattached UI whose transfer
+            // finished under a previous Activity instance
+            // (controller.active cleared by its finally):
+            // reset controls instead of polling forever.
+            if (
+                FluxTaskRegistry.controller
+                    .cardSnapshot(null) == null
+            ) {
+
+                engine = null
+
+                start.isEnabled = true
+                paste.isEnabled = true
+                selector.isEnabled = true
+                transport.isEnabled = true
+                clearLearning.isEnabled = true
+                input.isEnabled = true
+                expectedHashInput.isEnabled = true
+                cancel.isEnabled = false
+                pauseResume.isEnabled = false
+
+                status.text = if (
+                    task.total > 0L &&
+                        task.downloaded.get() >= task.total
+                ) {
+
+                    "Completed"
+
+                } else {
+
+                    "Stopped"
+                }
+
+                return
+            }
 
             val now = SystemClock.elapsedRealtime()
 
@@ -981,6 +1106,7 @@ class MainActivity : Activity() {
         previousTime = started
         previousBytes = 0L
         lastCheckpointBytes = 0L
+        userRequestedDiscard = false
         activeSessionUrl = null
         activeSessionEtag = null
         activeSessionTotal = -1L
@@ -1035,6 +1161,13 @@ class MainActivity : Activity() {
             // identity validation; the thread relaunches a
             // fresh download after cleanup (see thread end).
             var pendingRestartUrl: String? = null
+
+            // F4.11 round 3: true only after successful
+            // publication. Cleanup discards stage+session
+            // only on success / explicit user cancel /
+            // mismatch restart — never on lifecycle or
+            // network failure paths (resume must survive).
+            var completedSuccessfully = false
 
             var pending: Uri? = null
             var output: FileOutputStream? = null
@@ -1512,6 +1645,8 @@ class MainActivity : Activity() {
 
                 preserveStage = false
 
+                completedSuccessfully = true
+
                 task.finish()
 
                 val elapsed =
@@ -1773,17 +1908,24 @@ class MainActivity : Activity() {
                     stageRandom?.close()
                 }
 
-                if (!preserveStage) {
+                // F4.11 round 3: discard stage+session ONLY
+                // on success, explicit user cancel, or
+                // mismatch restart. Lifecycle teardown and
+                // network failures preserve both so the next
+                // launch can offer resume — clearing from
+                // recents must never erase the transfer.
+                val discardStage = !preserveStage && (
+                    completedSuccessfully ||
+                        userRequestedDiscard ||
+                        pendingRestartUrl != null
+                    )
+
+                if (discardStage) {
 
                     runCatching {
                         stage?.delete()
                     }
 
-                    // F4.11: stage discarded — its durable
-                    // session must not survive it. (Process
-                    // death skips this finally entirely,
-                    // which is exactly what preserves the
-                    // session for resume.)
                     runCatching {
                         FluxTransferSessionStore.clear(
                             sessionDir()
@@ -1837,14 +1979,16 @@ class MainActivity : Activity() {
 
         handler.removeCallbacks(monitor)
 
-        // F4.1: recreation (e.g. rotation) must not kill the
-        // transfer — ownership lives in FluxTaskRegistry.
-        // Only a finishing Activity cancels the active task.
-        if (isFinishing) {
-
-            FluxTaskRegistry.controller.cancelActive()
-        }
-
+        // F4.11 round 3 (owner device report): swiping the
+        // app from recents arrives here with
+        // isFinishing == true, and the previous behaviour
+        // cancelled the transfer — its cleanup then deleted
+        // the stage file AND the durable session, so the
+        // relaunch found no trace. Ownership lives in the
+        // process-scoped controller + foreground service:
+        // lifecycle teardown must NEVER cancel. Users
+        // cancel explicitly via the Cancel button; process
+        // death leaves the durable session for resume.
         super.onDestroy()
     }
 }
