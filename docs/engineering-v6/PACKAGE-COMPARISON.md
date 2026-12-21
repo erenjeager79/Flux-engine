@@ -128,3 +128,22 @@ queue ETA above ("starts immediately") is superseded.
 `MASTER-PROMPT.md` now governs sequencing: BUG-R4 (recents
 short-interval cycling) fix + owner round-5 retest FIRST,
 Phase 9 queue only after the base is stable again.
+
+## Errata 2026-12-21 (round 7, P16 hosting step)
+
+Owner directed proceeding ("Go") before round-7 retest
+completed. P16 gap narrowed: the Compose downloads list
+is now HOSTED — `FluxDownloadsActivity` (manifest, not
+launcher) reachable via "Downloads list (Compose)" in the
+legacy UI. It polls the same authoritative sources as the
+legacy monitor (controller card snapshot, persisted queue,
+Done history), maps them via the pure
+`FluxDownloadsModels` builder, routes Pause/Resume/Cancel
+to the controller, queued Cancel to queue-store removal,
+and PasteBar enqueue into the persisted queue. The legacy
+Views UI remains the launcher until owner round-7 passes;
+flipping is then a one-line manifest change. Known v1
+limits: active card name is the generic fallback (the
+controller publishes no URL), Done cards expose no Open
+(generate no content URI is stored), cancelling from the
+Compose list preserves the stage for resume by design.

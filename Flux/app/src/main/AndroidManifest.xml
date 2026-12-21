@@ -29,6 +29,13 @@
 
         </activity>
 
+        <!-- P16 hosting step: Compose downloads list,
+             reached from the legacy UI. Launcher flips
+             after owner round-7 retest. -->
+        <activity
+            android:name="com.flux.engine.FluxDownloadsActivity"
+            android:exported="false"/>
+
         <service
             android:name="com.flux.engine.FluxTransferService"
             android:exported="false"

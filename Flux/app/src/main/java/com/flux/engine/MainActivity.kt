@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -850,6 +851,20 @@ class MainActivity : Activity() {
 
             diagnostics.text =
                 FluxTaskRegistry.controller.diagnosticsText()
+        }
+
+        // P16 hosting step: open the Compose downloads
+        // list (same controller/queue/history sources).
+        // Legacy UI remains the launcher pending owner
+        // round-7 retest of the queue.
+        button(
+            "Downloads list (Compose)",
+            "#24395B"
+        ).setOnClickListener {
+
+            startActivity(
+                Intent(this, FluxDownloadsActivity::class.java)
+            )
         }
 
         clearLearning = button(
