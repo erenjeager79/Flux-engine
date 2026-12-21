@@ -141,6 +141,35 @@ class MainActivity : Activity() {
     private fun sessionDir(): java.io.File =
         java.io.File(noBackupFilesDir, "transfer-session")
 
+    /**
+     * P15 SS04 / F6.3: the capability-driven storage
+     * planner is the single strategy decision point.
+     * MediaStore pending-destination capabilities are
+     * NOT device-proven yet (round-9 probe owed), so
+     * every capability except applicationOwned stays
+     * false and the planner conservatively returns
+     * PRIVATE_STAGE. Step 2 (direct destination, 1x
+     * space) flips exactly this evidence source when
+     * the on-device probe proves each capability.
+     */
+    private fun storageStrategy(): FluxStorageStrategy {
+
+        return FluxStoragePlanner.choose(
+
+            FluxStorageCapabilities(
+
+                applicationOwned = true,
+                pendingVisibilitySupported = false,
+                randomAccessVerified = false,
+                truncationVerified = false,
+                reopeningVerified = false,
+                durabilitySupported = false,
+                recoveryReferencePersistable = false,
+                destinationReadbackSupported = false
+            )
+        )
+    }
+
     private fun saveSessionSnapshot(
         url: String,
         etag: String?,
@@ -557,6 +586,15 @@ class MainActivity : Activity() {
 
     private fun rate(value: Double): String =
         mb(value) + "/s"
+
+    // Owner large-file requirement (main files 20-50 GB):
+    // space messages must read in GB, not 51200.00 MB.
+    private fun gb(bytes: Long): String =
+        String.format(
+            Locale.US,
+            "%.1f GB",
+            bytes.coerceAtLeast(0L) / 1_000_000_000.0
+        )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -1908,19 +1946,70 @@ class MainActivity : Activity() {
 
                     if (expected > 0L) {
 
+                        // P15 SS08/SS09 space gate (owner
+                        // large-file requirement): stage and
+                        // final copy coexist at publication
+                        // peak under PRIVATE_STAGE, so the
+                        // requirement is remaining + export +
+                        // margin. Resume-aware: bytes the
+                        // durable session already staged are
+                        // not charged twice.
                         val available =
                             stageDirectory.usableSpace
 
                         val reserve =
                             16L * 1024 * 1024
 
-                        if (
-                            available > 0L &&
-                            expected >
-                            (available - reserve) / 2L
+                        val alreadyStaged =
+                            (resume?.coveredBytes ?: 0L)
+                                .coerceIn(0L, expected)
+
+                        val remaining =
+                            expected - alreadyStaged
+
+                        val strategy = storageStrategy()
+
+                        val required =
+                            FluxStorageSpaceModel
+                                .additionalRequired(
+                                    strategy,
+                                    remaining,
+                                    expected,
+                                    reserve
+                                )
+
+                        val decision =
+                            FluxSpacePolicy.assess(
+
+                                availableBytes =
+                                    available
+                                        .takeIf { it > 0L },
+
+                                remainingStageBytes =
+                                    remaining,
+
+                                additionalExportBytes =
+                                    expected,
+
+                                safetyMarginBytes =
+                                    reserve
+                            )
+
+                        // SS09 UNKNOWN (usableSpace reports
+                        // 0): explicit safe policy = proceed
+                        // (unchanged from prior behaviour);
+                        // only a proven INSUFFICIENT refuses.
+                        if (decision ==
+                            FluxSpaceDecision.INSUFFICIENT
                         ) {
                             error(
-                                "Insufficient staging and publication space"
+                                "Not enough free space: " +
+                                "needs about " +
+                                gb(required) +
+                                " (stage + final copy), " +
+                                "only " + gb(available) +
+                                " free. Free up space, " +
+                                "then try again."
                             )
                         }
                     }
