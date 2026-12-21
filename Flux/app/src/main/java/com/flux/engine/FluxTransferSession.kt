@@ -26,7 +26,15 @@ data class FluxTransferSession(
     val etag: String?,
     val totalBytes: Long,
     val stageFileName: String,
-    val coverage: List<FluxCoverageInterval>
+    val coverage: List<FluxCoverageInterval>,
+
+    // Round 10 (background-kill trace loss): Last-Modified
+    // companion validator. Servers of very large files
+    // often send no strong ETag; without any persisted
+    // validator, durable resume always mismatched and
+    // restarted from zero. Optional for v1 compatibility:
+    // records written before this field load as null.
+    val lastModified: String? = null
 ) {
 
     val coveredBytes: Long
@@ -60,6 +68,14 @@ object FluxTransferSessionStore {
             )
             appendLine(
                 "etag=" + (session.etag?.let {
+                    URLEncoder.encode(
+                        it,
+                        StandardCharsets.UTF_8.name()
+                    )
+                } ?: "-")
+            )
+            appendLine(
+                "modified=" + (session.lastModified?.let {
                     URLEncoder.encode(
                         it,
                         StandardCharsets.UTF_8.name()
@@ -129,6 +145,18 @@ object FluxTransferSessionStore {
                 )
             }
 
+            val modifiedRaw = fields["modified"]
+            val lastModified = if (
+                modifiedRaw == null || modifiedRaw == "-"
+            ) {
+                null
+            } else {
+                URLDecoder.decode(
+                    modifiedRaw,
+                    StandardCharsets.UTF_8.name()
+                )
+            }
+
             val total = fields["total"]
                 ?.toLongOrNull()
                 ?: return null
@@ -175,7 +203,8 @@ object FluxTransferSessionStore {
                 etag = etag,
                 totalBytes = total,
                 stageFileName = stage,
-                coverage = FluxCoverage.normalize(coverage)
+                coverage = FluxCoverage.normalize(coverage),
+                lastModified = lastModified
             )
 
         } catch (e: Exception) {

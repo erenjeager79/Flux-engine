@@ -125,9 +125,15 @@ class MainActivity : Activity() {
     @Volatile
     private var activeSessionEtag: String? = null
 
+    // Round 10: companion validator for no-strong-ETag
+    // servers (Last-Modified), persisted in the session.
+    @Volatile
+    private var activeSessionLastModified: String? = null
+
     @Volatile
     private var activeSessionTotal = -1L
 
+    @Volatile
     private var lastCheckpointBytes = 0L
 
     private val sessionExecutor =
@@ -139,6 +145,31 @@ class MainActivity : Activity() {
 
     private fun sessionDir(): java.io.File =
         java.io.File(noBackupFilesDir, "transfer-session")
+
+    // Round 10 evidence journal (SS5b): every session
+    // lifecycle decision is recorded on-device so a
+    // future "killed without trace" report can be read
+    // back from Diagnostics instead of guessed.
+    private fun journal(event: String, detail: String = "") {
+
+        try {
+
+            FluxLifecycleJournal.append(
+                sessionDir(), event, detail
+            )
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun journalHost(url: String): String {
+
+        return try {
+            Uri.parse(url).host ?: "?"
+        } catch (_: Exception) {
+            "?"
+        }
+    }
 
     /**
      * P15 SS04 / F6.3: the capability-driven storage
@@ -173,7 +204,9 @@ class MainActivity : Activity() {
         url: String,
         etag: String?,
         total: Long,
-        coverage: List<FluxCoverageInterval>
+        coverage: List<FluxCoverageInterval>,
+        lastModified: String? = null,
+        source: String = "checkpoint"
     ) {
 
         val dir = sessionDir()
@@ -191,8 +224,24 @@ class MainActivity : Activity() {
                         stageFileName =
                             FluxTransferSessionStore
                                 .STAGE_FILE_NAME,
-                        coverage = coverage
+                        coverage = coverage,
+                        lastModified = lastModified
                     )
+                )
+
+                journal(
+                    "SESSION_SAVE",
+                    "source=$source " +
+                    "host=${journalHost(url)} " +
+                    "total=$total " +
+                    "covered=${coverage.sumOf { it.length }} " +
+                    "etag=" + when {
+                        etag == null -> "none"
+                        etag.startsWith("W/") -> "weak"
+                        else -> "strong"
+                    } +
+                    " modified=" +
+                        if (lastModified != null) "yes" else "no"
                 )
 
             } catch (_: Exception) {
@@ -216,7 +265,13 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
 
             null
-        } ?: return
+        }
+
+        if (session == null) {
+
+            journal("SESSION_LOAD", "result=miss")
+            return
+        }
 
         val stage = java.io.File(
             java.io.File(
@@ -226,7 +281,16 @@ class MainActivity : Activity() {
             session.stageFileName
         )
 
-        if (!stage.isFile || stage.length() == 0L) return
+        if (!stage.isFile || stage.length() == 0L) {
+
+            journal(
+                "SESSION_LOAD",
+                "result=stage_missing " +
+                "stageBytes=" +
+                    if (stage.isFile) stage.length() else -1L
+            )
+            return
+        }
 
         pendingResume = session
 
@@ -239,6 +303,17 @@ class MainActivity : Activity() {
 
             0
         }
+
+        journal(
+            "SESSION_LOAD",
+            "result=offer pct=$pct " +
+            "total=${session.totalBytes} " +
+            "covered=${session.coveredBytes} " +
+            "etag=" +
+                if (session.etag == null) "none" else "present" +
+            " modified=" +
+                if (session.lastModified != null) "yes" else "no"
+        )
 
         status.text =
             "Paused download found ($pct%) — " +
@@ -501,6 +576,12 @@ class MainActivity : Activity() {
     private fun reattachToRunning(task: FluxEngine) {
 
         engine = task
+
+        journal(
+            "RELAUNCH",
+            "mode=reattach paused=${task.isPaused()} " +
+            "downloaded=${task.downloaded.get()}"
+        )
 
         val now = SystemClock.elapsedRealtime()
 
@@ -945,8 +1026,26 @@ class MainActivity : Activity() {
 
         diagnosticsButton.setOnClickListener {
 
+            val tail = try {
+
+                FluxLifecycleJournal.tail(sessionDir(), 30)
+
+            } catch (_: Exception) {
+
+                emptyList()
+            }
+
             diagnostics.text =
-                FluxTaskRegistry.controller.diagnosticsText()
+                FluxTaskRegistry.controller.diagnosticsText() +
+                if (tail.isEmpty()) {
+
+                    ""
+
+                } else {
+
+                    "\n\nLifecycle journal:\n" +
+                        tail.joinToString("\n")
+                }
         }
 
         // P16 hosting step: open the Compose downloads
@@ -1144,7 +1243,9 @@ class MainActivity : Activity() {
                         immediateUrl,
                         activeSessionEtag,
                         immediateTotal,
-                        current.snapshotCoverage()
+                        current.snapshotCoverage(),
+                        activeSessionLastModified,
+                        "pause_immediate"
                     )
                 }
 
@@ -1162,6 +1263,7 @@ class MainActivity : Activity() {
                     val url = activeSessionUrl
                     val etag = activeSessionEtag
                     val total = activeSessionTotal
+                    val modified = activeSessionLastModified
 
                     if (url != null && total > 0L) {
 
@@ -1169,7 +1271,9 @@ class MainActivity : Activity() {
                             url,
                             etag,
                             total,
-                            current.snapshotCoverage()
+                            current.snapshotCoverage(),
+                            modified,
+                            "pause_settle"
                         )
                     }
 
@@ -1492,7 +1596,9 @@ class MainActivity : Activity() {
                         url,
                         etag,
                         total,
-                        coverage
+                        coverage,
+                        activeSessionLastModified,
+                        "monitor"
                     )
                 }
             }
@@ -1591,6 +1697,8 @@ class MainActivity : Activity() {
 
             pendingResume = null
 
+            journal("SESSION_CLEAR", "reason=fresh_start")
+
             try {
                 FluxTransferSessionStore.clear(sessionDir())
             } catch (_: Exception) {
@@ -1602,6 +1710,13 @@ class MainActivity : Activity() {
                 client = transferClient,
                 learnedWorkers = learned
             )
+        )
+
+        journal(
+            "TRANSFER_START",
+            "mode=" + if (resume != null) "resume" else "fresh" +
+            " host=${url.host} " +
+            "covered=${resume?.coveredBytes ?: 0L}"
         )
 
         val selectedProtocol =
@@ -1657,6 +1772,7 @@ class MainActivity : Activity() {
         userRequestedDiscard = false
         activeSessionUrl = null
         activeSessionEtag = null
+        activeSessionLastModified = null
         activeSessionTotal = -1L
         peakSpeed = 0.0
         sampleGeneration = 0
@@ -1689,6 +1805,54 @@ class MainActivity : Activity() {
 
         handler.removeCallbacks(monitor)
         handler.postDelayed(monitor, 500)
+
+        // Round 10: checkpoints must not die with the
+        // Activity. The UI monitor above stops when this
+        // activity is destroyed (recents/background), so
+        // a transfer-thread loop keeps the durable session
+        // current until the transfer ends. Snapshots are
+        // conservative (in-flight bytes discounted), the
+        // same property the pause-immediate save relies on.
+        val transferEnded =
+            java.util.concurrent.atomic.AtomicBoolean(false)
+
+        Thread {
+
+            while (!transferEnded.get()) {
+
+                try {
+                    Thread.sleep(2000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+
+                if (transferEnded.get()) break
+
+                val cpUrl = activeSessionUrl
+                val cpTotal = activeSessionTotal
+
+                if (cpUrl != null && cpTotal > 0L &&
+                    !task.isCancelled()
+                ) {
+
+                    saveSessionSnapshot(
+                        cpUrl,
+                        activeSessionEtag,
+                        cpTotal,
+                        activeSessionLastModified,
+                        task.snapshotCoverage(),
+                        "bg_checkpoint"
+                    )
+
+                    lastCheckpointBytes =
+                        task.downloaded.get()
+                }
+            }
+
+        }.apply {
+            name = "flux-checkpointer"
+            isDaemon = true
+        }.start()
 
         Thread {
 
@@ -1944,7 +2108,9 @@ class MainActivity : Activity() {
                             ResumeState(
                                 coverage = session.coverage,
                                 etag = session.etag,
-                                totalBytes = session.totalBytes
+                                totalBytes = session.totalBytes,
+                                lastModified =
+                                    session.lastModified
                             )
                         }
                     ) { response, expected ->
@@ -2036,6 +2202,8 @@ class MainActivity : Activity() {
                     activeSessionUrl = sessionUrl
                     activeSessionEtag =
                         response.header("ETag")
+                    activeSessionLastModified =
+                        response.header("Last-Modified")
                     activeSessionTotal = expected
 
                     if (resume == null && expected >= 0L) {
@@ -2044,7 +2212,9 @@ class MainActivity : Activity() {
                             sessionUrl,
                             activeSessionEtag,
                             expected,
-                            emptyList()
+                            emptyList(),
+                            activeSessionLastModified,
+                            "initial"
                         )
                     }
 
@@ -2093,6 +2263,11 @@ class MainActivity : Activity() {
                     }
 
                 } catch (e: ResumeMismatchException) {
+
+                    journal(
+                        "RESUME_MISMATCH",
+                        e.message ?: e.javaClass.simpleName
+                    )
 
                     // F4.11: identity drift on resume — the
                     // outer catch/finally cleans up the
@@ -2539,6 +2714,8 @@ class MainActivity : Activity() {
 
             } finally {
 
+                transferEnded.set(true)
+
                 runCatching {
                     stageRandom?.close()
                 }
@@ -2557,6 +2734,19 @@ class MainActivity : Activity() {
 
                 if (discardStage) {
 
+                    journal(
+                        "SESSION_DISCARD",
+                        "reason=" + when {
+                            completedSuccessfully ->
+                                "success"
+                            userRequestedDiscard ->
+                                "user_cancel"
+                            pendingRestartUrl != null ->
+                                "mismatch_restart"
+                            else -> "discard"
+                        }
+                    )
+
                     runCatching {
                         stage?.delete()
                     }
@@ -2566,6 +2756,14 @@ class MainActivity : Activity() {
                             sessionDir()
                         )
                     }
+
+                } else {
+
+                    journal(
+                        "SESSION_PRESERVE",
+                        "completed=$completedSuccessfully " +
+                        "cancelled=${task.isCancelled()}"
+                    )
                 }
 
                 runOnUiThread {

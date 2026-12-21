@@ -147,4 +147,57 @@ class FluxTransferSessionStoreTest {
 
         assertNull(FluxTransferSessionStore.load(dir))
     }
+    @Test
+    fun lastModifiedRoundTripAndLegacyCompat() {
+
+        val dir = tempDir()
+
+        // New field round-trips.
+        val session = sample().copy(
+            lastModified = "Wed, 21 Oct 2026 07:28:00 GMT"
+        )
+
+        FluxTransferSessionStore.save(dir, session)
+        val loaded = FluxTransferSessionStore.load(dir)
+
+        assertNotNull(loaded)
+        assertEquals(
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            loaded!!.lastModified
+        )
+
+        // Legacy v1 record (no modified line) still loads.
+        val legacyDir = tempDir()
+        File(
+            legacyDir,
+            FluxTransferSessionStore.FILE_NAME
+        ).writeText(
+            buildString {
+                appendLine("flux-transfer-session-v1")
+                appendLine(
+                    "url=" + java.net.URLEncoder.encode(
+                        session.url,
+                        "UTF-8"
+                    )
+                )
+                appendLine("etag=-")
+                appendLine("total=${session.totalBytes}")
+                appendLine(
+                    "stage=${session.stageFileName}"
+                )
+                appendLine("coverage=")
+            }
+        )
+
+        val legacy =
+            FluxTransferSessionStore.load(legacyDir)
+
+        assertNotNull(legacy)
+        assertNullCompat(legacy!!.lastModified)
+    }
+
+    private fun assertNullCompat(value: Any?) {
+
+        org.junit.Assert.assertNull(value)
+    }
 }

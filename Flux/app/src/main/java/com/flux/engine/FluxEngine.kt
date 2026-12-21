@@ -116,7 +116,15 @@ private class PausedSignal : Exception("Paused")
 data class ResumeState(
     val coverage: List<FluxCoverageInterval>,
     val etag: String?,
-    val totalBytes: Long
+    val totalBytes: Long,
+
+    // Round 10: companion validator for servers that send
+    // no strong ETag (common for 20-50 GB files). Resume
+    // identity then rests on exact weak-ETag match and/or
+    // Last-Modified match + total size + honored range,
+    // and is restricted to a sequential prefix (single
+    // stream). Parallel resume still requires strong ETag.
+    val lastModified: String? = null
 )
 
 /**
@@ -1420,15 +1428,19 @@ class FluxEngine(
         resume: ResumeState
     ): FluxResult {
 
-        val expectedEtag = resume.etag
-            ?: throw ResumeMismatchException(
-                "No persisted validator"
-            )
+        val weakEtag = resume.etag
+        val strongEtag = weakEtag?.takeIf {
+            STRONG_ETAG.matches(it)
+        }
+        val lastModified = resume.lastModified
 
-        if (!STRONG_ETAG.matches(expectedEtag)) {
+        if (strongEtag == null &&
+            weakEtag == null &&
+            lastModified == null
+        ) {
 
             throw ResumeMismatchException(
-                "Persisted validator is not strong"
+                "No persisted validator"
             )
         }
 
@@ -1449,6 +1461,25 @@ class FluxEngine(
 
                 throw ResumeMismatchException(
                     "Persisted coverage exceeds size"
+                )
+            }
+        }
+
+        if (strongEtag == null) {
+
+            // Round 10: without a strong validator only a
+            // sequential prefix may continue (single-stream
+            // semantics). Gaps would require parallel range
+            // assembly whose identity cannot be proven.
+            val isPrefix = covered.isEmpty() ||
+                (covered.size == 1 &&
+                    covered[0].start == 0L)
+
+            if (!isPrefix) {
+
+                throw ResumeMismatchException(
+                    "Validator-free resume requires " +
+                    "sequential prefix"
                 )
             }
         }
@@ -1489,10 +1520,38 @@ class FluxEngine(
 
                 size = range.third
 
-                if (response.header("ETag") != expectedEtag) {
+                val responseEtag =
+                    response.header("ETag")
+
+                if (strongEtag != null) {
+
+                    if (responseEtag != strongEtag) {
+
+                        throw ResumeMismatchException(
+                            "Resource validator changed"
+                        )
+                    }
+
+                } else if (weakEtag != null) {
+
+                    if (responseEtag != weakEtag) {
+
+                        throw ResumeMismatchException(
+                            "Resource validator changed"
+                        )
+                    }
+                }
+
+                val responseModified =
+                    response.header("Last-Modified")
+
+                if (lastModified != null &&
+                    responseModified != null &&
+                    responseModified != lastModified
+                ) {
 
                     throw ResumeMismatchException(
-                        "Resource validator changed"
+                        "Resource timestamp changed"
                     )
                 }
 
@@ -1527,7 +1586,10 @@ class FluxEngine(
         downloaded.set(coveredBytes)
         metrics.progress(coveredBytes, size)
 
-        val singleMode = requestedWorkers == 1 ||
+        // Round 10: validator-free resume is single-stream
+        // only (sequential prefix continuation).
+        val singleMode = strongEtag == null ||
+            requestedWorkers == 1 ||
             (
                 requestedWorkers == 0 &&
                     learnedWorkers == 1
@@ -1538,7 +1600,9 @@ class FluxEngine(
             return singleResume(
                 resolved,
                 open,
-                expectedEtag,
+                strongEtag,
+                weakEtag,
+                lastModified,
                 size,
                 coveredBytes,
                 destination
@@ -1563,7 +1627,9 @@ class FluxEngine(
                 resolved,
                 0L,
                 size,
-                expectedEtag,
+                // Non-null: singleMode==false implies a
+                // strong validator (see singleMode above).
+                strongEtag!!,
                 destination,
                 maxWorkers,
                 maxWorkers,
@@ -1619,7 +1685,9 @@ class FluxEngine(
     private fun singleResume(
         request: Request,
         open: (Response, Long) -> FileChannel,
-        etag: String,
+        strongEtag: String?,
+        weakEtag: String?,
+        lastModified: String?,
         size: Long,
         offset: Long,
         probeChannel: FileChannel
@@ -1650,10 +1718,22 @@ class FluxEngine(
             )
         }
 
-        val rangeRequest = request.newBuilder()
+        val rangeBuilder = request.newBuilder()
             .header("Range", "bytes=$offset-")
-            .header("If-Range", etag)
-            .build()
+
+        // If-Range requires a strong-comparison validator:
+        // strong ETag preferred, Last-Modified fallback.
+        // Weak ETags are never sent (servers must ignore
+        // them for If-Range); identity is still checked
+        // against the response below.
+        val ifRangeValue = strongEtag ?: lastModified
+
+        if (ifRangeValue != null) {
+
+            rangeBuilder.header("If-Range", ifRangeValue)
+        }
+
+        val rangeRequest = rangeBuilder.build()
 
         return execute(rangeRequest) { response ->
 
@@ -1672,10 +1752,37 @@ class FluxEngine(
 
             negotiatedProtocol = response.protocol.name
 
-            if (response.header("ETag") != etag) {
+            val responseEtag = response.header("ETag")
+
+            if (strongEtag != null) {
+
+                if (responseEtag != strongEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+
+            } else if (weakEtag != null) {
+
+                if (responseEtag != weakEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+            }
+
+            val responseModified =
+                response.header("Last-Modified")
+
+            if (lastModified != null &&
+                responseModified != null &&
+                responseModified != lastModified
+            ) {
 
                 throw ResumeMismatchException(
-                    "Resource validator changed"
+                    "Resource timestamp changed"
                 )
             }
 
