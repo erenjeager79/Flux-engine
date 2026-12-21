@@ -154,6 +154,12 @@ class MainActivity : Activity() {
     // checkpoint snapshot persists it.
     private var activeSessionDestinationUri: String? = null
 
+    // Round 12: journal the direct-destination probe
+    // outcome once per process (owner device evidence:
+    // a stage-mode run at 04:38 after a direct-mode
+    // refusal at 03:59 needed a visible explanation).
+    private var directProbeJournaled = false
+
     @Volatile
     private var lastCheckpointBytes = 0L
 
@@ -213,6 +219,16 @@ class MainActivity : Activity() {
         // real provider; any doubt keeps PRIVATE_STAGE.
         // Result is cached process-wide.
         val direct = FluxDirectDestination.isCapable(this)
+
+        if (!directProbeJournaled) {
+
+            directProbeJournaled = true
+
+            journal(
+                "DIRECT_PROBE",
+                "capable=$direct"
+            )
+        }
 
         return FluxStoragePlanner.choose(
 
@@ -2537,30 +2553,31 @@ class MainActivity : Activity() {
 
                         val strategy = storageStrategy()
 
+                        // Round 12 device-evidence fix:
+                        // strategy-aware gate (direct =
+                        // 1x, stage = 2x). The previous
+                        // call charged full export bytes
+                        // even for direct mode and refused
+                        // a 26.5 GB file with 51.9 GB free.
                         val required =
-                            FluxStorageSpaceModel
-                                .additionalRequired(
-                                    strategy,
-                                    remaining,
-                                    expected,
-                                    reserve
-                                )
+                            FluxSpaceGate.requiredBytes(
+                                strategy,
+                                remaining,
+                                expected,
+                                reserve
+                            )
 
                         val decision =
-                            FluxSpacePolicy.assess(
+                            FluxSpaceGate.decide(
 
-                                availableBytes =
-                                    available
-                                        .takeIf { it > 0L },
+                                strategy,
 
-                                remainingStageBytes =
-                                    remaining,
+                                available
+                                    .takeIf { it > 0L },
 
-                                additionalExportBytes =
-                                    expected,
-
-                                safetyMarginBytes =
-                                    reserve
+                                remaining,
+                                expected,
+                                reserve
                             )
 
                         // SS09 UNKNOWN (usableSpace reports

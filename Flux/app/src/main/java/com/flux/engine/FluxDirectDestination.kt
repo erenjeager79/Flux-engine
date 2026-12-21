@@ -47,7 +47,26 @@ object FluxDirectDestination {
 
             cached?.let { return it }
 
-            val result = probe(context.applicationContext)
+            var result = probe(context.applicationContext)
+
+            if (!result) {
+
+                // Round 12 device evidence: one process
+                // probed capable, a later process fell
+                // back to stage with no visible reason.
+                // MediaStore can transiently refuse
+                // (busy provider during other I/O);
+                // retry once after a short pause before
+                // accepting the negative. A persistent
+                // negative still selects PRIVATE_STAGE.
+                try {
+                    Thread.sleep(250L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+
+                result = probe(context.applicationContext)
+            }
 
             cached = result
 

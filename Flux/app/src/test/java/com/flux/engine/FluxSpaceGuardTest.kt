@@ -17,6 +17,89 @@ class FluxSpaceGuardTest {
 
     private val margin = 16L * 1024L * 1024L
 
+    // Round 12 device evidence (owner screenshot 03:59):
+    // 26_500_110_163-byte file, 51.9 GB free, DIRECT mode
+    // refused because the gate charged export bytes the
+    // direct strategy never needs. FluxSpaceGate is the
+    // single strategy-aware derivation both numbers use.
+
+    @Test
+    fun directSufficientWithOneTimesSpace() {
+
+        val expected = 26_500_110_163L
+        val available = 51_900_000_000L
+
+        assertEquals(
+            FluxSpaceDecision.SUFFICIENT,
+            FluxSpaceGate.decide(
+                FluxStorageStrategy
+                    .DIRECT_PENDING_DESTINATION,
+                available,
+                expected,
+                expected,
+                margin
+            )
+        )
+
+        assertEquals(
+            expected + margin,
+            FluxSpaceGate.requiredBytes(
+                FluxStorageStrategy
+                    .DIRECT_PENDING_DESTINATION,
+                expected,
+                expected,
+                margin
+            )
+        )
+    }
+
+    @Test
+    fun directInsufficientBelowOneTimes() {
+
+        val expected = 26_500_110_163L
+
+        assertEquals(
+            FluxSpaceDecision.INSUFFICIENT,
+            FluxSpaceGate.decide(
+                FluxStorageStrategy
+                    .DIRECT_PENDING_DESTINATION,
+                20_000_000_000L,
+                expected,
+                expected,
+                margin
+            )
+        )
+    }
+
+    @Test
+    fun privateStageStillNeedsDoubleSpace() {
+
+        // Same numbers as the screenshot, stage strategy:
+        // 26.5 GB file + 26.5 GB export + margin > 51.9 GB.
+        val expected = 26_500_110_163L
+
+        assertEquals(
+            FluxSpaceDecision.INSUFFICIENT,
+            FluxSpaceGate.decide(
+                FluxStorageStrategy.PRIVATE_STAGE,
+                51_900_000_000L,
+                expected,
+                expected,
+                margin
+            )
+        )
+
+        assertEquals(
+            2L * expected + margin,
+            FluxSpaceGate.requiredBytes(
+                FluxStorageStrategy.PRIVATE_STAGE,
+                expected,
+                expected,
+                margin
+            )
+        )
+    }
+
     private fun assessLikeGuard(
 
         available: Long,
