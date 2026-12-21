@@ -1446,17 +1446,7 @@ class FluxScheduler(
                     // completion benefit repays startup cost
                     // (P04 SS08). Predicted rate is bounded:
                     // linear scaling capped at +50%.
-                    // Round 12 (owner: learning ramp too
-                    // slow vs 16-connection rivals): trial
-                    // step is +2 workers instead of +1.
-                    // Every protection is unchanged —
-                    // stable windows, benefit gate, and
-                    // rollback to trialWorkers when the
-                    // trial window fails to beat baseline
-                    // (legacy 6% rule / V2 trial policy).
-                    val step = minOf(2, maximum - target)
-
-                    val candidate = target + step
+                    val candidate = target + 1
 
                     val predictedRate = smoothed * minOf(
                         candidate.toDouble() /
@@ -1480,7 +1470,7 @@ class FluxScheduler(
 
                         trialWorkers = target
 
-                        target += step
+                        target++
 
                         peak = maxOf(peak, target)
 
