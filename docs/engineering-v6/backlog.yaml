@@ -588,7 +588,7 @@ tasks:
     deliverable: "matrix with evidence links; gaps explicit"
     evidence: [CI]
     gate: [N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F8.4
     phase: 8
