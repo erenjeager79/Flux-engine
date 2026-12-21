@@ -82,7 +82,7 @@ class FluxSpeedLimitAuthority(
         if (rateBytesPerSecond == null) {
             0.0
         } else {
-            burstCapacityBytes.toDouble()
+            this.burstCapacityBytes.toDouble()
         }
 
     private var lastRefillNs: Long = nanoTime()
