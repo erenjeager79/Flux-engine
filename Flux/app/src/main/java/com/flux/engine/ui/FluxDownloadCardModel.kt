@@ -42,7 +42,11 @@ data class FluxDownloadCardModel(
 
     val canRetry: Boolean,
 
-    val canOpen: Boolean
+    val canOpen: Boolean,
+
+    /** Owner round 7: delete the published file from
+     *  Downloads/Flux. Only Done/history cards grant it. */
+    val canDelete: Boolean = false
 
 )
 
@@ -186,6 +190,13 @@ object FluxCardLabels {
             current >= 0.0
         ) {
             return "${formatRate(current)}/s"
+        }
+
+        if (model.stateLabel == "Completed") {
+
+            // Owner round 7 cosmetic: a finished transfer
+            // has no speed; "Calculating speed" was a lie.
+            return "Size checked"
         }
 
         val average = model.averageBytesPerSecond

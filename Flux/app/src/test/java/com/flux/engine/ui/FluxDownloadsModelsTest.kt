@@ -112,6 +112,8 @@ class FluxDownloadsModelsTest {
         assertEquals(2048L, models[0].totalBytes)
         assertFalse(models[0].canCancel)
         assertFalse(models[0].canOpen)
+        // Owner round 7: Done cards grant delete-from-storage.
+        assertTrue(models[0].canDelete)
     }
 
     @Test

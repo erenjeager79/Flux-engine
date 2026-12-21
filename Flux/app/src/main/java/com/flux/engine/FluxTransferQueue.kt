@@ -1,5 +1,9 @@
 package com.flux.engine
 
+import android.content.ContentUris
+import android.content.Context
+import android.os.Environment
+import android.provider.MediaStore
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.net.URLDecoder
@@ -237,8 +241,28 @@ object FluxDownloadHistoryStore {
     @Synchronized
     fun append(dir: File, entry: FluxHistoryEntry) {
 
-        val entries = (load(dir) + entry)
-            .takeLast(MAX_ENTRIES)
+        writeAll(
+            dir,
+            (load(dir) + entry).takeLast(MAX_ENTRIES)
+        )
+    }
+
+    /**
+     * Removes exactly one matching entry (full-record
+     * equality). No-op when absent. Used by the
+     * delete-from-storage action after the published
+     * file has been removed from Downloads/Flux.
+     */
+    @Synchronized
+    fun remove(dir: File, entry: FluxHistoryEntry) {
+
+        writeAll(dir, load(dir).filter { it != entry })
+    }
+
+    private fun writeAll(
+        dir: File,
+        entries: List<FluxHistoryEntry>
+    ) {
 
         val text = buildString {
 
@@ -275,5 +299,159 @@ object FluxDownloadHistoryStore {
             file(dir).delete()
         } catch (_: Exception) {
         }
+    }
+}
+
+/**
+ * Shared queue-drain trigger (owner round 7: paste in the
+ * Compose list enqueued but never started, because the
+ * drain/start orchestration lived only in MainActivity).
+ * The legacy activity registers a drain callback while
+ * alive; the Compose activity requests a drain after
+ * enqueueing and falls back to launching MainActivity
+ * (whose onCreate drains) when no legacy instance is
+ * alive. Token-checked so a destroyed instance can never
+ * unregister a newer instance's handler. The callback
+ * itself re-checks all guards (engine live / resume
+ * offer blocking), so a request is always safe.
+ */
+object FluxQueueDrainBus {
+
+    class Token internal constructor()
+
+    @Volatile
+    private var handler: (() -> Unit)? = null
+
+    @Volatile
+    private var handlerToken: Token? = null
+
+    @Synchronized
+    fun register(handler: () -> Unit): Token {
+
+        val token = Token()
+        this.handler = handler
+        handlerToken = token
+        return token
+    }
+
+    @Synchronized
+    fun unregister(token: Token?) {
+
+        if (token != null && token === handlerToken) {
+
+            handler = null
+            handlerToken = null
+        }
+    }
+
+    /** True when a live legacy instance accepted the request. */
+    fun requestDrain(): Boolean {
+
+        val current = handler ?: return false
+        current()
+        return true
+    }
+}
+
+/**
+ * Delete-from-storage for published files (owner round
+ * 7 request). Removes MediaStore rows in Downloads/Flux
+ * whose DISPLAY_NAME exactly matches a history entry we
+ * published. Scoped to our own folder by RELATIVE_PATH
+ * when the column is available; never deletes by partial
+ * name. Returns the number of rows deleted (0 is a
+ * legitimate outcome — file already gone).
+ */
+object FluxStoredFileDeleter {
+
+    private val expectedRelativePath =
+        Environment.DIRECTORY_DOWNLOADS + "/Flux/"
+
+    fun deleteFromStorage(
+        context: Context,
+        displayName: String
+    ): Int {
+
+        if (displayName.isBlank()) return 0
+
+        val uris = mutableListOf<android.net.Uri>()
+
+        try {
+
+            context.contentResolver.query(
+
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+
+                arrayOf(
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.RELATIVE_PATH
+                ),
+
+                "${MediaStore.MediaColumns.DISPLAY_NAME}=?",
+
+                arrayOf(displayName),
+
+                null
+
+            )?.use { cursor ->
+
+                val idIndex = cursor.getColumnIndex(
+                    MediaStore.MediaColumns._ID
+                )
+                val relIndex = cursor.getColumnIndex(
+                    MediaStore.MediaColumns.RELATIVE_PATH
+                )
+
+                while (cursor.moveToNext()) {
+
+                    // Folder scope: only files we published
+                    // into Downloads/Flux are eligible.
+                    if (relIndex >= 0) {
+
+                        val rel = cursor.getString(relIndex)
+
+                        if (rel != null &&
+                            !rel.endsWith(expectedRelativePath)
+                        ) {
+                            continue
+                        }
+                    }
+
+                    if (idIndex < 0) continue
+
+                    uris.add(
+                        ContentUris.withAppendedId(
+                            MediaStore.Downloads
+                                .EXTERNAL_CONTENT_URI,
+                            cursor.getLong(idIndex)
+                        )
+                    )
+                }
+            }
+
+        } catch (_: Exception) {
+
+            return 0
+        }
+
+        var deleted = 0
+
+        for (uri in uris) {
+
+            try {
+
+                if (context.contentResolver.delete(
+                        uri, null, null
+                    ) > 0
+                ) {
+                    deleted++
+                }
+
+            } catch (_: Exception) {
+            }
+        }
+
+        return deleted
     }
 }

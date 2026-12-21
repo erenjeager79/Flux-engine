@@ -108,6 +108,11 @@ class MainActivity : Activity() {
     // are only the in-process mirrors).
     private var pendingResume: FluxTransferSession? = null
 
+    // Owner round 7: while alive, this instance accepts
+    // queue-drain requests from the Compose downloads
+    // activity (FluxQueueDrainBus). Token-checked unregister.
+    private var drainBusToken: FluxQueueDrainBus.Token? = null
+
     // F4.11 round 3: set ONLY by the explicit Cancel
     // button. Download-thread cleanup discards the stage
     // + session only on this flag (or success/mismatch) —
@@ -365,16 +370,68 @@ class MainActivity : Activity() {
 
         for (entry in entries.asReversed().take(20)) {
 
+            // Owner round 7: Done rows carry a DELETE
+            // action (delete published file + history
+            // entry), mirroring the Compose list button.
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
             val label = TextView(this).apply {
 
                 text = "Done: ${entry.displayName} • " +
                     mb(entry.bytes.toDouble())
                 textSize = 14f
                 setTextColor(Color.parseColor("#97A5BC"))
-                setPadding(0, dp(6), 0, dp(6))
+                setPadding(0, dp(6), dp(8), dp(6))
             }
 
-            historyContainer.addView(label)
+            val delete = Button(this).apply {
+
+                text = "DELETE"
+                textSize = 12f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#713344"))
+            }
+
+            delete.setOnClickListener {
+
+                val deleted = FluxStoredFileDeleter
+                    .deleteFromStorage(this, entry.displayName)
+
+                try {
+
+                    FluxDownloadHistoryStore.remove(
+                        sessionDir(), entry
+                    )
+
+                } catch (_: Exception) {
+                }
+
+                refreshHistoryUi()
+
+                Toast.makeText(
+                    this,
+                    if (deleted > 0) {
+
+                        "Deleted from storage"
+
+                    } else {
+
+                        "Removed history entry (file not found)"
+                    },
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            row.addView(
+                label,
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            row.addView(delete, -2, dp(38))
+
+            historyContainer.addView(row)
         }
     }
 
@@ -1154,6 +1211,12 @@ class MainActivity : Activity() {
         )
         refreshQueueUi()
         refreshHistoryUi()
+
+        // Owner round 7: accept queue-drain requests from
+        // the Compose downloads activity while alive.
+        drainBusToken = FluxQueueDrainBus.register {
+            drainQueue()
+        }
 
         // F4.11 round 3 relaunch logic: if the process
         // survived (e.g. recents-clear kept it cached), a
@@ -2478,6 +2541,9 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+
+        FluxQueueDrainBus.unregister(drainBusToken)
+        drainBusToken = null
 
         handler.removeCallbacks(monitor)
 

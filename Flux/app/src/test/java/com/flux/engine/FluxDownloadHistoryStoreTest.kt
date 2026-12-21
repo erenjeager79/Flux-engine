@@ -82,6 +82,39 @@ class FluxDownloadHistoryStoreTest {
     }
 
     @Test
+    fun removeDeletesOnlyMatchingEntry() {
+
+        val dir = tempDir()
+        val keep = entry(1)
+        val drop = entry(2)
+
+        FluxDownloadHistoryStore.append(dir, keep)
+        FluxDownloadHistoryStore.append(dir, drop)
+
+        FluxDownloadHistoryStore.remove(dir, drop)
+
+        assertEquals(
+            listOf(keep),
+            FluxDownloadHistoryStore.load(dir)
+        )
+    }
+
+    @Test
+    fun removeMissingEntryIsNoOp() {
+
+        val dir = tempDir()
+        val keep = entry(1)
+
+        FluxDownloadHistoryStore.append(dir, keep)
+        FluxDownloadHistoryStore.remove(dir, entry(99))
+
+        assertEquals(
+            listOf(keep),
+            FluxDownloadHistoryStore.load(dir)
+        )
+    }
+
+    @Test
     fun missingFileLoadsEmptyAndClearWorks() {
 
         val dir = tempDir()

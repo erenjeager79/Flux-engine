@@ -19,10 +19,12 @@ import com.flux.engine.FluxQueuedItem
  * LazyColumn item identity stable while polling.
  *
  * Honest flags v1: queued cards can only be Cancelled
- * (= removed from the persisted queue); Done cards expose
- * no actions yet (history stores no content URI, so Open
- * would be a lie); Retry/Open on the active card stay
- * false per the controller snapshot.
+ * (= removed from the persisted queue); Done cards grant
+ * canDelete (owner round 7: delete the published file
+ * from Downloads/Flux plus its history entry) but no
+ * Open (history stores no content URI, so Open would be
+ * a lie); Retry/Open on the active card stay false per
+ * the controller snapshot.
  */
 object FluxDownloadsModels {
 
@@ -88,7 +90,8 @@ object FluxDownloadsModels {
                     canResume = false,
                     canCancel = false,
                     canRetry = false,
-                    canOpen = false
+                    canOpen = false,
+                    canDelete = true
                 )
             )
         }

@@ -1,6 +1,8 @@
 package com.flux.engine
 
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -143,6 +145,21 @@ class FluxDownloadsActivity : ComponentActivity() {
             FluxTransferQueueStore.save(dir, queued)
         } catch (_: Exception) {
         }
+
+        // Owner round 7 fix: enqueue must also START the
+        // head item when idle. The legacy activity owns
+        // drain orchestration — ask it via the drain bus;
+        // if no legacy instance is alive, launch it (its
+        // onCreate drains). When a transfer is active the
+        // item simply waits for the legacy finally-drain.
+        if (FluxTaskRegistry.controller.active == null &&
+            !FluxQueueDrainBus.requestDrain()
+        ) {
+
+            startActivity(
+                Intent(this, MainActivity::class.java)
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -161,6 +178,8 @@ class FluxDownloadsActivity : ComponentActivity() {
                     onResume = { id -> onActiveAction(id) { it.resume() } },
 
                     onCancel = { id -> onCancelAction(id) },
+
+                    onDelete = { id -> onDeleteAction(id) },
 
                     onEnqueue = { urls -> enqueue(urls) }
                 )
@@ -181,6 +200,50 @@ class FluxDownloadsActivity : ComponentActivity() {
         if (snapshot.id != id) return
 
         controller.active?.let(action)
+    }
+
+    /**
+     * Delete-from-storage (owner round 7): remove the
+     * published file from Downloads/Flux, then drop its
+     * history entry. A missing file (0 rows) still drops
+     * the stale history entry.
+     */
+    private fun onDeleteAction(id: String) {
+
+        val dir = storeDir()
+
+        val entry = try {
+
+            FluxDownloadHistoryStore.load(dir)
+                .firstOrNull {
+                    FluxDownloadsModels.doneId(it) == id
+                }
+
+        } catch (_: Exception) {
+
+            null
+        } ?: return
+
+        val deleted = FluxStoredFileDeleter
+            .deleteFromStorage(this, entry.displayName)
+
+        try {
+            FluxDownloadHistoryStore.remove(dir, entry)
+        } catch (_: Exception) {
+        }
+
+        Toast.makeText(
+            this,
+            if (deleted > 0) {
+
+                "Deleted ${entry.displayName} from storage"
+
+            } else {
+
+                "Removed history entry (file not found)"
+            },
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun onCancelAction(id: String) {
@@ -208,6 +271,8 @@ class FluxDownloadsActivity : ComponentActivity() {
         onResume: (String) -> Unit,
 
         onCancel: (String) -> Unit,
+
+        onDelete: (String) -> Unit,
 
         onEnqueue: (List<String>) -> Unit
 
@@ -283,6 +348,8 @@ class FluxDownloadsActivity : ComponentActivity() {
                 onResume = onResume,
 
                 onCancel = onCancel,
+
+                onDelete = onDelete,
 
                 onRetry = {},
 

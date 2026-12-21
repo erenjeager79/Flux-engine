@@ -40,7 +40,9 @@ fun FluxDownloadCard(
 
     onRetry: () -> Unit,
 
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+
+    onDelete: () -> Unit = {}
 
 ) {
 
@@ -90,7 +92,17 @@ fun FluxDownloadCard(
                 model.totalBytes
             )
 
-            if (progress != null) {
+            if (model.stateLabel == "Queued") {
+
+                // Owner round 7 cosmetic: a waiting item
+                // is not progressing — an empty track, not
+                // an animated indeterminate bar.
+                LinearProgressIndicator(
+                    progress = { 0f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+            } else if (progress != null) {
 
                 LinearProgressIndicator(
                     progress = { progress },
@@ -204,6 +216,15 @@ fun FluxDownloadCard(
                     TextButton(onClick = onCancel) {
 
                         Text("Cancel")
+
+                    }
+                }
+
+                if (model.canDelete) {
+
+                    TextButton(onClick = onDelete) {
+
+                        Text("Delete from storage")
 
                     }
                 }
