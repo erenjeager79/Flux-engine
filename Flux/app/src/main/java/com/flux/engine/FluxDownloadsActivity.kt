@@ -122,7 +122,7 @@ class FluxDownloadsActivity : ComponentActivity() {
 
         val queued = try {
 
-            FluxTransferQueueStore.load(dir)
+            FluxTransferQueueStore.load(dir).toMutableList()
 
         } catch (_: Exception) {
 
