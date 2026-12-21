@@ -14,7 +14,6 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
-import android.webkit.URLUtil
 import android.widget.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -273,9 +272,11 @@ class MainActivity : Activity() {
 
     private fun queueDisplayName(url: String): String {
 
-        val guessed = URLUtil.guessFileName(url, null, null)
-        return guessed?.takeIf { it.isNotBlank() }
-            ?: url.substringAfterLast('/').ifBlank { url }
+        // Owner round 9: same resolver as publication, so
+        // the queue row names the file it will become.
+        return FluxFileNameResolver.resolve(
+            null, url, url, null
+        )
     }
 
     /** Rebuilds the waiting-queue rows (+ active row). */
@@ -1621,8 +1622,8 @@ class MainActivity : Activity() {
             startForegroundService(
                 FluxTransferService.startIntent(
                     this,
-                    URLUtil.guessFileName(
-                        url.toString(), null, null
+                    FluxFileNameResolver.resolve(
+                        null, url.toString(), url.toString(), null
                     )
                 )
             )
@@ -1771,10 +1772,16 @@ class MainActivity : Activity() {
                     ?.substringBefore(';')
                     ?: "application/octet-stream"
 
+                // Owner round 9: proper server/URL name
+                // (Content-Disposition, query, final path)
+                // with MIME-corrected extension — endpoint
+                // URLs no longer publish as "dl.bin" for
+                // known media types.
                 name = FluxSafeName.sanitize(
-                    URLUtil.guessFileName(
-                        response.request.url.toString(),
+                    FluxFileNameResolver.resolve(
                         response.header("Content-Disposition"),
+                        response.request.url.toString(),
+                        url.toString(),
                         mime
                     )
                 )
