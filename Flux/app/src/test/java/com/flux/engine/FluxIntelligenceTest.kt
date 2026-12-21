@@ -138,6 +138,26 @@ class FluxIntelligenceTest {
     }
 
     @Test
+    fun autoCeilingClampsLearnedWorkers() {
+
+        // Round 12 (F5.3 wiring): the persisted settings
+        // ceiling bounds Auto selection even when a
+        // 16-worker profile has the best measured score.
+        val result = FluxPolicy.choose(
+            listOf(
+                FluxProfile(
+                    1, 16, 20_000_000.0, 12, 0, 0.0
+                )
+            ),
+            0,
+            0,
+            8
+        )
+
+        assertEquals(8, result.workers)
+    }
+
+    @Test
     fun manualWorkersAreRespected() {
 
         val result = FluxPolicy.choose(

@@ -162,7 +162,8 @@ class FluxLearning(
         host: String,
         network: String,
         requestedTransport: Int,
-        requestedWorkers: Int
+        requestedWorkers: Int,
+        maximumAutoWorkers: Int = 16
     ): FluxDecision {
 
         val profiles = mutableListOf<FluxProfile>()
@@ -193,7 +194,8 @@ class FluxLearning(
         return FluxPolicy.choose(
             profiles,
             requestedTransport,
-            requestedWorkers
+            requestedWorkers,
+            maximumAutoWorkers
         )
     }
 

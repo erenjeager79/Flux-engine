@@ -16,6 +16,10 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.widget.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -159,6 +163,13 @@ class MainActivity : Activity() {
     // a stage-mode run at 04:38 after a direct-mode
     // refusal at 03:59 needed a visible explanation).
     private var directProbeJournaled = false
+
+    // Round 12 (F5.3 wiring): persisted Auto ceiling
+    // (FluxSettings.maximumAutoWorkers, default 16),
+    // read once at startup. The settings model existed
+    // but nothing in the decision path ever read it.
+    @Volatile
+    private var cachedMaximumAutoWorkers = 16
 
     @Volatile
     private var lastCheckpointBytes = 0L
@@ -318,6 +329,112 @@ class MainActivity : Activity() {
      * physically exist; identity is fully revalidated by
      * the engine before staged bytes are trusted.
      */
+    // Round 12 (F5.5): single intake for Paste & Download
+    // and ACTION_SEND shares. Explicit user action only;
+    // HTTPS validation + duplicate policy live in
+    // FluxPasteParser (SS10). Idle: first link starts
+    // now, rest queue FIFO. Busy: all queue FIFO.
+    private fun ingestLinks(text: String) {
+
+        // Phase 9: batch links — one URL per line,
+        // HTTPS-only, duplicates skipped (existing
+        // queue/active URLs count as existing).
+        val existing = HashSet<String>().apply {
+
+            addAll(queueItems.map { it.url })
+
+            activeSessionUrl?.let { add(it) }
+        }
+
+        val parsed = FluxPasteParser.parse(
+            text, existing
+        )
+
+        if (parsed.valid.isEmpty()) {
+
+            status.text = if (parsed.invalid.isNotEmpty()) {
+
+                "Invalid HTTPS URL"
+
+            } else {
+
+                "Clipboard is empty"
+            }
+
+        } else {
+
+            val hash = expectedHashInput
+                .text.toString().trim()
+
+            input.setText(parsed.valid.first())
+
+            if (engine == null && queueItems.isEmpty()) {
+
+                // Idle: first link starts now, the
+                // rest wait FIFO behind it.
+                val rest = parsed.valid.drop(1)
+
+                queueItems.addAll(
+                    rest.map {
+                        FluxQueuedItem(it, hash)
+                    }
+                )
+                persistQueue()
+                refreshQueueUi()
+
+                download(parsed.valid.first())
+
+            } else {
+
+                // Busy (or an offer blocks the slot):
+                // everything waits in FIFO order.
+                queueItems.addAll(
+                    parsed.valid.map {
+                        FluxQueuedItem(it, hash)
+                    }
+                )
+                persistQueue()
+                refreshQueueUi()
+
+                status.text = "Queued " +
+                    parsed.valid.size +
+                    " download(s) — " +
+                    queueItems.size + " waiting"
+            }
+        }
+    }
+
+    // Round 12 (F5.5 shared links): ACTION_SEND text is
+    // fed through the same intake as Paste & Download.
+    // EXTRA_TEXT only; no uri/grenade schemes, no
+    // auto-open of anything the parser rejects.
+    private fun handleShareIntent(intent: Intent?) {
+
+        if (intent?.action != Intent.ACTION_SEND) return
+
+        val text = intent.getStringExtra(
+            Intent.EXTRA_TEXT
+        ) ?: return
+
+        if (text.isBlank()) return
+
+        journal(
+            "SHARE_INTENT",
+            "chars=" + text.length
+        )
+
+        ingestLinks(text)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+
+        super.onNewIntent(intent)
+
+        setIntent(intent)
+
+        handleShareIntent(intent)
+    }
+
     private fun offerResumeIfAvailable() {
 
         val session = try {
@@ -916,6 +1033,27 @@ class MainActivity : Activity() {
         scroll.addView(root)
         setContentView(scroll)
 
+        // Round 12 (F5.3 wiring): one-shot settings read.
+        // No settings UI exists yet, so the persisted
+        // value cannot change under us; any failure
+        // (no DataStore file yet, IO error) keeps the
+        // default ceiling of 16. Live re-reads land
+        // with the settings screen.
+        CoroutineScope(Dispatchers.IO).launch {
+
+            try {
+
+                cachedMaximumAutoWorkers =
+                    FluxSettingsStore
+                        .create(applicationContext)
+                        .settings
+                        .first()
+                        .maximumAutoWorkers
+
+            } catch (_: Exception) {
+            }
+        }
+
         fun label(
             value: String,
             size: Float,
@@ -1334,72 +1472,7 @@ class MainActivity : Activity() {
                     .coerceToText(this)
                     .toString()
 
-                // Phase 9: batch paste — one URL per line,
-                // HTTPS-only, duplicates skipped (existing
-                // queue/active URLs count as existing).
-                val existing = HashSet<String>().apply {
-
-                    addAll(queueItems.map { it.url })
-
-                    activeSessionUrl?.let { add(it) }
-                }
-
-                val parsed = FluxPasteParser.parse(
-                    text, existing
-                )
-
-                if (parsed.valid.isEmpty()) {
-
-                    status.text = if (parsed.invalid.isNotEmpty()) {
-
-                        "Invalid HTTPS URL"
-
-                    } else {
-
-                        "Clipboard is empty"
-                    }
-
-                } else {
-
-                    val hash = expectedHashInput
-                        .text.toString().trim()
-
-                    input.setText(parsed.valid.first())
-
-                    if (engine == null && queueItems.isEmpty()) {
-
-                        // Idle: first link starts now, the
-                        // rest wait FIFO behind it.
-                        val rest = parsed.valid.drop(1)
-
-                        queueItems.addAll(
-                            rest.map {
-                                FluxQueuedItem(it, hash)
-                            }
-                        )
-                        persistQueue()
-                        refreshQueueUi()
-
-                        download(parsed.valid.first())
-
-                    } else {
-
-                        // Busy (or an offer blocks the slot):
-                        // everything waits in FIFO order.
-                        queueItems.addAll(
-                            parsed.valid.map {
-                                FluxQueuedItem(it, hash)
-                            }
-                        )
-                        persistQueue()
-                        refreshQueueUi()
-
-                        status.text = "Queued " +
-                            parsed.valid.size +
-                            " download(s) — " +
-                            queueItems.size + " waiting"
-                    }
-                }
+                ingestLinks(text)
             }
         }
 
@@ -1601,6 +1674,9 @@ class MainActivity : Activity() {
                 drainQueue()
             }
         }
+
+        // Round 12 (F5.5): cold-start share delivery.
+        handleShareIntent(intent)
     }
 
     private val monitor = object : Runnable {
@@ -1896,7 +1972,8 @@ class MainActivity : Activity() {
             url.host,
             networkType,
             requestedTransport,
-            selected
+            selected,
+            cachedMaximumAutoWorkers
         )
 
         val transportMode = decision.transport

@@ -56,7 +56,12 @@ object FluxPolicy {
     fun choose(
         profiles: List<FluxProfile>,
         requestedTransport: Int,
-        requestedWorkers: Int
+        requestedWorkers: Int,
+        // Round 12 (F5.3 wiring): persisted settings
+        // ceiling for Auto selection (SS11 ceiling
+        // semantics). Default preserves every existing
+        // call site and test.
+        maximumAutoWorkers: Int = 16
     ): FluxDecision {
 
         val allowed = profiles.filter {
@@ -98,7 +103,10 @@ object FluxPolicy {
                     // profile. Aligned with the settings
                     // ceiling default (maximumAutoWorkers
                     // = 16).
-                    selected.workers.coerceIn(1, 16)
+                    selected.workers.coerceIn(
+                        1,
+                        maximumAutoWorkers.coerceIn(1, 16)
+                    )
                 } else {
                     requestedWorkers
                 },

@@ -27,6 +27,16 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
 
+            <!-- F5.5 (P16 SS10): shared text intake.
+                 ACTION_SEND text/plain only; content is
+                 validated as HTTPS URLs by FluxPasteParser
+                 before anything is enqueued or started. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:name="android.mimeType" android:mimeType="text/plain"/>
+            </intent-filter>
+
         </activity>
 
         <!-- P16 hosting step: Compose downloads list,
