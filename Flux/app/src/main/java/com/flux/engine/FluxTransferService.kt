@@ -164,7 +164,7 @@ class FluxTransferService : Service() {
                     )
                 ) {
 
-                    notify(
+                    notificationManager()?.notify(
                         NOTIFICATION_ID,
                         buildNotification(rendered)
                     )
