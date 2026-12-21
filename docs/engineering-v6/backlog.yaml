@@ -240,7 +240,7 @@ tasks:
     deliverable: "strictly bounded pool (no allocate-on-exhaustion), partial/zero-progress write handling, no use-after-release"
     evidence: [CI, L2]
     gate: [N-14, N-01]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.2
     phase: 3
@@ -250,7 +250,7 @@ tasks:
     deliverable: "activation planner + controlled tests A..J (delayed prefix, malformed Content-Range, ETag mismatch, prefix failure, cancel-after-headers, 200, 429/503, storage init failure, tiny remainder, randomized ordering)"
     evidence: [CI, L2]
     gate: [N-01, N-02, N-07]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.3
     phase: 3
@@ -260,7 +260,7 @@ tasks:
     deliverable: "BOOT/DISCOVER/SETTLE/CRUISE/PRESSURE/RECOVER/FINISH; trial records with deadlines; obsoleted-trial invalidation; one concurrency authority; passive-watchdog protection preserved"
     evidence: [CI, L1, L2]
     gate: [N-06, N-07, N-08, N-13]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.4
     phase: 3
@@ -270,7 +270,7 @@ tasks:
     deliverable: "BodyRate-based range sizing with fairness bound; allocator property tests; request-count and tail metrics recorded"
     evidence: [CI, L1, L2]
     gate: [N-02, N-20]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.5
     phase: 3
@@ -280,7 +280,7 @@ tasks:
     deliverable: "planner decisions logged vs existing split policy; single-helper integration with reservation-safe boundary; discard-vs-useful accounting"
     evidence: [CI, L1, L2]
     gate: [N-02, N-01]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.6
     phase: 3
@@ -290,7 +290,7 @@ tasks:
     deliverable: "write-latency/queue signals throttle new assignments without corrupting accounting"
     evidence: [CI, L2]
     gate: [N-01, N-13]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.7
     phase: 3
@@ -300,7 +300,7 @@ tasks:
     deliverable: "regret table vs fixed 1/2/4/8/16 and previous AUTO; explicit decisions retained or reverted with evidence"
     evidence: [CI, L1, L2]
     gate: [N-18]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.8
     phase: 3
