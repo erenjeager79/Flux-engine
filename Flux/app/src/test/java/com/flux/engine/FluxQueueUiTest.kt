@@ -207,6 +207,12 @@ class FluxQueueUiTest {
 
             remove!!.performClick()
 
+            // Robolectric posts dialog show() to the
+            // looper; idle so the dialog (and its buttons)
+            // are fully shown before clicking through.
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
             // Round 11: DELETE now asks first (1DM-style
             // confirmation). Confirm via the dialog's
             // positive button before asserting removal.
