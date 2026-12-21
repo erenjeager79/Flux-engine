@@ -524,7 +524,7 @@ tasks:
     deliverable: "capability-proven direct write only; publication journal preserved; measured peak storage and completion"
     evidence: [CI, L2, L3]
     gate: [N-01, N-03]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F6.4
     phase: 6
