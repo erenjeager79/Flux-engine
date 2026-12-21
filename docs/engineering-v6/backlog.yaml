@@ -504,7 +504,7 @@ tasks:
     deliverable: "blocking transport contract + shared conformance suite; no scheduler/storage rewrite"
     evidence: [CI, L2]
     gate: [N-10, N-19]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F6.2
     phase: 6
@@ -514,7 +514,7 @@ tasks:
     deliverable: "isolated experiment; conformance suite result; APK size/startup/throughput comparison; explicit accept/reject report"
     evidence: [CI, L2, L3]
     gate: [N-09, N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F6.3
     phase: 6
