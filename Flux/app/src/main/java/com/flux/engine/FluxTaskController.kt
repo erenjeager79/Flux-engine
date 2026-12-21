@@ -1,5 +1,6 @@
 package com.flux.engine
 
+import com.flux.engine.ui.FluxCardSnapshot
 import okhttp3.OkHttpClient
 
 /**
@@ -126,6 +127,48 @@ class FluxTaskController(
 
     @Synchronized
     fun registryActiveCount(): Int = registry.activeCount()
+
+    /**
+     * F5.2 (P16 SS06): authoritative UI snapshot bound to
+     * the live execution. Fields the engine does not yet
+     * publish (total bytes, rates) stay null and render
+     * honestly as indeterminate. Pause is not offered
+     * until the Room pause protocol is wired to the UI —
+     * no fake controls (P16 SS08).
+     */
+    @Synchronized
+    fun cardSnapshot(
+        displayName: String?
+    ): FluxCardSnapshot? {
+
+        val task = active ?: return null
+        val token = activeToken ?: return null
+
+        val state = when {
+
+            task.isCancelled() -> "CANCELLED"
+            task.mode.contains("Checking") -> "RESOLVING"
+            task.mode == "Connecting" -> "CONNECTING"
+            else -> "DOWNLOADING"
+        }
+
+        return FluxCardSnapshot(
+            id = token.taskId.value,
+            state = state,
+            displayName = displayName,
+            downloadedBytes = task.downloaded.get(),
+            totalBytes = null,
+            currentBytesPerSecond = null,
+            averageBytesPerSecond = null,
+            stableBytesPerSecond = null,
+            activeWorkers = task.activeWorkers.get(),
+            canPause = false,
+            canResume = false,
+            canCancel = true,
+            canRetry = false,
+            canOpen = false
+        )
+    }
 
     @Synchronized
     fun diagnosticsText(): String {
