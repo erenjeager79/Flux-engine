@@ -1,5 +1,6 @@
 package com.flux.engine
 
+import android.content.DialogInterface
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -15,12 +16,14 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
 import java.io.File
 
 /**
  * Phase 9 queue UI (Robolectric): a persisted queue
  * survives relaunch — the head item auto-starts, waiting
- * items are listed with REMOVE, removing drops exactly
+ * items are listed with DELETE, removing (after the
+ * Round-11 confirmation dialog) drops exactly
  * that item, and completed-history rows render on
  * relaunch (owner round 6: background-completed files
  * previously left no in-app trace).
@@ -72,6 +75,25 @@ class FluxQueueUiTest {
         }
 
         return null
+    }
+
+    private fun findButtons(
+        root: View,
+        text: String,
+        out: MutableList<Button> = mutableListOf()
+    ): MutableList<Button> {
+
+        if (root is Button && root.text.toString() == text) {
+            out.add(root)
+        }
+
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findButtons(root.getChildAt(i), text, out)
+            }
+        }
+
+        return out
     }
 
     private fun hasTextContaining(root: View, needle: String): Boolean {
@@ -140,8 +162,8 @@ class FluxQueueUiTest {
             )
 
             assertNotNull(
-                "REMOVE button expected for waiting item",
-                findButton(root, "REMOVE")
+                "DELETE button expected for waiting item",
+                findButton(root, "DELETE")
             )
 
         } finally {
@@ -172,12 +194,32 @@ class FluxQueueUiTest {
             org.robolectric.shadows.ShadowLooper
                 .idleMainLooper()
 
-            val remove = findButton(
-                activity.window.decorView, "REMOVE"
+            // Waiting rows come after the active row, so
+            // the waiting item's DELETE is the last match.
+            val removals = findButtons(
+                activity.window.decorView, "DELETE"
             )
-            assertNotNull("REMOVE button expected", remove)
+            assertTrue(
+                "DELETE button expected",
+                removals.isNotEmpty()
+            )
+            val remove = removals.last()
 
             remove!!.performClick()
+
+            // Round 11: DELETE now asks first (1DM-style
+            // confirmation). Confirm via the dialog's
+            // positive button before asserting removal.
+            val dialog = ShadowAlertDialog
+                .getLatestAlertDialog()
+            assertNotNull(
+                "delete confirmation dialog expected",
+                dialog
+            )
+
+            dialog!!.getButton(
+                DialogInterface.BUTTON_POSITIVE
+            ).performClick()
 
             // Assert the confirmation status NOW: the
             // handler sets it synchronously, but idling
@@ -197,7 +239,7 @@ class FluxQueueUiTest {
                 .load(storeDir())
 
             assertTrue(
-                "queue store must be empty after REMOVE, " +
+                "queue store must be empty after DELETE, " +
                     "but was: $persisted",
                 persisted.isEmpty()
             )
