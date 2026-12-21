@@ -226,6 +226,13 @@ class FluxQueueUiTest {
 
             remove!!.performClick()
 
+            // Evidence from CI 50867919493: without this
+            // idle the dialog button click is inert under
+            // Robolectric (store unchanged, handler never
+            // ran). Idle so show() attaches the dialog.
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
             // Round 11: DELETE now asks first (1DM-style
             // confirmation). Confirm via the dialog's
             // positive button before asserting removal.
