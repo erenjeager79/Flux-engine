@@ -420,7 +420,7 @@ jobs:
 
           python3 scripts/check_test_reports.py \
             Flux/app/build/test-results/testDebugUnitTest \
-            --minimum 485
+            --minimum 491
 
       - name: Assemble Android APK
         run: |

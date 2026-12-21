@@ -2214,6 +2214,78 @@ class MainActivity : Activity() {
             var output: FileOutputStream? = null
             var name = "Flux-download.bin"
 
+            // Round 12 (.bin recurrence): magic-byte
+            // sniffing helpers. Header-only naming stays
+            // ".bin" on application/octet-stream hosts;
+            // the payload's own first bytes decide.
+            fun extensionOf(value: String): String? {
+
+                val dot = value.lastIndexOf('.')
+
+                return if (dot > 0) {
+                    value.substring(dot + 1).lowercase()
+                } else {
+                    null
+                }
+            }
+
+            fun peekPrefix(
+                response: Response
+            ): ByteArray? {
+
+                return try {
+                    response.peekBody(512).bytes()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            fun readHead(
+                input: java.io.InputStream
+            ): ByteArray {
+
+                val buffer = ByteArray(512)
+                var offset = 0
+
+                while (offset < buffer.size) {
+
+                    val count = input.read(
+                        buffer, offset, buffer.size - offset
+                    )
+
+                    if (count <= 0) break
+
+                    offset += count
+                }
+
+                return if (offset == buffer.size) {
+                    buffer
+                } else {
+                    buffer.copyOf(offset)
+                }
+            }
+
+            fun sniffCorrectedName(
+                current: String,
+                prefix: ByteArray?
+            ): Pair<String, String>? {
+
+                if (prefix == null ||
+                    prefix.isEmpty()
+                ) {
+                    return null
+                }
+
+                val corrected =
+                    FluxContentSniffer.correctedName(
+                        current, prefix
+                    ) ?: return null
+
+                return FluxSafeName.sanitize(
+                    corrected.first
+                ) to corrected.second.mimeType
+            }
+
             fun discardPending() {
 
                 try {
@@ -2294,7 +2366,7 @@ class MainActivity : Activity() {
                         ?.substringBefore(';')
                         ?: "application/octet-stream"
 
-                    val provisional = FluxSafeName.sanitize(
+                    var provisional = FluxSafeName.sanitize(
                         FluxFileNameResolver.resolve(
                             response.header(
                                 "Content-Disposition"
@@ -2305,6 +2377,31 @@ class MainActivity : Activity() {
                         )
                     )
 
+                    var provisionalMime = mime
+
+                    // Round 12 (.bin recurrence): headers
+                    // alone publish a generic name on
+                    // octet-stream hosts — sniff instead.
+                    val provisionalExt =
+                        extensionOf(provisional)
+
+                    if (provisionalExt == null ||
+                        provisionalExt == "bin"
+                    ) {
+
+                        val corrected =
+                            sniffCorrectedName(
+                                provisional,
+                                peekPrefix(response)
+                            )
+
+                        if (corrected != null) {
+
+                            provisional = corrected.first
+                            provisionalMime = corrected.second
+                        }
+                    }
+
                     val values = ContentValues().apply {
 
                         put(
@@ -2314,7 +2411,7 @@ class MainActivity : Activity() {
 
                         put(
                             MediaStore.Downloads.MIME_TYPE,
-                            mime
+                            provisionalMime
                         )
 
                         put(
@@ -2438,6 +2535,28 @@ class MainActivity : Activity() {
                     )
                 )
 
+                var effectiveMime = mime
+
+                // Round 12 (.bin recurrence): header-only
+                // naming stays generic on octet-stream
+                // hosts; sniff the payload magic instead.
+                val resolvedExt = extensionOf(name)
+
+                if (resolvedExt == null ||
+                    resolvedExt == "bin"
+                ) {
+
+                    val corrected = sniffCorrectedName(
+                        name, peekPrefix(response)
+                    )
+
+                    if (corrected != null) {
+
+                        name = corrected.first
+                        effectiveMime = corrected.second
+                    }
+                }
+
                 val values = ContentValues().apply {
 
                     put(
@@ -2447,7 +2566,7 @@ class MainActivity : Activity() {
 
                     put(
                         MediaStore.Downloads.MIME_TYPE,
-                        mime
+                        effectiveMime
                     )
 
                     put(
@@ -2876,6 +2995,29 @@ class MainActivity : Activity() {
                         )
                     )
 
+                    var renameMime = mime
+
+                    // Round 12 (.bin recurrence): align
+                    // the pending row's name AND type
+                    // with the sniffed payload magic.
+                    val renameExt = extensionOf(name)
+
+                    if (renameExt == null ||
+                        renameExt == "bin"
+                    ) {
+
+                        val corrected =
+                            sniffCorrectedName(
+                                name, peekPrefix(metadata)
+                            )
+
+                        if (corrected != null) {
+
+                            name = corrected.first
+                            renameMime = corrected.second
+                        }
+                    }
+
                     try {
 
                         val rename = ContentValues().apply {
@@ -2883,6 +3025,12 @@ class MainActivity : Activity() {
                                 MediaStore.Downloads
                                     .DISPLAY_NAME,
                                 name
+                            )
+
+                            put(
+                                MediaStore.Downloads
+                                    .MIME_TYPE,
+                                renameMime
                             )
                         }
 
@@ -2923,6 +3071,76 @@ class MainActivity : Activity() {
                     }
 
                 } ?: name
+
+                // Round 12 (.bin recurrence): final safety
+                // net — sniff the actual stored bytes
+                // (stage head or pending-destination head)
+                // and rename BEFORE verification/publish
+                // if the name is still generic. Cosmetic
+                // only: any failure keeps the old name.
+                val storedExt = extensionOf(actualName)
+
+                if (storedExt == null ||
+                    storedExt == "bin"
+                ) {
+
+                    try {
+
+                        val head = if (directMode) {
+
+                            contentResolver
+                                .openInputStream(uri)
+                                ?.use { readHead(it) }
+
+                        } else {
+
+                            java.io.FileInputStream(
+                                stageFile
+                            ).use { readHead(it) }
+                        }
+
+                        val corrected = sniffCorrectedName(
+                            actualName, head
+                        )
+
+                        if (corrected != null) {
+
+                            val renameValues =
+                                ContentValues().apply {
+
+                                    put(
+                                        MediaStore.Downloads
+                                            .DISPLAY_NAME,
+                                        corrected.first
+                                    )
+
+                                    put(
+                                        MediaStore.Downloads
+                                            .MIME_TYPE,
+                                        corrected.second
+                                    )
+                                }
+
+                            if (contentResolver.update(
+                                    uri, renameValues,
+                                    null, null
+                                ) == 1
+                            ) {
+
+                                journal(
+                                    "NAME_SNIFF",
+                                    "from=" + actualName +
+                                        " to=" + corrected.first
+                                )
+
+                                actualName = corrected.first
+                                name = corrected.first
+                            }
+                        }
+
+                    } catch (_: Exception) {
+                    }
+                }
 
                 runOnUiThread {
 
