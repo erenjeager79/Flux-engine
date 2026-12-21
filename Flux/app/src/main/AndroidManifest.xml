@@ -8,6 +8,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 
+    <!-- F4.9 (P14 SS13): boot receiver only reconciles
+         persisted state; it never starts foreground work. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+
     <application
         android:label="FLUX Stability"
         android:allowBackup="false"
@@ -29,6 +33,18 @@
             android:name="com.flux.engine.FluxTransferService"
             android:exported="false"
             android:foregroundServiceType="dataSync"/>
+
+        <receiver
+            android:name="com.flux.engine.FluxBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+
+        </receiver>
 
     </application>
 
