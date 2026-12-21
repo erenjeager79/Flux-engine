@@ -300,6 +300,10 @@ class FluxScheduler(
 
     private val gate = Object()
 
+    // F4.11 durable pause/resume: range start retained for
+    // coverage snapshots (constructor param otherwise).
+    private val rangeStart: Long = start
+
     private val active =
         mutableMapOf<Int, FluxLease>()
 
@@ -980,6 +984,131 @@ class FluxScheduler(
                 additionalCostSeconds = 0.25
             )
         )
+    }
+
+    companion object {
+
+        // One in-flight engine buffer (128 KiB) per active
+        // lease, doubled for margin: coverage snapshots
+        // discount active leases by this much so reserved-
+        // but-unwritten bytes are never claimed as durable.
+        private const val RESERVE_SLACK_BYTES = 256L * 1024L
+    }
+
+    /**
+     * F4.11 durable pause/resume: conservative completed-
+     * coverage snapshot. Covered = [rangeStart, endExclusive)
+     * minus remaining work (active lease remainders, pending
+     * leases, uncreated tail). Active leases are discounted
+     * by a reserve slack: reserve() advances the cursor
+     * before the write lands, so up to one in-flight buffer
+     * per active lease may not be durable yet — the snapshot
+     * must never overclaim coverage. Completed leases are
+     * absent from `active` and count as fully covered.
+     */
+    fun coverageSnapshot(): List<FluxCoverageInterval> {
+
+        synchronized(gate) {
+
+            val remaining = mutableListOf<FluxCoverageInterval>()
+
+            for (lease in active.values) {
+
+                val from = maxOf(
+                    rangeStart,
+                    lease.cursor - RESERVE_SLACK_BYTES
+                )
+
+                if (from < lease.end) {
+
+                    remaining.add(
+                        FluxCoverageInterval(from, lease.end)
+                    )
+                }
+            }
+
+            for (lease in pending) {
+
+                if (lease.cursor < lease.end) {
+
+                    remaining.add(
+                        FluxCoverageInterval(
+                            lease.cursor,
+                            lease.end
+                        )
+                    )
+                }
+            }
+
+            if (cursor < endExclusive) {
+
+                remaining.add(
+                    FluxCoverageInterval(cursor, endExclusive)
+                )
+            }
+
+            val merged = FluxCoverage.normalize(remaining)
+            val covered = mutableListOf<FluxCoverageInterval>()
+            var current = rangeStart
+
+            for (interval in merged) {
+
+                if (interval.start > current) {
+
+                    covered.add(
+                        FluxCoverageInterval(
+                            current,
+                            minOf(interval.start, endExclusive)
+                        )
+                    )
+                }
+
+                current = maxOf(current, interval.endExclusive)
+
+                if (current >= endExclusive) break
+            }
+
+            if (current < endExclusive) {
+
+                covered.add(
+                    FluxCoverageInterval(current, endExclusive)
+                )
+            }
+
+            return covered.filter {
+                it.start < it.endExclusive
+            }
+        }
+    }
+
+    /**
+     * F4.11 durable pause/resume: replace the pending queue
+     * with exactly the missing intervals of a previous
+     * generation and move the creation cursor to the end.
+     * Workers then acquire only the gaps; covered ranges are
+     * never re-requested. Must be called before workers
+     * start (engine-owned lifecycle).
+     */
+    fun seedPendingGaps(gaps: List<FluxCoverageInterval>) {
+
+        synchronized(gate) {
+
+            pending.clear()
+
+            for (gap in gaps) {
+
+                pending.addLast(
+                    FluxLease(
+                        ++nextId,
+                        -1,
+                        gap.start,
+                        gap.endExclusive
+                    )
+                )
+            }
+
+            cursor = endExclusive
+        }
     }
 
     fun bounds(lease: FluxLease): Pair<Long, Long> {

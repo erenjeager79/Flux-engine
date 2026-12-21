@@ -88,6 +88,111 @@ class MainActivity : Activity() {
     private lateinit var cancel: Button
     private lateinit var pauseResume: Button
 
+    // F4.11 durable session state (survives process death
+    // via FluxTransferSessionStore on disk; these fields
+    // are only the in-process mirrors).
+    private var pendingResume: FluxTransferSession? = null
+
+    @Volatile
+    private var activeSessionUrl: String? = null
+
+    @Volatile
+    private var activeSessionEtag: String? = null
+
+    @Volatile
+    private var activeSessionTotal = -1L
+
+    private var lastCheckpointBytes = 0L
+
+    private val sessionExecutor =
+        java.util.concurrent.Executors
+            .newSingleThreadExecutor { runnable ->
+                Thread(runnable, "flux-session-writer")
+                    .apply { isDaemon = true }
+            }
+
+    private fun sessionDir(): java.io.File =
+        java.io.File(noBackupFilesDir, "transfer-session")
+
+    private fun saveSessionSnapshot(
+        url: String,
+        etag: String?,
+        total: Long,
+        coverage: List<FluxCoverageInterval>
+    ) {
+
+        val dir = sessionDir()
+
+        sessionExecutor.execute {
+
+            try {
+
+                FluxTransferSessionStore.save(
+                    dir,
+                    FluxTransferSession(
+                        url = url,
+                        etag = etag,
+                        totalBytes = total,
+                        stageFileName =
+                            FluxTransferSessionStore
+                                .STAGE_FILE_NAME,
+                        coverage = coverage
+                    )
+                )
+
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * F4.11: after process death (e.g. cleared from
+     * recents), offer the persisted session for resume
+     * instead of leaving no trace. The stage file must
+     * physically exist; identity is fully revalidated by
+     * the engine before staged bytes are trusted.
+     */
+    private fun offerResumeIfAvailable() {
+
+        val session = try {
+
+            FluxTransferSessionStore.load(sessionDir())
+
+        } catch (_: Exception) {
+
+            null
+        } ?: return
+
+        val stage = java.io.File(
+            java.io.File(
+                noBackupFilesDir,
+                "transfer-stage"
+            ),
+            session.stageFileName
+        )
+
+        if (!stage.isFile || stage.length() == 0L) return
+
+        pendingResume = session
+
+        val pct = if (session.totalBytes > 0L) {
+
+            (session.coveredBytes * 100L /
+                session.totalBytes).toInt()
+
+        } else {
+
+            0
+        }
+
+        status.text =
+            "Paused download found ($pct%) — " +
+                "tap Resume Download"
+
+        pauseResume.isEnabled = true
+        pauseResume.text = "Resume Download"
+    }
+
     private var started = 0L
     private var previousTime = 0L
     private var previousBytes = 0L
@@ -511,6 +616,19 @@ class MainActivity : Activity() {
 
         pauseResume.setOnClickListener {
 
+            // F4.11: idle + persisted session from a
+            // previous process lifetime -> durable resume.
+            val pending = pendingResume
+
+            if (engine == null && pending != null) {
+
+                pendingResume = null
+
+                download(pending.url, pending)
+
+                return@setOnClickListener
+            }
+
             val current = engine ?: return@setOnClickListener
 
             if (current.isPaused()) {
@@ -528,6 +646,33 @@ class MainActivity : Activity() {
                 pauseResume.text = "Resume Download"
 
                 status.text = "Paused"
+
+                // F4.11: persist a durable session once
+                // workers have parked at buffer boundaries
+                // (settle), so coverage is exact even if
+                // the process dies right after the tap.
+                Thread {
+
+                    try {
+                        Thread.sleep(400L)
+                    } catch (_: InterruptedException) {
+                    }
+
+                    val url = activeSessionUrl
+                    val etag = activeSessionEtag
+                    val total = activeSessionTotal
+
+                    if (url != null && total > 0L) {
+
+                        saveSessionSnapshot(
+                            url,
+                            etag,
+                            total,
+                            current.snapshotCoverage()
+                        )
+                    }
+
+                }.start()
             }
         }
 
@@ -549,6 +694,7 @@ class MainActivity : Activity() {
                 "Finalizing publication..."
             }
         }
+        offerResumeIfAvailable()
     }
 
     private val monitor = object : Runnable {
@@ -661,13 +807,55 @@ class MainActivity : Activity() {
             previousBytes = done
             previousTime = now
 
+            // F4.11 durable checkpoints: persist coverage
+            // after every >=4 MiB of newly committed bytes,
+            // so clearing the app from recents mid-download
+            // still leaves a resumable session behind.
+            if (task.total > 0L &&
+                done - lastCheckpointBytes >= 4L * 1024L * 1024L
+            ) {
+
+                lastCheckpointBytes = done
+
+                val url = activeSessionUrl
+                val etag = activeSessionEtag
+                val total = activeSessionTotal
+
+                if (url != null && total > 0L) {
+
+                    val coverage = task.snapshotCoverage()
+
+                    saveSessionSnapshot(
+                        url,
+                        etag,
+                        total,
+                        coverage
+                    )
+                }
+            }
+
             handler.postDelayed(this, 500)
         }
     }
 
-    private fun download(link: String) {
+    private fun download(
+        link: String,
+        resume: FluxTransferSession? = null
+    ) {
 
         if (engine != null) return
+
+        // F4.11: a fresh start supersedes any persisted
+        // session that was offered for resume.
+        if (resume == null) {
+
+            pendingResume = null
+
+            try {
+                FluxTransferSessionStore.clear(sessionDir())
+            } catch (_: Exception) {
+            }
+        }
 
         val url = link.toHttpUrlOrNull()
 
@@ -792,6 +980,10 @@ class MainActivity : Activity() {
 
         previousTime = started
         previousBytes = 0L
+        lastCheckpointBytes = 0L
+        activeSessionUrl = null
+        activeSessionEtag = null
+        activeSessionTotal = -1L
         peakSpeed = 0.0
         sampleGeneration = 0
 
@@ -823,7 +1015,7 @@ class MainActivity : Activity() {
 
             var stage: java.io.File? = null
 
-            var stageOutput: FileOutputStream? = null
+            var stageRandom: java.io.RandomAccessFile? = null
 
             var stageResponse: Response? = null
 
@@ -838,6 +1030,11 @@ class MainActivity : Activity() {
             // after publication succeeds (stage then obsolete).
             // Mid-transfer failures still clean up as before.
             var preserveStage = false
+
+            // F4.11: set when a durable resume fails
+            // identity validation; the thread relaunches a
+            // fresh download after cleanup (see thread end).
+            var pendingRestartUrl: String? = null
 
             var pending: Uri? = null
             var output: FileOutputStream? = null
@@ -1032,21 +1229,35 @@ class MainActivity : Activity() {
                     error("Cannot create staging directory")
                 }
 
+                // F4.11: stable stage name — the persisted
+                // session refers to this exact file across
+                // process death. Fresh downloads truncate
+                // it in open(); resumes preserve it.
                 val stageFile =
-                    java.io.File.createTempFile(
-                        "flux_${task.controller.generation}_",
-                        ".partial",
-                        stageDirectory
+                    java.io.File(
+                        stageDirectory,
+                        resume?.stageFileName
+                            ?: FluxTransferSessionStore
+                                .STAGE_FILE_NAME
                     )
 
                 stage = stageFile
 
-                val result = task.download(
-                    request,
-                    selected
-                ) { response, expected ->
+                val result = try {
 
-                    stageOutput?.close()
+                    task.download(
+                        request,
+                        selected,
+                        resume?.let { session ->
+                            ResumeState(
+                                coverage = session.coverage,
+                                etag = session.etag,
+                                totalBytes = session.totalBytes
+                            )
+                        }
+                    ) { response, expected ->
+
+                    stageRandom?.close()
 
                     if (expected > 0L) {
 
@@ -1071,10 +1282,45 @@ class MainActivity : Activity() {
 
                     stageSize = expected
 
-                    val stream =
-                        FileOutputStream(stageFile, false)
+                    // F4.11: remember session identity for
+                    // checkpoints; persist an initial
+                    // (empty-coverage) session right away so
+                    // even an instant process kill leaves a
+                    // resumable record behind.
+                    val sessionUrl =
+                        response.request.url.toString()
 
-                    stageOutput = stream
+                    activeSessionUrl = sessionUrl
+                    activeSessionEtag =
+                        response.header("ETag")
+                    activeSessionTotal = expected
+
+                    if (resume == null && expected >= 0L) {
+
+                        saveSessionSnapshot(
+                            sessionUrl,
+                            activeSessionEtag,
+                            expected,
+                            emptyList()
+                        )
+                    }
+
+                    val random =
+                        java.io.RandomAccessFile(
+                            stageFile, "rw"
+                        )
+
+                    // Fresh downloads truncate the stable
+                    // stage file; resumes preserve staged
+                    // bytes and rely on absolute positional
+                    // writes (append mode would force EOF
+                    // writes on Linux and corrupt resume).
+                    if (resume == null) {
+
+                        random.setLength(0L)
+                    }
+
+                    stageRandom = random
 
                     val host = response.request.url.host
 
@@ -1100,11 +1346,25 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    stream.channel
+                    random.channel
+                    }
+
+                } catch (e: ResumeMismatchException) {
+
+                    // F4.11: identity drift on resume — the
+                    // outer catch/finally cleans up the
+                    // stage + session, then the thread end
+                    // relaunches a fresh download.
+                    if (resume != null) {
+
+                        pendingRestartUrl = resume.url
+                    }
+
+                    throw e
                 }
 
-                stageOutput?.close()
-                stageOutput = null
+                stageRandom?.close()
+                stageRandom = null
 
                 val transferFinished =
                     SystemClock.elapsedRealtime()
@@ -1510,13 +1770,24 @@ class MainActivity : Activity() {
             } finally {
 
                 runCatching {
-                    stageOutput?.close()
+                    stageRandom?.close()
                 }
 
                 if (!preserveStage) {
 
                     runCatching {
                         stage?.delete()
+                    }
+
+                    // F4.11: stage discarded — its durable
+                    // session must not survive it. (Process
+                    // death skips this finally entirely,
+                    // which is exactly what preserves the
+                    // session for resume.)
+                    runCatching {
+                        FluxTransferSessionStore.clear(
+                            sessionDir()
+                        )
                     }
                 }
 
@@ -1540,6 +1811,22 @@ class MainActivity : Activity() {
                     verifying = false
                     cancel.isEnabled = false
                     pauseResume.isEnabled = false
+                }
+            }
+
+            // F4.11: resume identity drift — stage and
+            // session were cleaned up above; relaunch a
+            // fresh download of the same URL.
+            if (pendingRestartUrl != null) {
+
+                val url = pendingRestartUrl
+
+                runOnUiThread {
+
+                    status.text =
+                        "File changed on server — restarting"
+
+                    download(url)
                 }
             }
 

@@ -105,6 +105,29 @@ private class StorageWriteException(message: String) :
  */
 private class PausedSignal : Exception("Paused")
 
+/**
+ * F4.11 durable resume identity + coverage, persisted by
+ * the UI layer across process death (see
+ * FluxTransferSessionStore). [etag] must be the strong
+ * validator captured from the original response; coverage
+ * must lie within [0, totalBytes]. Both are revalidated
+ * against the server before any staged byte is trusted.
+ */
+data class ResumeState(
+    val coverage: List<FluxCoverageInterval>,
+    val etag: String?,
+    val totalBytes: Long
+)
+
+/**
+ * Resume identity/range validation failed (validator or
+ * size changed, range not honored). The caller discards
+ * staged bytes and restarts the download fresh — staged
+ * bytes are never silently reinterpreted.
+ */
+class ResumeMismatchException(message: String) :
+    IOException(message)
+
 class FluxEngine(
     private val client: OkHttpClient,
     private val learnedWorkers: Int = 4,
@@ -244,6 +267,11 @@ class FluxEngine(
     @Volatile
     private var pauseRequested = false
 
+    // F4.11: scheduler start offset (probe prefix length)
+    // for coverage snapshots; -1 until parallel() runs.
+    @Volatile
+    private var parallelStart = -1L
+
     fun pause() {
         synchronized(pauseGate) {
             pauseRequested = true
@@ -276,6 +304,51 @@ class FluxEngine(
     private fun throwIfPaused() {
         if (pauseRequested) {
             throw PausedSignal()
+        }
+    }
+
+    /**
+     * F4.11: durable coverage snapshot for session
+     * persistence. Conservative: never claims bytes that
+     * are merely reserved (see FluxScheduler
+     * .coverageSnapshot). Parallel coverage comes from the
+     * scheduler plus the completed probe prefix; before
+     * parallel starts (or in single-stream mode) coverage
+     * is the sequential downloaded prefix.
+     */
+    fun snapshotCoverage(): List<FluxCoverageInterval> {
+
+        val schedule = scheduler
+
+        if (schedule != null && parallelStart >= 0L) {
+
+            val parts = schedule.coverageSnapshot()
+                .toMutableList()
+
+            // Non-gated: the probe prefix was fully copied
+            // before parallel work started. Gated mode keeps
+            // the prefix in flight concurrently, so it is
+            // conservatively re-downloaded on resume.
+            if (!headerGatedActivation && parallelStart > 0L) {
+
+                parts.add(
+                    0,
+                    FluxCoverageInterval(0L, parallelStart)
+                )
+            }
+
+            return FluxCoverage.normalize(parts)
+        }
+
+        val done = downloaded.get()
+
+        return if (done > 0L) {
+
+            listOf(FluxCoverageInterval(0L, done))
+
+        } else {
+
+            emptyList()
         }
     }
 
@@ -972,7 +1045,11 @@ class FluxEngine(
         // below must then be skipped: downloaded lags size until
         // the prefix completes. download() re-checks coverage
         // after joining both phases, so safety is unchanged.
-        gatedPrefixPending: Boolean = false
+        gatedPrefixPending: Boolean = false,
+        // F4.11 durable resume: seed the scheduler with
+        // exactly the missing intervals of a previous
+        // generation. Null (default) = fresh start.
+        seedGaps: List<FluxCoverageInterval>? = null
     ): Int {
 
         val schedule = FluxScheduler(
@@ -988,6 +1065,12 @@ class FluxEngine(
         )
 
         scheduler = schedule
+
+        parallelStart = firstLength
+
+        if (seedGaps != null) {
+            schedule.seedPendingGaps(seedGaps)
+        }
 
         if (isCancelled()) {
             schedule.stop()
@@ -1287,9 +1370,365 @@ class FluxEngine(
         }
     }
 
+    /**
+     * F4.11: complement of normalized coverage within
+     * [0, total). Input must be sorted/merged (normalize
+     * first) and clamped to total by the caller.
+     */
+    private fun gapsOf(
+        covered: List<FluxCoverageInterval>,
+        total: Long
+    ): List<FluxCoverageInterval> {
+
+        val gaps = mutableListOf<FluxCoverageInterval>()
+        var current = 0L
+
+        for (interval in covered) {
+
+            if (interval.start > current) {
+
+                gaps.add(
+                    FluxCoverageInterval(current, interval.start)
+                )
+            }
+
+            current = maxOf(current, interval.endExclusive)
+
+            if (current >= total) break
+        }
+
+        if (current < total) {
+
+            gaps.add(FluxCoverageInterval(current, total))
+        }
+
+        return gaps
+    }
+
+    /**
+     * F4.11 durable resume (parallel + single-stream):
+     * revalidate identity (strong ETag + total size) with a
+     * probe, then transfer ONLY the missing intervals onto
+     * the existing stage channel. Any drift raises
+     * [ResumeMismatchException]; staged bytes are never
+     * silently reinterpreted as another resource.
+     */
+    private fun resumeDownload(
+        baseRequest: Request,
+        requestedWorkers: Int,
+        open: (Response, Long) -> FileChannel,
+        resume: ResumeState
+    ): FluxResult {
+
+        val expectedEtag = resume.etag
+            ?: throw ResumeMismatchException(
+                "No persisted validator"
+            )
+
+        if (!STRONG_ETAG.matches(expectedEtag)) {
+
+            throw ResumeMismatchException(
+                "Persisted validator is not strong"
+            )
+        }
+
+        val covered = try {
+
+            FluxCoverage.normalize(resume.coverage)
+
+        } catch (e: Exception) {
+
+            throw ResumeMismatchException(
+                "Invalid persisted coverage"
+            )
+        }
+
+        for (interval in covered) {
+
+            if (interval.endExclusive > resume.totalBytes) {
+
+                throw ResumeMismatchException(
+                    "Persisted coverage exceeds size"
+                )
+            }
+        }
+
+        mode = "Checking server capabilities"
+
+        val probe = baseRequest.newBuilder()
+            .header("Range", "bytes=0-${PROBE - 1}")
+            .build()
+
+        var size = -1L
+        var resolved = baseRequest
+        var channel: FileChannel? = null
+
+        withHttpRetry {
+
+            execute<FluxResult?>(probe) { response ->
+
+                if (response.code == 200) {
+
+                    throw ResumeMismatchException(
+                        "Server ignored resume range"
+                    )
+                }
+
+                if (response.code != 206) {
+                    httpError(response)
+                }
+
+                validateType(response)
+
+                negotiatedProtocol = response.protocol.name
+
+                val range = parseRange(response)
+                    ?: throw ResumeMismatchException(
+                        "Invalid resume probe"
+                    )
+
+                size = range.third
+
+                if (response.header("ETag") != expectedEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+
+                if (size != resume.totalBytes) {
+
+                    throw ResumeMismatchException(
+                        "Resource size changed"
+                    )
+                }
+
+                total = size
+
+                resolved = baseRequest.newBuilder()
+                    .url(response.request.url)
+                    .build()
+
+                // Open once for caller metadata capture;
+                // the probe body is discarded — covered
+                // bytes already exist in the stage file.
+                channel = open(response, size)
+
+                null
+            }
+        }
+
+        val destination = channel
+            ?: throw IOException("Resume channel missing")
+
+        val coveredBytes = covered.sumOf { it.length }
+        val gaps = gapsOf(covered, size)
+
+        downloaded.set(coveredBytes)
+        metrics.progress(coveredBytes, size)
+
+        val singleMode = requestedWorkers == 1 ||
+            (
+                requestedWorkers == 0 &&
+                    learnedWorkers == 1
+                )
+
+        if (singleMode) {
+
+            return singleResume(
+                resolved,
+                open,
+                expectedEtag,
+                size,
+                coveredBytes,
+                destination
+            )
+        }
+
+        val maxWorkers = if (requestedWorkers == 0) {
+
+            learnedWorkers.coerceIn(2, 8)
+
+        } else {
+
+            requestedWorkers.coerceIn(1, 16)
+        }
+
+        workerLimit = maxWorkers
+        mode = "Parallel: $maxWorkers workers (resuming)"
+
+        val usedWorkers = try {
+
+            parallel(
+                resolved,
+                0L,
+                size,
+                expectedEtag,
+                destination,
+                maxWorkers,
+                maxWorkers,
+                false,
+                seedGaps = gaps
+            )
+
+        } catch (e: RangeRejected) {
+
+            throw ResumeMismatchException(
+                "Range rejected on resume"
+            )
+        }
+
+        checkRunning()
+
+        if (downloaded.get() != size) {
+
+            throw IOException("Incomplete resume coverage")
+        }
+
+        if (destination.size() != size) {
+
+            throw IOException("Final storage mismatch")
+        }
+
+        destination.force(false)
+
+        checkRunning()
+
+        val dominant = dominantWorkers()
+
+        return FluxResult(
+            size,
+            usedWorkers,
+            "Parallel (resumed)",
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol,
+            metrics.probeCompleteMs(),
+            metrics.firstProductiveMs(),
+            metrics.eighthActiveMs()
+        )
+    }
+
+    /**
+     * F4.11 single-stream resume: continue the sequential
+     * prefix with Range + If-Range; any identity drift is a
+     * [ResumeMismatchException] for the caller's fresh
+     * restart. Full coverage returns immediately through
+     * the already-opened probe channel.
+     */
+    private fun singleResume(
+        request: Request,
+        open: (Response, Long) -> FileChannel,
+        etag: String,
+        size: Long,
+        offset: Long,
+        probeChannel: FileChannel
+    ): FluxResult {
+
+        val reason = "Single stream (resumed)"
+
+        if (offset >= size) {
+
+            if (probeChannel.size() != size) {
+
+                throw IOException("Stored size mismatch")
+            }
+
+            probeChannel.force(false)
+
+            checkRunning()
+
+            val dominant = dominantWorkers()
+
+            return FluxResult(
+                size,
+                1,
+                reason,
+                dominant.first,
+                dominant.second,
+                negotiatedProtocol
+            )
+        }
+
+        val rangeRequest = request.newBuilder()
+            .header("Range", "bytes=$offset-")
+            .header("If-Range", etag)
+            .build()
+
+        return execute(rangeRequest) { response ->
+
+            when (response.code) {
+
+                206 -> Unit
+
+                200, 412, 416 -> throw ResumeMismatchException(
+                    "Range not honored on resume"
+                )
+
+                else -> httpError(response)
+            }
+
+            validateType(response)
+
+            negotiatedProtocol = response.protocol.name
+
+            if (response.header("ETag") != etag) {
+
+                throw ResumeMismatchException(
+                    "Resource validator changed"
+                )
+            }
+
+            val range = parseRange(response)
+                ?: throw ResumeMismatchException(
+                    "Invalid resume range"
+                )
+
+            if (range.first != offset || range.third != size) {
+
+                throw ResumeMismatchException(
+                    "Unexpected resume range"
+                )
+            }
+
+            val channel = open(response, size)
+
+            copy(
+                response,
+                channel,
+                offset,
+                size - offset
+            )
+
+            if (channel.size() != size) {
+
+                throw IOException("Stored size mismatch")
+            }
+
+            channel.force(false)
+
+            checkRunning()
+
+            val dominant = dominantWorkers()
+
+            FluxResult(
+                size,
+                1,
+                reason,
+                dominant.first,
+                dominant.second,
+                negotiatedProtocol
+            )
+        }
+    }
+
     fun download(
         request: Request,
         requestedWorkers: Int,
+        // F4.11 durable resume state; null = fresh download.
+        // Kept before `open` so trailing-lambda call sites
+        // are unchanged.
+        resume: ResumeState? = null,
         open: (Response, Long) -> FileChannel
     ): FluxResult {
 
@@ -1306,6 +1745,19 @@ class FluxEngine(
             .removeHeader("If-Range")
             .header("Accept-Encoding", "identity")
             .build()
+
+        // F4.11 durable resume: identity is revalidated
+        // against the persisted session before any staged
+        // byte is trusted (see resumeDownload).
+        if (resume != null) {
+
+            return resumeDownload(
+                baseRequest,
+                requestedWorkers,
+                open,
+                resume
+            )
+        }
 
         if (
             requestedWorkers == 1 ||
