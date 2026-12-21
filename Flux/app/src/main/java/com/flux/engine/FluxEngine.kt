@@ -125,6 +125,16 @@ class FluxEngine(
 
     val metrics = FluxMetrics()
 
+    /** F3.8 (P16 SS13): redacted textual diagnostics snapshot. */
+    fun diagnosticsText(): String =
+        FluxDiagnostics.render(
+            FluxDiagnostics.snapshot(
+                metrics,
+                scheduler,
+                workerHistogram.dominant()
+            )
+        )
+
     // F1.2: per-transfer productive-concurrency histogram.
     // Engine instances are single-use (startedOnce), so this is
     // naturally scoped to one transfer.

@@ -65,6 +65,7 @@ class MainActivity : Activity() {
     private lateinit var input: EditText
     private lateinit var expectedHashInput: EditText
     private lateinit var diagnostics: TextView
+    private lateinit var diagnosticsButton: Button
     private lateinit var hashDisplay: TextView
     private lateinit var copyHash: Button
 
@@ -414,6 +415,19 @@ class MainActivity : Activity() {
         )
 
         copyHash.isEnabled = false
+
+        // F3.8 (P16 SS13): on-demand textual diagnostics.
+        diagnosticsButton = button(
+            "Diagnostics",
+            "#24395B"
+        )
+
+        diagnosticsButton.setOnClickListener {
+
+            diagnostics.text =
+                engine?.diagnosticsText()
+                    ?: "No transfer yet — diagnostics unavailable."
+        }
 
         clearLearning = button(
             "Reset intelligent profiles",

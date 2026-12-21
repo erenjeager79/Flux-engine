@@ -572,6 +572,23 @@ class FluxScheduler(
     fun peakTarget(): Int =
         synchronized(gate) { peak }
 
+    /** F3.8 diagnostics: leases currently owned by workers. */
+    fun activeWorkerCount(): Int =
+        synchronized(gate) { active.size }
+
+    /** F3.8 diagnostics: active leases with measured rate. */
+    fun productiveWorkerCount(): Int =
+        synchronized(gate) {
+            active.values.count { it.rate > 0.0 }
+        }
+
+    /** F3.8 diagnostics: ms until server backoff expires. */
+    fun backoffRemainingMs(): Long =
+        synchronized(gate) {
+            (retryUntil - nanoTime())
+                .coerceAtLeast(0L) / 1_000_000L
+        }
+
     fun rollbacks(): Int =
         synchronized(gate) { rollbackCount }
 

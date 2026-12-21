@@ -176,6 +176,12 @@ class FluxMetrics(
         eighthActive.compareAndSet(-1, elapsed())
     }
 
+    fun halfMs(): Long = half.get()
+
+    fun eightyFiveMs(): Long = eightyFive.get()
+
+    fun ninetyFiveMs(): Long = ninetyFive.get()
+
     fun probeCompleteMs(): Long = probeComplete.get()
 
     fun firstProductiveMs(): Long = firstProductive.get()
