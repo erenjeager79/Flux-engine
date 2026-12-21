@@ -705,6 +705,23 @@ class MainActivity : Activity() {
 
         engine = task
 
+        // F4.7: foreground-service host (P14). Started
+        // immediately after controller.start so the
+        // foreground call lands inside the platform
+        // window; only the guessed file name travels in
+        // the intent — never the URL itself.
+        try {
+            startForegroundService(
+                FluxTransferService.startIntent(
+                    this,
+                    URLUtil.guessFileName(url, null, null)
+                )
+            )
+        } catch (e: Exception) {
+            // Hosting is best-effort; transfer ownership
+            // stays with the controller regardless.
+        }
+
         verifying = false
 
         lastHash = ""
