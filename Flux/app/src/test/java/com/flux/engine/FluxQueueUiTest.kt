@@ -179,6 +179,17 @@ class FluxQueueUiTest {
 
             remove!!.performClick()
 
+            // Assert the confirmation status NOW: the
+            // handler sets it synchronously, but idling
+            // the looper afterwards lets the background
+            // thread's failure UI overwrite it (race).
+            assertTrue(
+                hasTextContaining(
+                    activity.window.decorView,
+                    "Removed from queue"
+                )
+            )
+
             org.robolectric.shadows.ShadowLooper
                 .idleMainLooper()
 
@@ -199,13 +210,6 @@ class FluxQueueUiTest {
                     "second.bin — Queued"
                 )
             )
-            assertTrue(
-                hasTextContaining(
-                    activity.window.decorView,
-                    "Removed from queue"
-                )
-            )
-
         } finally {
             controller.close()
         }
