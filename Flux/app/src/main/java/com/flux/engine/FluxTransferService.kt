@@ -215,29 +215,7 @@ class FluxTransferService : Service() {
             builder.setProgress(0, 0, true)
         }
 
-        val current = token
-        if (current != null && !terminal) {
-
-            builder.addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_media_pause,
-                    "Pause",
-                    actionPendingIntent(
-                        ACTION_PAUSE, current, REQUEST_PAUSE
-                    )
-                ).build()
-            )
-
-            builder.addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel,
-                    "Cancel",
-                    actionPendingIntent(
-                        ACTION_CANCEL, current, REQUEST_CANCEL
-                    )
-                ).build()
-            )
-        }
+        // STUB actions for bisect
 
         return builder.build()
     }
