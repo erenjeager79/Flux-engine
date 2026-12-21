@@ -617,6 +617,17 @@ jobs:
 
           text = "\n".join(report) + "\n"
 
+          # Surface extracted errors as workflow annotations
+          # so they are readable via the Checks API even
+          # when raw logs/artifacts are unavailable.
+          for err in errors[:30]:
+
+              clean = err.replace("%", "%25") \
+                  .replace("\r", " ") \
+                  .replace("\n", " ")
+
+              print(f"::error::{clean}")
+
           (folder / "diagnostics.md").write_text(text)
 
           with open(
