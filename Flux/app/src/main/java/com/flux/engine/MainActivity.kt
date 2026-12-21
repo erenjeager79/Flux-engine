@@ -714,7 +714,9 @@ class MainActivity : Activity() {
             startForegroundService(
                 FluxTransferService.startIntent(
                     this,
-                    URLUtil.guessFileName(url, null, null)
+                    URLUtil.guessFileName(
+                        url.toString(), null, null
+                    )
                 )
             )
         } catch (e: Exception) {
