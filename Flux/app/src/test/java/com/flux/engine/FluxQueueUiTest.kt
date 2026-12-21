@@ -243,9 +243,31 @@ class FluxQueueUiTest {
                 dialog
             )
 
-            dialog!!.getButton(
+            // Diagnostics (CI 50868768782: click inert):
+            // locate the positive button in the dialog's
+            // own window decor and click via callOnClick.
+            val posBtn = dialog!!.getButton(
                 DialogInterface.BUTTON_POSITIVE
-            ).performClick()
+            )
+            assertNotNull("positive button expected", posBtn)
+
+            val decorBtns = dialog!!.window?.decorView
+                ?.let { findButtons(it, "DELETE") }
+                .orEmpty()
+
+            val target = decorBtns.lastOrNull() ?: posBtn
+
+            assertTrue(
+                "dialog diagnostics: showing=" +
+                    dialog!!.isShowing +
+                    " btnText=" + target.text +
+                    " hasListeners=" +
+                    target.hasOnClickListeners() +
+                    " decorBtns=" + decorBtns.size,
+                target.hasOnClickListeners()
+            )
+
+            target.callOnClick()
 
             // Evidence first: the handler persists the
             // queue synchronously, so an empty store right
