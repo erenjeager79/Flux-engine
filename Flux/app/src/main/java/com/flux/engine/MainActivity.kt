@@ -425,8 +425,7 @@ class MainActivity : Activity() {
         diagnosticsButton.setOnClickListener {
 
             diagnostics.text =
-                engine?.diagnosticsText()
-                    ?: "No transfer yet — diagnostics unavailable."
+                FluxTaskRegistry.controller.diagnosticsText()
         }
 
         clearLearning = button(
@@ -504,7 +503,7 @@ class MainActivity : Activity() {
 
             val current = engine
 
-            current?.cancel()
+            FluxTaskRegistry.controller.cancelActive()
 
             cancel.isEnabled = false
 
@@ -687,9 +686,14 @@ class MainActivity : Activity() {
                 .eventListener(networkStats)
                 .build()
 
-        val task = FluxEngine(
-            transferClient,
-            learned
+        // F4.1: transfer ownership lives in the application-
+        // scoped controller; the Activity only holds the
+        // returned handle for polling/rendering.
+        val task = FluxTaskRegistry.controller.start(
+            FluxTaskConfig(
+                client = transferClient,
+                learnedWorkers = learned
+            )
         )
 
         val selectedProtocol =
@@ -1452,6 +1456,8 @@ class MainActivity : Activity() {
 
                     handler.removeCallbacks(monitor)
 
+                    FluxTaskRegistry.controller.finish(task)
+
                     engine = null
 
                     start.isEnabled = true
@@ -1475,7 +1481,13 @@ class MainActivity : Activity() {
 
         handler.removeCallbacks(monitor)
 
-        engine?.cancel()
+        // F4.1: recreation (e.g. rotation) must not kill the
+        // transfer — ownership lives in FluxTaskRegistry.
+        // Only a finishing Activity cancels the active task.
+        if (isFinishing) {
+
+            FluxTaskRegistry.controller.cancelActive()
+        }
 
         super.onDestroy()
     }
