@@ -175,8 +175,71 @@ class FluxTransferService : Service() {
         rendered: FluxNotificationPolicy.Rendered,
         terminal: Boolean = false
     ): Notification {
-        // STUB for bisect
-        return Notification.Builder(this, CHANNEL_ID).build()
+
+        val openIntent = Intent(
+            this,
+            MainActivity::class.java
+        ).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TASK
+            putExtra(
+                EXTRA_TOKEN_GENERATION,
+                token?.generation ?: -1L
+            )
+            putExtra(
+                EXTRA_TOKEN_TASK,
+                token?.taskId?.value ?: ""
+            )
+        }
+
+        val openPending = PendingIntent.getActivity(
+            this,
+            REQUEST_OPEN,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(rendered.title)
+            .setContentText(rendered.body)
+            .setContentIntent(openPending)
+            .setOngoing(!terminal)
+            .setSilent(true)
+
+        val percent = rendered.progressPercent
+        if (percent != null) {
+            builder.setProgress(100, percent, false)
+        } else {
+            builder.setProgress(0, 0, true)
+        }
+
+        val current = token
+        if (current != null && !terminal) {
+
+            builder.addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_media_pause,
+                    "Pause",
+                    actionPendingIntent(
+                        ACTION_PAUSE, current, REQUEST_PAUSE
+                    )
+                ).build()
+            )
+
+            builder.addAction(
+                Notification.Action.Builder(
+                    android.R.drawable.ic_menu_close_clear_cancel,
+                    "Cancel",
+                    actionPendingIntent(
+                        ACTION_CANCEL, current, REQUEST_CANCEL
+                    )
+                ).build()
+            )
+        }
+
+        return builder.build()
     }
 
     private fun actionPendingIntent(
