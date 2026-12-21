@@ -122,9 +122,11 @@ class FluxTransferService : Service() {
 
             // Bounded hosting window; the controller remains
             // the owner, this loop only mirrors progress.
-            repeat(MAX_POLLS) {
+            var polls = 0
 
-                if (!isActive) return@launch
+            while (isActive && polls < MAX_POLLS) {
+
+                polls++
 
                 val myToken = token
                 val engine = controller.active
@@ -136,7 +138,7 @@ class FluxTransferService : Service() {
                 if (engine == null) {
                     postTerminal(engine = lastEngine)
                     stopSelf()
-                    return@launch
+                    break
                 }
 
                 if (myToken == null ||
@@ -144,7 +146,7 @@ class FluxTransferService : Service() {
                 ) {
                     // Superseded by a newer execution; that
                     // execution's start refreshed this service.
-                    return@launch
+                    break
                 }
 
                 val rendered = FluxNotificationPolicy.render(
@@ -233,7 +235,10 @@ class FluxTransferService : Service() {
         ).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_CLEAR_TASK
-            putExtra(EXTRA_TOKEN_GENERATION, token?.generation)
+            putExtra(
+                EXTRA_TOKEN_GENERATION,
+                token?.generation ?: -1L
+            )
             putExtra(EXTRA_TOKEN_TASK, token?.taskId?.value)
         }
 
