@@ -38,7 +38,11 @@ object FluxNotificationPolicy {
 
         val cleaned = name
             .map { ch ->
-                if (ch.isISOControl()) ' ' else ch
+                if (ch.code < 0x20 || ch.code == 0x7F) {
+                    ' '
+                } else {
+                    ch
+                }
             }
             .joinToString("")
             .replace(Regex("\\s+"), " ")
@@ -146,7 +150,9 @@ class FluxNotificationThrottle {
         val changed = percent != lastPercent
         val elapsed = nowMs - lastPostMs
 
-        if (changed && elapsed >= MIN_UPDATE_MS) {
+        if (changed &&
+            elapsed >= FluxNotificationPolicy.MIN_UPDATE_MS
+        ) {
 
             lastPostMs = nowMs
             lastPercent = percent

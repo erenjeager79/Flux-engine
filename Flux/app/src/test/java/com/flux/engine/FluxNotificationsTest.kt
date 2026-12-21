@@ -133,8 +133,16 @@ class FluxNotificationsTest {
             total = 2L
         )
 
-        assertFalse(rendered.title.any { it.isISOControl() })
-        assertFalse(rendered.body.any { it.isISOControl() })
+        assertFalse(
+            rendered.title.any {
+                it.code < 0x20 || it.code == 0x7F
+            }
+        )
+        assertFalse(
+            rendered.body.any {
+                it.code < 0x20 || it.code == 0x7F
+            }
+        )
     }
 
     @Test
