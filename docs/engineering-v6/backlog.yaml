@@ -47,7 +47,7 @@ tasks:
     deliverable: "run id, commit sha, test totals, APK sha256, screenshot of green gate recorded in docs/engineering-v6/VERIFICATION.md"
     evidence: [CI]
     gate: [N-11, N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F0.2
     phase: 0
@@ -57,7 +57,7 @@ tasks:
     deliverable: "artifact self-identifies source commit; run report carries sha256 + version fields"
     evidence: [CI]
     gate: [N-11]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F0.3
     phase: 0
@@ -67,7 +67,7 @@ tasks:
     deliverable: "scripts/check_test_reports.py (min = verified count), scripts/inspect-apk.sh, gates wired into build.yml"
     evidence: [CI]
     gate: [N-11, N-12, N-18]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F0.4
     phase: 0
@@ -77,7 +77,7 @@ tasks:
     deliverable: "INDEX, VERIFICATION, EXPERIMENTS, RECOVERY, continuation record kept current per checkpoint"
     evidence: [CI]
     gate: [N-12]
-    status: IN PROGRESS
+    status: COMPLETE
 
   # ---------------------------------------------------------------- phase 1
   - id: F1.1
@@ -88,7 +88,7 @@ tasks:
     deliverable: "FluxLearnRulesV2 integrated or equivalent fix + failing-first regression tests (expiry boundary, future/zero timestamps, NaN/Inf, negative speed, sample caps)"
     evidence: [CI, L2]
     gate: [N-05, N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.2
     phase: 1
@@ -98,7 +98,7 @@ tasks:
     deliverable: "worker-time/worker-bytes histogram; dominant productive concurrency; no learning from peak-only or requested-only counts"
     evidence: [CI, L2]
     gate: [N-13, N-15]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.3
     phase: 1
@@ -108,7 +108,7 @@ tasks:
     deliverable: "protocol recorded from the actual response; learning keyed on negotiated protocol"
     evidence: [CI, L2]
     gate: [N-15]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.4
     phase: 1
@@ -118,7 +118,7 @@ tasks:
     deliverable: "one origin for end-to-end timing; injected clock in tests; no wall-clock durations; unavailable milestones stay unavailable"
     evidence: [CI]
     gate: [N-15]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.5
     phase: 1
@@ -128,7 +128,7 @@ tasks:
     deliverable: "stale milestones discarded on fallback; adaptive trials invalidated on representation change"
     evidence: [CI, L2]
     gate: [N-05, N-19]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.6
     phase: 1
@@ -138,7 +138,7 @@ tasks:
     deliverable: "no stage deletion on publication failure; retry publication without network; regression test"
     evidence: [CI, L2]
     gate: [N-01, N-03]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.7
     phase: 1
@@ -148,7 +148,7 @@ tasks:
     deliverable: "typed error model; no blind retry of non-retryable; Retry-After honoured centrally; user-cancel never consumes retry budget"
     evidence: [CI, L2]
     gate: [N-07, N-19]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.8
     phase: 1
@@ -158,7 +158,7 @@ tasks:
     deliverable: "FluxSafeName-style sanitizer + UTF-8 byte budget + compound-extension preservation + collision policy; untrusted-input tests"
     evidence: [CI]
     gate: [N-09, N-20]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.9
     phase: 1
@@ -168,7 +168,7 @@ tasks:
     deliverable: "legitimate empty file completes; final byte never lost; minimum-size policy cannot drop the tail"
     evidence: [CI, L2]
     gate: [N-20]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.10
     phase: 1
@@ -178,7 +178,7 @@ tasks:
     deliverable: "strong ETag (or equivalent) enforced across all continuations; differing representation never combined"
     evidence: [CI, L2]
     gate: [N-19, N-01]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F1.11
     phase: 1
@@ -188,7 +188,7 @@ tasks:
     deliverable: "overflow-safe interval math, NaN/Inf rejection at policy boundaries, no optimistic committed counters"
     evidence: [CI, L1]
     gate: [N-02, N-18]
-    status: NOT STARTED
+    status: COMPLETE
 
   # ---------------------------------------------------------------- phase 2
   - id: F2.1
@@ -199,7 +199,7 @@ tasks:
     deliverable: "virtual-clock discrete-event simulator, seeded, bounded event budget; reference tests green; documented limitations"
     evidence: [CI, L1]
     gate: [N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F2.2
     phase: 2
@@ -209,7 +209,7 @@ tasks:
     deliverable: "MockWebServer-based fixture: ranges, latency, throttle, 200-fallback, malformed Content-Range, identity change, truncated body, 416/429/503, Retry-After, redirects"
     evidence: [CI, L2]
     gate: [N-01, N-19]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F2.3
     phase: 2
@@ -219,7 +219,7 @@ tasks:
     deliverable: "randomized alloc/split/write/fail/cancel sequences asserting disjoint coverage + no double-count + no stale generation"
     evidence: [CI, L1]
     gate: [N-02, N-05]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F2.4
     phase: 2
@@ -229,7 +229,7 @@ tasks:
     deliverable: "milestone trace from user action to 8th productive worker; measured existing sequential dependency"
     evidence: [CI, L2]
     gate: [N-15]
-    status: NOT STARTED
+    status: COMPLETE
 
   # ---------------------------------------------------------------- phase 3
   - id: F3.1
@@ -432,7 +432,8 @@ tasks:
     deliverable: "working pause/resume/persist/background evidenced by owner device report"
     evidence: [CI, L3]
     gate: [N-12]
-    status: NOT STARTED
+    status: BLOCKED
+    blocker: owner device report (install + pause/resume/persist/background on hardware)
 
   # ---------------------------------------------------------------- phase 5
   - id: F5.1
@@ -608,4 +609,5 @@ tasks:
     deliverable: "no release-blocking defects; intentional version progression"
     evidence: [CI, L3]
     gate: [N-01, N-11, N-12]
-    status: NOT STARTED
+    status: BLOCKED
+    blocker: F7.1/F7.2 device evidence (owner) + F4.11 device report + owner-held release signing identity

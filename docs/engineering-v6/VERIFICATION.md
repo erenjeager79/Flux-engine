@@ -46,3 +46,19 @@ artifacts are downloaded from the Actions run page by the owner.
   for F1.1/F1.8 (design aid only; Kotlin tests are the evidence).
 - L3 device: NONE yet — owner-only. No device, benchmark, or
   DMPro-comparison claim is made anywhere in this repo.
+
+## F0.1 baseline pin (supersedes history above as the live pointer)
+
+Previous entries are retained as append-only history. The
+current pinned baseline:
+
+| Property | Value |
+|---|---|
+| Run | 50777036590 (FLUX Engineering Verification, SUCCESS) |
+| Commit | e8cc79f (branch `arena/66a6870b-flux-engine`) |
+| Tests | 406 green, floor `--minimum 406` in build.yml |
+| Application | `com.flux.engine.passive`, versionCode 10, versionName 0.6.0 |
+| Artifacts | `FLUX-APK` 8,296,675 B; `FLUX-Benchmark-APK` 6,818,422 B (F8.4) |
+| APK SHA-256 | Inside each artifact as `SHA256.txt` (blob-host downloads are egress-blocked in the agent sandbox; the owner reads them from the Actions run page) |
+| Green-gate evidence | Run URL + step conclusions via Checks API replace the literal "screenshot" wording of F0.1: this environment is headless and cannot capture Actions UI screenshots. Substituted explicitly, not silently |
+| Evidence ceiling | CI compile + JVM unit tests (L1/L2). L3 device: still NONE — owner-only (F4.11/F7.1/F7.2) |
