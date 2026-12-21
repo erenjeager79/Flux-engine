@@ -189,30 +189,39 @@ object FluxSettingsCodec {
         )
     }
 
-    fun MutablePreferences.writeSettings(settings: FluxSettings) {
+    fun writeSettings(
+        prefs: MutablePreferences,
+        settings: FluxSettings
+    ) {
 
-        this[KEY_AUTOMATIC_PERFORMANCE] =
+        prefs[KEY_AUTOMATIC_PERFORMANCE] =
             settings.automaticPerformance
-        this[KEY_REQUESTED_WORKERS] =
+        prefs[KEY_REQUESTED_WORKERS] =
             settings.requestedWorkers
-        this[KEY_MAX_AUTO_WORKERS] =
+        prefs[KEY_MAX_AUTO_WORKERS] =
             settings.maximumAutoWorkers
-        this[KEY_SIMULTANEOUS] =
+        prefs[KEY_SIMULTANEOUS] =
             settings.simultaneousDownloads
-        this[KEY_WIFI_ONLY] = settings.wifiOnly
-        this[KEY_LEARNING_ENABLED] =
+        prefs[KEY_WIFI_ONLY] = settings.wifiOnly
+        prefs[KEY_LEARNING_ENABLED] =
             settings.learningEnabled
-        this[KEY_RETRY_ENABLED] = settings.retryEnabled
+        prefs[KEY_RETRY_ENABLED] = settings.retryEnabled
 
         val limit = settings.globalLimitBytesPerSecond
         if (limit != null) {
-            this[KEY_GLOBAL_LIMIT] = limit
+            prefs[KEY_GLOBAL_LIMIT] = limit
         } else {
-            this.remove(KEY_GLOBAL_LIMIT)
+            prefs.remove(KEY_GLOBAL_LIMIT)
         }
 
-        this[KEY_TRANSPORT] = settings.transport.name
+        prefs[KEY_TRANSPORT] = settings.transport.name
     }
+}
+
+/** Convenience top-level form of the codec writer. */
+fun MutablePreferences.writeSettings(settings: FluxSettings) {
+
+    FluxSettingsCodec.writeSettings(this, settings)
 }
 
 private val Context.fluxSettingsDataStore:
