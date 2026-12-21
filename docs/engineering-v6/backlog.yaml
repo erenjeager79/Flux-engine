@@ -310,7 +310,7 @@ tasks:
     deliverable: "textual diagnostics (pre-Compose acceptable) exposing milestones, workers, decisions, backoff"
     evidence: [CI]
     gate: [N-09]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F3.9
     phase: 3
@@ -320,7 +320,7 @@ tasks:
     deliverable: "artifact + sha256 + test totals + known limitations + required device checks; labelled not-final"
     evidence: [CI]
     gate: [N-11, N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   # ---------------------------------------------------------------- phase 4
   - id: F4.1
