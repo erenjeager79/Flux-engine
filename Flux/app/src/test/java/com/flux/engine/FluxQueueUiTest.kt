@@ -167,16 +167,28 @@ class FluxQueueUiTest {
 
         try {
 
+            // Let any posted finally/monitor work settle
+            // so the row hierarchy is stable before clicking.
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
             val remove = findButton(
                 activity.window.decorView, "REMOVE"
             )
-            assertNotNull(remove)
+            assertNotNull("REMOVE button expected", remove)
 
             remove!!.performClick()
 
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
+            val persisted = FluxTransferQueueStore
+                .load(storeDir())
+
             assertTrue(
-                FluxTransferQueueStore
-                    .load(storeDir()).isEmpty()
+                "queue store must be empty after REMOVE, " +
+                    "but was: $persisted",
+                persisted.isEmpty()
             )
             assertFalse(
                 hasTextContaining(
