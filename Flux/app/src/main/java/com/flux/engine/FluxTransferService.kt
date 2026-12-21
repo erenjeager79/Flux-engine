@@ -73,14 +73,14 @@ class FluxTransferService : Service() {
         when (intent?.action) {
 
             ACTION_PAUSE, ACTION_CANCEL ->
-                if (acceptsIntent(intent)) {
+                if (intent != null && acceptsIntent(intent)) {
                     controller.cancelActive()
                 }
 
             ACTION_START -> {
 
                 displayName = intent
-                    .getStringExtra(EXTRA_NAME)
+                    ?.getStringExtra(EXTRA_NAME)
                 token = controller.currentToken()
                 terminalPosted = false
 
