@@ -121,11 +121,54 @@ class FluxTransferService : Service() {
     }
 
     private fun postTerminal(engine: FluxEngine?) {
-        // STUB for bisect
+
+        if (terminalPosted) return
+        terminalPosted = true
+
+        val cancelled = engine?.isCancelled() ?: false
+
+        val rendered = FluxNotificationPolicy.render(
+            displayName = displayName,
+            state = if (cancelled) "CANCELLED" else "DONE",
+            downloaded = engine?.downloaded?.get() ?: 0L,
+            total = null,
+            cancelled = cancelled
+        )
+
+        val manager = notificationManager()
+        manager?.notify(
+            NOTIFICATION_ID,
+            buildNotification(rendered, terminal = true)
+        )
     }
 
     private fun enterForeground() {
-        // STUB for bisect
+
+        val rendered = FluxNotificationPolicy.render(
+            displayName = displayName,
+            state = "DOWNLOADING",
+            downloaded = controller.active?.downloaded?.get()
+                ?: 0L,
+            total = null
+        )
+
+        val notification = buildNotification(rendered)
+
+        if (
+            Build.VERSION.SDK_INT >=
+            Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        ) {
+
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+
+        } else {
+
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun buildNotification(
@@ -136,9 +179,47 @@ class FluxTransferService : Service() {
         return Notification.Builder(this, CHANNEL_ID).build()
     }
 
+    private fun actionPendingIntent(
+        action: String,
+        tokenRef: FluxExecutionToken,
+        requestCode: Int
+    ): PendingIntent {
+
+        val intent = Intent(
+            this,
+            FluxTransferService::class.java
+        )
+            .setAction(action)
+            .putExtra(
+                EXTRA_TOKEN_GENERATION,
+                tokenRef.generation
+            )
+            .putExtra(
+                EXTRA_TOKEN_TASK,
+                tokenRef.taskId.value
+            )
+
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun acceptsIntent(intent: Intent): Boolean {
-        // STUB for bisect
-        return false
+
+        val generation = intent
+            .getLongExtra(EXTRA_TOKEN_GENERATION, -1L)
+        val taskValue = intent
+            .getStringExtra(EXTRA_TOKEN_TASK)
+
+        val current = token ?: return false
+        if (generation != current.generation) return false
+        if (taskValue != current.taskId.value) return false
+
+        return controller.accepts(current)
     }
 
     private fun ensureChannel() {
