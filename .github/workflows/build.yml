@@ -609,6 +609,8 @@ jobs:
 
       - name: Extract compiler diagnostics
         if: always()
+        env:
+          BUILD_STATUS: ${{ job.status }}
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -636,7 +638,7 @@ jobs:
                   )
 
                   if re.search(
-                      r"^e: |^error: |^FAILURE:|^Caused by:|^Execution failed|^> Could not",
+                      r"^e: |^error: |^FAILURE:|^Caused by:|^Execution failed|^> Could not|What went wrong|A problem occurred|unknown property|Could not|FAILED$|Line: [0-9]",
                       line
                   ):
                       errors.append(line[:700])
@@ -647,6 +649,32 @@ jobs:
                       re.IGNORECASE
                   ):
                       warnings.append(line[:700])
+
+          # Capture the "* What went wrong" context block
+          # (configuration failures hide their message there)
+          for log in sorted(folder.glob("*.log")):
+
+              log_lines = log.read_text(
+                  errors="replace"
+              ).splitlines()
+
+              for i, raw in enumerate(log_lines):
+
+                  if "What went wrong" in raw:
+
+                      for ctx in log_lines[i + 1:i + 7]:
+
+                          clean_ctx = ctx.strip().replace(
+                              os.environ["GITHUB_WORKSPACE"] + "/",
+                              ""
+                          )
+
+                          if clean_ctx:
+                              errors.append(
+                                  "WHAT> " + clean_ctx[:700]
+                              )
+
+                      break
 
           errors = list(dict.fromkeys(errors))
           warnings = list(dict.fromkeys(warnings))
@@ -682,6 +710,10 @@ jobs:
           # Surface extracted errors as workflow annotations
           # so they are readable via the Checks API even
           # when raw logs/artifacts are unavailable.
+          # Only on failure: green runs stay annotation-clean.
+          if os.environ.get("BUILD_STATUS") != "failure":
+              errors = []
+
           for err in errors[:30]:
 
               clean = err.replace("%", "%25") \
