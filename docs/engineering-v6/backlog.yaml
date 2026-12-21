@@ -578,7 +578,7 @@ tasks:
     deliverable: "evidence per checklist line; no secrets in artifacts or logs"
     evidence: [CI]
     gate: [N-09]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F8.3
     phase: 8
