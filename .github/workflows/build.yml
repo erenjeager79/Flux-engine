@@ -536,6 +536,52 @@ jobs:
             bash scripts/inspect-apk.sh \
             Flux/app/build/outputs/apk/debug/app-debug.apk
 
+      - name: Assemble benchmark APK (F8.4)
+        run: |
+          set -euo pipefail
+
+          cd Flux
+
+          ./gradlew \
+            :app:assembleBenchmark \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --warning-mode all
+
+          APK="app/build/outputs/apk/benchmark/app-benchmark.apk"
+
+          TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+
+          test -s "$APK"
+
+          "$TOOLS/apksigner" verify \
+            --verbose \
+            --print-certs \
+            "$APK" \
+            > "$GITHUB_WORKSPACE/output/signature-benchmark.txt"
+
+          "$TOOLS/aapt" dump badging "$APK" \
+            > "$GITHUB_WORKSPACE/output/metadata-benchmark.txt"
+
+          mkdir -p \
+            "$GITHUB_WORKSPACE/output-benchmark"
+
+          cp "$APK" \
+            "$GITHUB_WORKSPACE/output-benchmark/Flux-Engine-benchmark.apk"
+
+          printf '%s\n' "$GITHUB_SHA" \
+            > "$GITHUB_WORKSPACE/output-benchmark/BUILD-COMMIT.txt"
+
+          (
+            cd "$GITHUB_WORKSPACE/output-benchmark"
+
+            sha256sum Flux-Engine-benchmark.apk \
+              > SHA256.txt
+          )
+
+          echo "Benchmark APK assembled and verified"
+
       - name: Preserve tracked Android source
         if: always()
         run: |
@@ -657,6 +703,14 @@ jobs:
         with:
           name: FLUX-APK
           path: output/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload benchmark Android APK
+        uses: actions/upload-artifact@v5
+        with:
+          name: FLUX-Benchmark-APK
+          path: output-benchmark/
           retention-days: 90
           if-no-files-found: error
 

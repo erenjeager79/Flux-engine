@@ -41,6 +41,21 @@ android {
     composeOptions {
         kotlinCompilerExtensionVersion '1.5.14'
     }
+
+    // F8.4 (P19 SS14/SS16): separately built non-debuggable
+    // benchmark APK for L3 measurement (F7.1). Debug signing
+    // keeps it installable and update-compatible with the
+    // debug APK. Minification is deliberately OFF until the
+    // first device smoke test proves runtime behaviour;
+    // enabling it is an F7.1 gate act, not assumed here.
+    buildTypes {
+        benchmark {
+            debuggable false
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
 }
 
 dependencies {

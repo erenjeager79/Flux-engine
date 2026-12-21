@@ -598,7 +598,7 @@ tasks:
     deliverable: "complete, non-fabricated deliverable set"
     evidence: [CI]
     gate: [N-11, N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F8.5
     phase: 8
