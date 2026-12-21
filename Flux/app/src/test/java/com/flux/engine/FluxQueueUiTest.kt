@@ -96,6 +96,25 @@ class FluxQueueUiTest {
         return out
     }
 
+    private fun allTexts(root: View): String {
+
+        val sb = StringBuilder()
+
+        fun walk(v: View) {
+            if (v is TextView) {
+                sb.append(v.text.toString()).append(" | ")
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    walk(v.getChildAt(i))
+                }
+            }
+        }
+
+        walk(root)
+        return sb.toString().take(600)
+    }
+
     private fun hasTextContaining(root: View, needle: String): Boolean {
 
         if (root is TextView &&
@@ -207,12 +226,6 @@ class FluxQueueUiTest {
 
             remove!!.performClick()
 
-            // Robolectric posts dialog show() to the
-            // looper; idle so the dialog (and its buttons)
-            // are fully shown before clicking through.
-            org.robolectric.shadows.ShadowLooper
-                .idleMainLooper()
-
             // Round 11: DELETE now asks first (1DM-style
             // confirmation). Confirm via the dialog's
             // positive button before asserting removal.
@@ -226,6 +239,21 @@ class FluxQueueUiTest {
             dialog!!.getButton(
                 DialogInterface.BUTTON_POSITIVE
             ).performClick()
+
+            // Evidence first: the handler persists the
+            // queue synchronously, so an empty store right
+            // now proves the confirm handler ran (the
+            // status text below can be overwritten by the
+            // background failure UI at any idle).
+            val persistedNow = FluxTransferQueueStore
+                .load(storeDir())
+
+            assertTrue(
+                "store must be empty after confirm click; " +
+                    "was: $persistedNow; visible: " +
+                    allTexts(activity.window.decorView),
+                persistedNow.isEmpty()
+            )
 
             // Assert the confirmation status NOW: the
             // handler sets it synchronously, but idling
