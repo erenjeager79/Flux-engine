@@ -157,6 +157,36 @@ class FluxPasteTest {
     }
 
     @Test
+    fun typedInputWinsOverClipboard() {
+
+        // F8.1 I-1 regression: explicit typing must never
+        // be silently overridden by clipboard content.
+        assertEquals(
+            "https://typed.example/a.bin",
+            FluxPasteParser.chooseInput(
+                typed = "https://typed.example/a.bin",
+                clipboard = "https://clip.example/b.bin"
+            )
+        )
+    }
+
+    @Test
+    fun clipboardUsedOnlyWhenFieldBlank() {
+
+        assertEquals(
+            "https://clip.example/b.bin",
+            FluxPasteParser.chooseInput(
+                typed = "   ",
+                clipboard = "https://clip.example/b.bin"
+            )
+        )
+        assertEquals(
+            "",
+            FluxPasteParser.chooseInput("", "")
+        )
+    }
+
+    @Test
     fun mixedBatchReportsPerLineReasons() {
 
         val result = FluxPasteParser.parse(

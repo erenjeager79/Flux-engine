@@ -108,10 +108,17 @@ class FluxTaskProtocol(
                 syncStorage = syncStorage
             )
 
-        } catch (e: java.io.IOException) {
+        } catch (e: kotlinx.coroutines.CancellationException) {
 
-            // Storage failure classified (SS09 step: report,
-            // preserve last proven checkpoint, stay PAUSING).
+            throw e
+
+        } catch (e: Exception) {
+
+            // Storage OR database failure classified (F8.1
+            // review E-1: Room failures are not IOExceptions;
+            // either way the transaction rolled back, the
+            // last proven checkpoint stands, and the task
+            // honestly stays PAUSING — never PAUSED).
             return PauseResult.CheckpointFailed
         }
 

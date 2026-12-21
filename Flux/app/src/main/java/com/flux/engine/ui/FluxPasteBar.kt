@@ -70,18 +70,10 @@ fun FluxPasteBar(
                     ?.trim()
                     .orEmpty()
 
-                val combined = if (clipText.isEmpty()) {
-
-                    text
-
-                } else if (text.isBlank()) {
-
-                    clipText
-
-                } else {
-
-                    text
-                }
+                val combined = FluxPasteParser.chooseInput(
+                    typed = text,
+                    clipboard = clipText
+                )
 
                 val result = FluxPasteParser.parse(
                     combined,

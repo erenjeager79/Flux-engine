@@ -58,6 +58,15 @@ data class FluxPasteResult(
 
 object FluxPasteParser {
 
+    /**
+     * F8.1 review fix (I-1): explicit typed input wins;
+     * the clipboard snapshot is only a fallback when the
+     * field is blank. (Previously any non-empty clipboard
+     * silently overrode what the user typed.)
+     */
+    fun chooseInput(typed: String, clipboard: String): String =
+        if (typed.isNotBlank()) typed else clipboard
+
     fun parse(
         text: String,
         existing: Set<String> = emptySet(),

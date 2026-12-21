@@ -64,7 +64,14 @@ class FluxBootReceiver : BroadcastReceiver() {
 
     private suspend fun reconcile(context: Context) {
 
-        val db = FluxDatabase.create(context)
+        // F8.1 review G-1: database creation inside the
+        // guard so any failure is contained (pending.finish
+        // runs in the caller's finally either way).
+        val db = try {
+            FluxDatabase.create(context)
+        } catch (e: Exception) {
+            return
+        }
 
         try {
 

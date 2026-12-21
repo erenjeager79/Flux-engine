@@ -49,7 +49,13 @@ class FluxTransferService : Service() {
     private val controller = FluxTaskRegistry.controller
     private val throttle = FluxNotificationThrottle()
 
+    // Written on the main thread (onStartCommand), read on
+    // the poller IO dispatcher: @Volatile for visibility
+    // (F8.1 review C-1).
+    @Volatile
     private var token: FluxExecutionToken? = null
+
+    @Volatile
     private var displayName: String? = null
     private var poller: Job? = null
     private var terminalPosted = false

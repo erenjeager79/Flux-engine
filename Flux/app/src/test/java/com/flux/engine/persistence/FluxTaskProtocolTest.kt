@@ -165,6 +165,41 @@ class FluxTaskProtocolTest {
     }
 
     @Test
+    fun pauseRuntimeFailureAlsoClassifiedNotThrown() =
+        runBlocking {
+
+            // F8.1 E-1 regression: database-layer failures
+            // surface as runtime exceptions, not IOException.
+            // Pause must classify them CheckpointFailed and
+            // stay PAUSING instead of escaping to the caller.
+            seed()
+
+            val result = protocol.pause(
+                taskId = "task-1",
+                generation = 7L,
+                quiesce = {
+                    listOf(FluxCoverageInterval(0L, 100L))
+                },
+                syncStorage = {
+                    throw IllegalStateException("db locked")
+                }
+            )
+
+            assertEquals(
+                FluxTaskProtocol.PauseResult.CheckpointFailed,
+                result
+            )
+            assertEquals(
+                "PAUSING",
+                db.tasks().get("task-1")?.state
+            )
+            assertEquals(
+                3L,
+                db.tasks().get("task-1")?.checkpointRevision
+            )
+        }
+
+    @Test
     fun pauseWhenNotDownloadingIsNoOp() = runBlocking {
 
         seed(state = "QUEUED")
