@@ -31,7 +31,7 @@ fun FluxDownloadsScreen(
 
     onOpen: (String) -> Unit,
 
-    onDelete: (String) -> Unit = {},
+    onDelete: (String, Boolean) -> Unit = { _, _ -> },
 
     modifier: Modifier = Modifier
 
@@ -70,7 +70,9 @@ fun FluxDownloadsScreen(
 
                 onOpen = { onOpen(model.id) },
 
-                onDelete = { onDelete(model.id) }
+                onDelete = { fromStorage ->
+                    onDelete(model.id, fromStorage)
+                }
 
             )
         }

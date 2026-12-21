@@ -179,7 +179,9 @@ class FluxDownloadsActivity : ComponentActivity() {
 
                     onCancel = { id -> onCancelAction(id) },
 
-                    onDelete = { id -> onDeleteAction(id) },
+                    onDelete = { id, fromStorage ->
+                        onDeleteAction(id, fromStorage)
+                    },
 
                     onEnqueue = { urls -> enqueue(urls) }
                 )
@@ -208,7 +210,10 @@ class FluxDownloadsActivity : ComponentActivity() {
      * history entry. A missing file (0 rows) still drops
      * the stale history entry.
      */
-    private fun onDeleteAction(id: String) {
+    private fun onDeleteAction(
+        id: String,
+        deleteFromStorage: Boolean
+    ) {
 
         val dir = storeDir()
 
@@ -224,8 +229,16 @@ class FluxDownloadsActivity : ComponentActivity() {
             null
         } ?: return
 
-        val deleted = FluxStoredFileDeleter
-            .deleteFromStorage(this, entry.displayName)
+        // Round 11 (1DM-style): list-only removal keeps
+        // the stored file; checked option deletes it too.
+        val deleted = if (deleteFromStorage) {
+
+            FluxStoredFileDeleter
+                .deleteFromStorage(this, entry.displayName)
+
+        } else {
+            0
+        }
 
         try {
             FluxDownloadHistoryStore.remove(dir, entry)
@@ -234,13 +247,15 @@ class FluxDownloadsActivity : ComponentActivity() {
 
         Toast.makeText(
             this,
-            if (deleted > 0) {
+            when {
+                deleteFromStorage && deleted > 0 ->
+                    "Deleted ${entry.displayName} from storage"
 
-                "Deleted ${entry.displayName} from storage"
+                deleteFromStorage ->
+                    "Removed history entry (file not found)"
 
-            } else {
-
-                "Removed history entry (file not found)"
+                else ->
+                    "Removed from list (file kept)"
             },
             Toast.LENGTH_SHORT
         ).show()
@@ -272,7 +287,7 @@ class FluxDownloadsActivity : ComponentActivity() {
 
         onCancel: (String) -> Unit,
 
-        onDelete: (String) -> Unit,
+        onDelete: (String, Boolean) -> Unit,
 
         onEnqueue: (List<String>) -> Unit
 

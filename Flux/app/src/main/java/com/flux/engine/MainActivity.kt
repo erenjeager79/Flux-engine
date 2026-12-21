@@ -1,6 +1,7 @@
 package com.flux.engine
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
@@ -378,7 +379,66 @@ class MainActivity : Activity() {
             }
 
             activeQueueLabel = label
-            queueContainer.addView(label)
+
+            if (engine != null) {
+
+                // Round 11 (1DM-style delete): deleting the
+                // active item cancels it and discards the
+                // staged file; the queue then drains onward.
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+
+                val deleteActive = Button(this).apply {
+
+                    text = "DELETE"
+                    textSize = 12f
+                    isAllCaps = false
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(
+                        Color.parseColor("#713344")
+                    )
+                }
+
+                deleteActive.setOnClickListener {
+
+                    AlertDialog.Builder(this)
+                        .setTitle("Delete download?")
+                        .setMessage(
+                            "Cancel this download and " +
+                            "delete its staged file? " +
+                            "Queued downloads will continue."
+                        )
+                        .setPositiveButton("DELETE") { _, _ ->
+
+                            journal(
+                                "DELETE_ACTIVE",
+                                "host=" + journalHost(
+                                    activeSessionUrl ?: ""
+                                )
+                            )
+
+                            userRequestedDiscard = true
+
+                            FluxTaskRegistry.controller
+                                .cancelActive()
+                        }
+                        .setNegativeButton("NO", null)
+                        .show()
+                }
+
+                row.addView(
+                    label,
+                    LinearLayout.LayoutParams(0, -2, 1f)
+                )
+                row.addView(deleteActive, -2, dp(38))
+
+                queueContainer.addView(row)
+
+            } else {
+
+                queueContainer.addView(label)
+            }
         }
 
         if (queueItems.isEmpty()) {
@@ -416,7 +476,7 @@ class MainActivity : Activity() {
 
             val remove = Button(this).apply {
 
-                text = "REMOVE"
+                text = "DELETE"
                 textSize = 13f
                 isAllCaps = false
                 setTextColor(Color.WHITE)
@@ -425,12 +485,37 @@ class MainActivity : Activity() {
 
             remove.setOnClickListener {
 
-                val removed = queueItems.removeAt(index)
-                persistQueue()
-                refreshQueueUi()
+                // Round 11 (1DM-style): confirm before
+                // removing from the queue list. Removal is
+                // by identity, not captured index — the
+                // queue may have drained behind the dialog.
+                AlertDialog.Builder(this)
+                    .setTitle("Delete queued download?")
+                    .setMessage(
+                        "Remove ${queueDisplayName(item.url)} " +
+                        "from the queue list? No file has " +
+                        "been downloaded for it yet."
+                    )
+                    .setPositiveButton("DELETE") { _, _ ->
 
-                status.text = "Removed from queue: " +
-                    queueDisplayName(removed.url)
+                        val pos = queueItems.indexOfFirst {
+                            it.url == item.url
+                        }
+
+                        if (pos >= 0) {
+
+                            val removed =
+                                queueItems.removeAt(pos)
+                            persistQueue()
+                            refreshQueueUi()
+
+                            status.text =
+                                "Removed from queue: " +
+                                queueDisplayName(removed.url)
+                        }
+                    }
+                    .setNegativeButton("NO", null)
+                    .show()
             }
 
             row.addView(
@@ -502,32 +587,66 @@ class MainActivity : Activity() {
 
             delete.setOnClickListener {
 
-                val deleted = FluxStoredFileDeleter
-                    .deleteFromStorage(this, entry.displayName)
+                // Round 11 (1DM-style): choose remove-from-
+                // list only, or also delete the stored file.
+                val deleteFile = CheckBox(this).apply {
 
-                try {
-
-                    FluxDownloadHistoryStore.remove(
-                        sessionDir(), entry
-                    )
-
-                } catch (_: Exception) {
+                    text = "Delete file from storage as well"
+                    isChecked = true
+                    setTextColor(Color.parseColor("#F1F5F9"))
                 }
 
-                refreshHistoryUi()
+                AlertDialog.Builder(this)
+                    .setTitle("Delete download?")
+                    .setMessage(
+                        "Remove ${entry.displayName} " +
+                        "from the history list?"
+                    )
+                    .setView(deleteFile)
+                    .setPositiveButton("DELETE") { _, _ ->
 
-                Toast.makeText(
-                    this,
-                    if (deleted > 0) {
+                        val deleted = if (deleteFile.isChecked) {
 
-                        "Deleted from storage"
+                            FluxStoredFileDeleter
+                                .deleteFromStorage(
+                                    this, entry.displayName
+                                )
 
-                    } else {
+                        } else {
+                            0
+                        }
 
-                        "Removed history entry (file not found)"
-                    },
-                    Toast.LENGTH_SHORT
-                ).show()
+                        try {
+
+                            FluxDownloadHistoryStore.remove(
+                                sessionDir(), entry
+                            )
+
+                        } catch (_: Exception) {
+                        }
+
+                        refreshHistoryUi()
+
+                        Toast.makeText(
+                            this,
+                            when {
+                                deleteFile.isChecked &&
+                                    deleted > 0 ->
+                                    "Deleted from storage"
+
+                                deleteFile.isChecked ->
+                                    "Removed history entry " +
+                                    "(file not found)"
+
+                                else ->
+                                    "Removed from list " +
+                                    "(file kept)"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    .setNegativeButton("NO", null)
+                    .show()
             }
 
             row.addView(
@@ -585,8 +704,13 @@ class MainActivity : Activity() {
 
         val now = SystemClock.elapsedRealtime()
 
-        started = now -
-            task.metrics.elapsed().coerceAtLeast(0L)
+        // Round 11: average is session-scoped (since this
+        // binding). Backdating by the engine's elapsed
+        // inflated the average after a resumed restart
+        // because the numerator included covered bytes.
+        started = now
+        sessionStartBytes = task.downloaded.get()
+        resumeBaselineBytes = -1L
         previousTime = now
         previousBytes = task.downloaded.get()
         peakSpeed = 0.0
@@ -639,6 +763,15 @@ class MainActivity : Activity() {
     private var previousBytes = 0L
     private var peakSpeed = 0.0
     private var sampleGeneration = 0
+
+    // Round 11 speed glitch: resumed transfers seed the
+    // engine counter with already-downloaded bytes. Those
+    // bytes must never count as this session's speed:
+    // sessionStartBytes scopes the average, and the
+    // one-time baseline jump is consumed without entering
+    // current/peak calculations.
+    private var sessionStartBytes = 0L
+    private var resumeBaselineBytes = -1L
 
     private val modes = intArrayOf(
         0, 1, 2, 4, 8, 16
@@ -1463,14 +1596,27 @@ class MainActivity : Activity() {
                 sampleGeneration = task.generation
             }
 
+            if (resumeBaselineBytes >= 0L &&
+                done >= resumeBaselineBytes
+            ) {
+
+                sessionStartBytes = resumeBaselineBytes
+                resumeBaselineBytes = -1L
+                previousBytes = done
+                previousTime = now
+                peakSpeed = 0.0
+            }
+
             val delta =
                 (now - previousTime).coerceAtLeast(1L)
 
-            val current =
-                (done - previousBytes)
-                    .coerceAtLeast(0L) * 1000.0 / delta
+            val current = FluxSessionSpeed.current(
+                done, previousBytes, delta
+            )
 
-            val avg = done * 1000.0 / elapsed
+            val avg = FluxSessionSpeed.average(
+                done, sessionStartBytes, elapsed
+            )
 
             peakSpeed = maxOf(peakSpeed, current)
 
@@ -1768,6 +1914,8 @@ class MainActivity : Activity() {
 
         previousTime = started
         previousBytes = 0L
+        sessionStartBytes = resume?.coveredBytes ?: 0L
+        resumeBaselineBytes = resume?.coveredBytes ?: 0L
         lastCheckpointBytes = 0L
         userRequestedDiscard = false
         activeSessionUrl = null
@@ -2461,8 +2609,19 @@ class MainActivity : Activity() {
                     (SystemClock.elapsedRealtime() - started)
                         .coerceAtLeast(1L)
 
-                val finalSpeed =
-                    result.bytes * 1000.0 / elapsed
+                // Round 11: session-scoped completion speed.
+                // result.bytes includes bytes resumed from
+                // an earlier session; charging them to this
+                // session's elapsed inflated the average
+                // (and poisoned the learning record).
+                val sessionBytes =
+                    FluxSessionSpeed.sessionBytes(
+                        result.bytes, sessionStartBytes
+                    )
+
+                val finalSpeed = FluxSessionSpeed.average(
+                    result.bytes, sessionStartBytes, elapsed
+                )
 
                 // F1.2 (P09 SS04): credit the dominant productive
                 // worker count by attributed byte share, never the
@@ -2494,7 +2653,7 @@ class MainActivity : Activity() {
                             transportMode
                         },
                         recordedWorkers,
-                        result.bytes,
+                        sessionBytes,
                         finalSpeed,
                         task.retries.get(),
                         elapsed,
@@ -2537,7 +2696,11 @@ class MainActivity : Activity() {
                             .coerceAtLeast(1L)
 
                     val transferSpeed =
-                        result.bytes * 1000.0 / transferElapsed
+                        FluxSessionSpeed.average(
+                            result.bytes,
+                            sessionStartBytes,
+                            transferElapsed
+                        )
 
                     val hashStatus =
                         if (expectedHash.isNotEmpty()) {
@@ -2553,7 +2716,7 @@ class MainActivity : Activity() {
                         "\nVerification: ${verificationTime} ms" +
                         "\nBefore verification: " +
                         rate(transferSpeed) +
-                        "\nEnd-to-end: " +
+                        "\nSession average: " +
                         rate(finalSpeed) +
                         "\nPeak worker target: ${result.workers}" +
                         "\nRetries: ${task.retries.get()}" +

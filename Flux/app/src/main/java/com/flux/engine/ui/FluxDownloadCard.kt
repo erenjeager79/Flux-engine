@@ -5,12 +5,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,7 +50,9 @@ fun FluxDownloadCard(
 
     onOpen: () -> Unit,
 
-    onDelete: () -> Unit = {}
+    // Round 11 (1DM-style): true = also delete the
+    // stored file, false = remove from list only.
+    onDelete: (deleteFromStorage: Boolean) -> Unit = { _ -> }
 
 ) {
 
@@ -222,9 +232,74 @@ fun FluxDownloadCard(
 
                 if (model.canDelete) {
 
-                    TextButton(onClick = onDelete) {
+                    var confirmDelete by remember {
+                        mutableStateOf(false)
+                    }
 
-                        Text("Delete from storage")
+                    if (confirmDelete) {
+
+                        var alsoStorage by remember {
+                            mutableStateOf(true)
+                        }
+
+                        AlertDialog(
+                            onDismissRequest = {
+                                confirmDelete = false
+                            },
+                            title = {
+                                Text("Delete download?")
+                            },
+                            text = {
+                                Column {
+                                    Text(
+                                        "Remove " +
+                                            model.displayName +
+                                            " from the history list?"
+                                    )
+                                    Row(
+                                        verticalAlignment =
+                                            Alignment.CenterVertically
+                                    ) {
+                                        Checkbox(
+                                            checked = alsoStorage,
+                                            onCheckedChange = {
+                                                alsoStorage = it
+                                            }
+                                        )
+                                        Text(
+                                            "Delete file from " +
+                                                "storage as well"
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        confirmDelete = false
+                                        onDelete(alsoStorage)
+                                    }
+                                ) {
+                                    Text("DELETE")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(
+                                    onClick = {
+                                        confirmDelete = false
+                                    }
+                                ) {
+                                    Text("NO")
+                                }
+                            }
+                        )
+                    }
+
+                    TextButton(
+                        onClick = { confirmDelete = true }
+                    ) {
+
+                        Text("Delete")
 
                     }
                 }
