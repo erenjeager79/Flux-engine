@@ -120,3 +120,11 @@ F8.5 RC gate (owner signing identity). Owner reports device
 results in chat with screenshots — record them in
 F4.11-DEVICE-REPORT.md rounds.
 ```
+
+## Errata 2026-12-21 (round 4)
+
+Owner directed: "Don't build, 1st create a prompt" — the
+queue ETA above ("starts immediately") is superseded.
+`MASTER-PROMPT.md` now governs sequencing: BUG-R4 (recents
+short-interval cycling) fix + owner round-5 retest FIRST,
+Phase 9 queue only after the base is stable again.
