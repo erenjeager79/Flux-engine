@@ -1143,6 +1143,13 @@ class FluxEngine(
                                 schedule.acquire(worker)
                                     ?: break
 
+                            // Round 12: network-loss parks
+                            // for THIS lease; attempts (the
+                            // bounded retry budget) are not
+                            // consumed while the radio/DNS
+                            // is down.
+                            var networkWaits = 0
+
                             while (true) {
 
                                 checkRunning()
@@ -1183,6 +1190,49 @@ class FluxEngine(
 
                                     if (failure.get() != null) {
                                         return@Callable Unit
+                                    }
+
+                                    if (
+                                        FluxNetworkLoss
+                                            .isNetworkLoss(e)
+                                    ) {
+
+                                        // Round 12 (owner
+                                        // airplane-mode
+                                        // report): radio off
+                                        // / DNS down / route
+                                        // lost must PARK,
+                                        // not burn the
+                                        // 3-attempt retry
+                                        // budget and die.
+                                        // Backoff escalates
+                                        // to a 30 s cap;
+                                        // pause/cancel still
+                                        // break out via
+                                        // awaitResume and
+                                        // waitRetry's
+                                        // checkRunning. The
+                                        // same lease is then
+                                        // re-transferred
+                                        // (positional writes
+                                        // make this safe).
+                                        mode =
+                                            "Waiting for network..."
+
+                                        awaitResume()
+
+                                        waitRetry(
+                                            FluxNetworkLoss
+                                                .backoffMs(
+                                                    networkWaits
+                                                )
+                                        )
+
+                                        networkWaits++
+
+                                        awaitResume()
+
+                                        continue
                                     }
 
                                     if (
@@ -1349,6 +1399,7 @@ class FluxEngine(
     ): T {
 
         var attempt = 0
+        var networkWaits = 0
 
         while (true) {
 
@@ -1356,24 +1407,49 @@ class FluxEngine(
 
             try {
                 return operation()
-            } catch (e: FluxHttpException) {
+            } catch (e: IOException) {
 
-                if (!retryable(e) || attempt >= 3) {
+                if (FluxNetworkLoss.isNetworkLoss(e)) {
+
+                    // Round 12: opening/probing while the
+                    // radio or DNS is down parks with
+                    // backoff instead of failing the whole
+                    // transfer (attempts not consumed).
+                    mode = "Waiting for network..."
+
+                    awaitResume()
+
+                    waitRetry(
+                        FluxNetworkLoss.backoffMs(
+                            networkWaits
+                        )
+                    )
+
+                    networkWaits++
+
+                    awaitResume()
+
+                } else if (e is FluxHttpException &&
+                    retryable(e) && attempt < 3
+                ) {
+
+                    val delay = FluxRetry.delay(
+                        e.retryAfter,
+                        attempt
+                    )
+
+                    retries.incrementAndGet()
+
+                    mode = "Server retry: ${attempt + 1}"
+
+                    attempt++
+
+                    waitRetry(delay)
+
+                } else {
+
                     throw e
                 }
-
-                val delay = FluxRetry.delay(
-                    e.retryAfter,
-                    attempt
-                )
-
-                retries.incrementAndGet()
-
-                mode = "Server retry: ${attempt + 1}"
-
-                attempt++
-
-                waitRetry(delay)
             }
         }
     }
