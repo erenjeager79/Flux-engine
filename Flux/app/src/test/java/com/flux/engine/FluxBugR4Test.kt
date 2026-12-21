@@ -8,6 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -26,6 +27,26 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class FluxBugR4Test {
+
+    /**
+     * The process-scoped controller singleton can leak an
+     * active engine between tests in one sandbox (a
+     * previous test's download thread). Reset it so each
+     * activity relaunch deterministically takes the
+     * offer path (active == null).
+     */
+    @Before
+    fun resetController() {
+
+        val controller = FluxTaskRegistry.controller
+        val running = controller.active
+
+        if (running != null) {
+
+            running.cancel()
+            controller.finish(running)
+        }
+    }
 
     private fun sessionDir(): File {
         val app = RuntimeEnvironment.getApplication()
