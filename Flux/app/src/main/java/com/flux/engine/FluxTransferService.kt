@@ -239,7 +239,10 @@ class FluxTransferService : Service() {
                 EXTRA_TOKEN_GENERATION,
                 token?.generation ?: -1L
             )
-            putExtra(EXTRA_TOKEN_TASK, token?.taskId?.value)
+            putExtra(
+                EXTRA_TOKEN_TASK,
+                token?.taskId?.value ?: ""
+            )
         }
 
         val openPending = PendingIntent.getActivity(
@@ -383,6 +386,6 @@ class FluxTransferService : Service() {
 
             Intent(context, FluxTransferService::class.java)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_NAME, name)
+                .putExtra(EXTRA_NAME, name ?: "")
     }
 }
