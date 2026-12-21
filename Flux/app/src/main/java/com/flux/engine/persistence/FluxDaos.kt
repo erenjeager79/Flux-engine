@@ -77,6 +77,46 @@ interface FluxTaskDao {
 
     @Query("DELETE FROM flux_tasks WHERE id = :id")
     suspend fun deleteById(id: String): Int
+
+    /** F4.4: invalidate a generation (cancel protocol step 3):
+     *  stale workers' checkpoint CAS must fail afterwards. */
+    @Query(
+        """
+        UPDATE flux_tasks
+        SET generation = :newGeneration,
+            updatedEpochMs = :now
+        WHERE id = :id
+          AND generation = :generation
+          AND state = :expectedState
+        """
+    )
+    suspend fun invalidateGeneration(
+        id: String,
+        generation: Long,
+        newGeneration: Long,
+        expectedState: String,
+        now: Long
+    ): Int
+
+    /** F4.4: resume atomically bumps generation and re-enters
+     *  DOWNLOADING from PAUSED (resume protocol steps 2/8). */
+    @Query(
+        """
+        UPDATE flux_tasks
+        SET generation = :newGeneration,
+            state = 'DOWNLOADING',
+            updatedEpochMs = :now
+        WHERE id = :id
+          AND generation = :generation
+          AND state = 'PAUSED'
+        """
+    )
+    suspend fun resumeTransition(
+        id: String,
+        generation: Long,
+        newGeneration: Long,
+        now: Long
+    ): Int
 }
 
 @Dao
