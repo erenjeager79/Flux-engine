@@ -79,7 +79,7 @@ class FluxFileNameResolverTest {
 
         assertEquals(
 
-            "video.mp4",
+            "clip.mp4",
 
             resolve(
 

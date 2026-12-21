@@ -112,8 +112,18 @@ object FluxFileNameResolver {
         val rest = header.substring(at + marker.length)
             .substringBefore(';').trim().trim('"')
 
-        val payload = rest.substringAfter("''", rest)
-            .substringAfter("'", rest)
+        // RFC 5987: charset'language'percent-encoded-value.
+        val firstQuote = rest.indexOf('\'')
+        val secondQuote = if (firstQuote >= 0) {
+            rest.indexOf('\'', firstQuote + 1)
+        } else {
+            -1
+        }
+        val payload = if (secondQuote >= 0) {
+            rest.substring(secondQuote + 1)
+        } else {
+            rest
+        }
 
         val decoded = percentDecode(payload)
         return decoded.takeIf { it.isNotBlank() }
