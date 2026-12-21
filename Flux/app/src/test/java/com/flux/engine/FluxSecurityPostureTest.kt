@@ -34,8 +34,12 @@ class FluxSecurityPostureTest {
     }
 
     @Test
-    fun exactlyTheSixBoundedPermissions() {
+    fun exactlyTheSixBoundedPermissionsPlusAndroidxReceiver() {
 
+        // androidx.core's library manifest merges in its
+        // own signature-level DYNAMIC_RECEIVER_NOT_EXPORTED
+        // permission (auto-granted, not user-facing). Any
+        // other extra permission still fails this test.
         assertEquals(
             setOf(
                 "android.permission.INTERNET",
@@ -44,7 +48,9 @@ class FluxSecurityPostureTest {
                 "android.permission" +
                     ".FOREGROUND_SERVICE_DATA_SYNC",
                 "android.permission.POST_NOTIFICATIONS",
-                "android.permission.RECEIVE_BOOT_COMPLETED"
+                "android.permission.RECEIVE_BOOT_COMPLETED",
+                "com.flux.engine.passive" +
+                    ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
             ),
             requestedPermissions()
         )
