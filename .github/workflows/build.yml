@@ -238,6 +238,9 @@ jobs:
           PY
 
       - name: Compile and execute regression tests
+        # Round 12: a hung test must fail fast with
+        # annotations, never burn a runner for 25 min.
+        timeout-minutes: 12
         run: |
           set -euo pipefail
 
@@ -417,7 +420,7 @@ jobs:
 
           python3 scripts/check_test_reports.py \
             Flux/app/build/test-results/testDebugUnitTest \
-            --minimum 478
+            --minimum 479
 
       - name: Assemble Android APK
         run: |

@@ -93,6 +93,32 @@ class FluxNetworkLossTest {
     }
 
     @Test
+    fun parkBudgetIsBounded() {
+
+        // Parking must be generous (airplane toggles)
+        // yet finite: at/after the cap the counted
+        // retry path (and ultimately a resumable
+        // terminal state) takes over.
+        assertFalse(
+            FluxNetworkLoss.parkBudgetExceeded(0L)
+        )
+        assertFalse(
+            FluxNetworkLoss.parkBudgetExceeded(
+                FluxNetworkLoss.MAX_NETWORK_WAIT_MS - 1L
+            )
+        )
+        assertTrue(
+            FluxNetworkLoss.parkBudgetExceeded(
+                FluxNetworkLoss.MAX_NETWORK_WAIT_MS
+            )
+        )
+        assertTrue(
+            FluxNetworkLoss.MAX_NETWORK_WAIT_MS >=
+                120_000L
+        )
+    }
+
+    @Test
     fun backoffEscalatesAndCaps() {
         assertEquals(1_000L, FluxNetworkLoss.backoffMs(0))
         assertEquals(2_000L, FluxNetworkLoss.backoffMs(1))

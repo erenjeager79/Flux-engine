@@ -1149,6 +1149,7 @@ class FluxEngine(
                             // consumed while the radio/DNS
                             // is down.
                             var networkWaits = 0
+                            var networkWaitMs = 0L
 
                             while (true) {
 
@@ -1194,7 +1195,11 @@ class FluxEngine(
 
                                     if (
                                         FluxNetworkLoss
-                                            .isNetworkLoss(e)
+                                            .isNetworkLoss(e) &&
+                                        !FluxNetworkLoss
+                                            .parkBudgetExceeded(
+                                                networkWaitMs
+                                            )
                                     ) {
 
                                         // Round 12 (owner
@@ -1221,14 +1226,16 @@ class FluxEngine(
 
                                         awaitResume()
 
-                                        waitRetry(
+                                        val parkMs =
                                             FluxNetworkLoss
                                                 .backoffMs(
                                                     networkWaits
                                                 )
-                                        )
+
+                                        waitRetry(parkMs)
 
                                         networkWaits++
+                                        networkWaitMs += parkMs
 
                                         awaitResume()
 
@@ -1400,6 +1407,7 @@ class FluxEngine(
 
         var attempt = 0
         var networkWaits = 0
+        var networkWaitMs = 0L
 
         while (true) {
 
@@ -1409,7 +1417,11 @@ class FluxEngine(
                 return operation()
             } catch (e: IOException) {
 
-                if (FluxNetworkLoss.isNetworkLoss(e)) {
+                if (FluxNetworkLoss.isNetworkLoss(e) &&
+                    !FluxNetworkLoss.parkBudgetExceeded(
+                        networkWaitMs
+                    )
+                ) {
 
                     // Round 12: opening/probing while the
                     // radio or DNS is down parks with
@@ -1419,13 +1431,14 @@ class FluxEngine(
 
                     awaitResume()
 
-                    waitRetry(
-                        FluxNetworkLoss.backoffMs(
-                            networkWaits
-                        )
+                    val parkMs = FluxNetworkLoss.backoffMs(
+                        networkWaits
                     )
 
+                    waitRetry(parkMs)
+
                     networkWaits++
+                    networkWaitMs += parkMs
 
                     awaitResume()
 

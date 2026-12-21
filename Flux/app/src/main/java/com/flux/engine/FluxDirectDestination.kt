@@ -117,7 +117,13 @@ object FluxDirectDestination {
 
             val pattern = byteArrayOf(9, 8, 7, 6)
 
-            val randomAccess =
+            // Write phase on the "rw" descriptor. NOTE:
+            // an AutoCloseOutputStream channel is
+            // WRITE-ONLY even over an "rw" fd — positional
+            // readback on it throws. Readback therefore
+            // uses a separate "r" handle below, which
+            // doubles as the reopening proof.
+            val written =
                 ParcelFileDescriptor
                     .AutoCloseOutputStream(descriptor)
                     .use { stream ->
@@ -126,12 +132,12 @@ object FluxDirectDestination {
 
                         channel.truncate(0L)
 
-                        channel.write(
+                        val first = channel.write(
                             ByteBuffer.wrap(pattern), 0L
                         )
 
                         // Positional overwrite mid-buffer.
-                        channel.write(
+                        val second = channel.write(
                             ByteBuffer.wrap(
                                 byteArrayOf(42)
                             ),
@@ -140,23 +146,17 @@ object FluxDirectDestination {
 
                         channel.force(false)
 
-                        val back = ByteBuffer.allocate(4)
-
-                        val read =
-                            channel.read(back, 0L) == 4
-
-                        read &&
-                            back.array().contentEquals(
-                                byteArrayOf(9, 8, 42, 6)
-                            )
+                        first == 4 && second == 1
                     }
 
-            if (!randomAccess) {
+            if (!written) {
                 return false
             }
 
-            // Reopening: a fresh read handle sees the
-            // bytes after close (durability + reopen).
+            // Reopening + positional readback on a fresh
+            // read handle (durability + reopen evidence).
+            // Zero-progress reads fail the probe (stage
+            // fallback) instead of ever spinning.
             val reopened =
                 resolver.openFileDescriptor(uri, "r")
                     ?.use { pfd ->
@@ -164,31 +164,33 @@ object FluxDirectDestination {
                         FileInputStream(pfd.fileDescriptor)
                             .use { input ->
 
-                                val kept = ByteArray(4)
+                                val channel = input.channel
 
-                                var off = 0
+                                val back =
+                                    ByteBuffer.allocate(4)
 
-                                while (off < 4) {
+                                var off = 0L
 
-                                    val n = input.read(
-                                        kept, off, 4 - off
+                                while (off < 4L &&
+                                    back.hasRemaining()
+                                ) {
+
+                                    val n = channel.read(
+                                        back, off
                                     )
 
-                                    // Zero progress is
-                                    // treated as EOF: a
-                                    // provider/shadow that
-                                    // spins on 0 must fail
-                                    // the probe (stage
-                                    // fallback), never hang.
                                     if (n <= 0) break
 
                                     off += n
                                 }
 
-                                off == 4 && kept
-                                    .contentEquals(
-                                        byteArrayOf(9, 8, 42, 6)
-                                    )
+                                off == 4L &&
+                                    back.array()
+                                        .contentEquals(
+                                            byteArrayOf(
+                                                9, 8, 42, 6
+                                            )
+                                        )
                             }
                     } ?: false
 

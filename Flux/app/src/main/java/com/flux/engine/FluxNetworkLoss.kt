@@ -57,6 +57,23 @@ object FluxNetworkLoss {
     }
 
     /**
+     * Total per-lease network-wait budget (round 12
+     * refinement): parking is unbounded in spirit
+     * (DM Pro-class), but a hard accumulated cap keeps
+     * semantics testable and prevents a permanently
+     * dead route from parking a transfer forever with
+     * no terminal state. 180 s covers airplane toggles
+     * and DNS revalidation by two orders of magnitude;
+     * beyond it the existing counted-retry path runs
+     * and the durable session preserves bytes for a
+     * manual (or next-launch) resume.
+     */
+    const val MAX_NETWORK_WAIT_MS = 180_000L
+
+    fun parkBudgetExceeded(accumulatedWaitMs: Long): Boolean =
+        accumulatedWaitMs >= MAX_NETWORK_WAIT_MS
+
+    /**
      * Parking backoff: 1s, 2s, 4s, 8s, 16s, then capped at
      * 30s. Worst-case added latency after the network
      * returns is one capped sleep plus connect time.
