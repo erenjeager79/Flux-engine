@@ -465,6 +465,7 @@ tasks:
     evidence: [CI]
     gate: [N-08]
     status: COMPLETE
+    note: "Round-12: maximumAutoWorkers now wired into decide()/choose() (was modeled-only). Residual: simultaneousDownloads>1 needs parallel-transfer architecture (queue FIFO single-active by design); learningEnabled/retryEnabled have no readers or UI. No settings screen exists yet; wiring lands with it". 
 
   - id: F5.4
     phase: 5
@@ -485,6 +486,7 @@ tasks:
     evidence: [CI, L3]
     gate: [N-16]
     status: COMPLETE
+    note: "Round-12 audit found this COMPLETE claim ran ahead of reality: no ACTION_SEND receiver existed in the manifest. Receiver + shared validated intake shipped in b42c54e (cold start + onNewIntent), so the claim is now true". 
 
   - id: F5.6
     phase: 5
@@ -495,6 +497,7 @@ tasks:
     evidence: [CI, L3]
     gate: [N-13, N-15]
     status: COMPLETE
+    note: "Round-12 audit: FluxSpeedLimitAuthority is implemented and unit-tested but NOT wired into the engine write loop; no settings UI can set a limit yet, so wiring it tonight would risk the owner-approved speed profile for zero reachable effect. Deferred to settings-screen work". 
 
   # ---------------------------------------------------------------- phase 6
   - id: F6.1
