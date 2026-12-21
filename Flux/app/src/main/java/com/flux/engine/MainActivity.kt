@@ -1839,8 +1839,8 @@ class MainActivity : Activity() {
                         cpUrl,
                         activeSessionEtag,
                         cpTotal,
-                        activeSessionLastModified,
                         task.snapshotCoverage(),
+                        activeSessionLastModified,
                         "bg_checkpoint"
                     )
 
