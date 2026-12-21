@@ -161,7 +161,7 @@ where extractable; real proof = owner round-5 retest script
 immediate recents-clear → reopen → offer/reattach; invalid
 Start tap with offer visible → offer must survive).
 
-## 5b. BUG-R5 — running-state recents-clear loses the transfer (OPEN, round 5)
+## 5b. BUG-R5 — running-state recents-clear loses the transfer (RECLASSIFIED round 6: background completion + missing Done history; Phase 9 shipped, owner retest owed)
 
 Owner round 5: paused -> clear -> reopen RESUMES correctly.
 Running (not paused) -> clear -> reopen loses link, stage
@@ -174,7 +174,13 @@ DO NOT GUESS-FIX: first ship an evidence journal
 (save/load/clear/discard-with-reason, viewable in-app),
 owner reproduces once, then fix the proven link. Bundle:
 prefill link field on the reattach branch as well.
-Queue (Phase 9) stays deferred until BUG-R5 passes retest.
+Owner round 6 confirmed the file IS in Downloads —
+the defect was missing in-app history after background
+completion, addressed by Phase 9's FluxDownloadHistoryStore.
+The evidence journal was NOT built (owner directed
+proceeding); it remains the first step if a future
+running-clear truly loses bytes. (Previous deferral
+sentence superseded by owner direction.)
 
 ## 6. Step 16 — Cronet & native optimization (owner text, verbatim)
 

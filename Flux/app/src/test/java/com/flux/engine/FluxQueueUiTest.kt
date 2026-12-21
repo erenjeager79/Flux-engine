@@ -1,0 +1,222 @@
+package com.flux.engine
+
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.TextView
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.File
+
+/**
+ * Phase 9 queue UI (Robolectric): a persisted queue
+ * survives relaunch — the head item auto-starts, waiting
+ * items are listed with REMOVE, removing drops exactly
+ * that item, and completed-history rows render on
+ * relaunch (owner round 6: background-completed files
+ * previously left no in-app trace).
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class FluxQueueUiTest {
+
+    private fun storeDir(): File {
+        val app = RuntimeEnvironment.getApplication()
+        return File(app.noBackupFilesDir, "transfer-session")
+    }
+
+    /**
+     * Same isolation as FluxBugR4Test: the process-scoped
+     * controller singleton can leak an active engine
+     * between tests in one sandbox. Reset it, and clear
+     * queue/history/session records for determinism.
+     */
+    @Before
+    fun resetState() {
+
+        val controller = FluxTaskRegistry.controller
+        val running = controller.active
+
+        if (running != null) {
+
+            running.cancel()
+            controller.finish(running)
+        }
+
+        val dir = storeDir()
+        FluxTransferQueueStore.clear(dir)
+        FluxDownloadHistoryStore.clear(dir)
+        FluxTransferSessionStore.clear(dir)
+    }
+
+    private fun findButton(root: View, text: String): Button? {
+
+        if (root is Button && root.text.toString() == text) {
+            return root
+        }
+
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findButton(root.getChildAt(i), text)
+                    ?.let { return it }
+            }
+        }
+
+        return null
+    }
+
+    private fun hasTextContaining(root: View, needle: String): Boolean {
+
+        if (root is TextView &&
+            root.text?.toString()?.contains(needle) == true
+        ) {
+            return true
+        }
+
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                if (hasTextContaining(
+                        root.getChildAt(i), needle
+                    )
+                ) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private fun launch(): Pair<
+        org.robolectric.android.controller.ActivityController<MainActivity>,
+        MainActivity
+    > {
+
+        val controller =
+            Robolectric.buildActivity(MainActivity::class.java)
+                .setup()
+        return controller to controller.get()
+    }
+
+    @Test
+    fun seededQueueAutoStartsHeadAndListsWaiting() {
+
+        val first = "https://example.com/first.bin"
+        val second = "https://example.com/second.bin"
+
+        FluxTransferQueueStore.save(
+            storeDir(),
+            listOf(
+                FluxQueuedItem(first),
+                FluxQueuedItem(second)
+            )
+        )
+
+        val (controller, activity) = launch()
+
+        try {
+
+            // Head item left the persisted queue (it is
+            // the active transfer); second still waits.
+            assertEquals(
+                listOf(FluxQueuedItem(second)),
+                FluxTransferQueueStore.load(storeDir())
+            )
+
+            val root = activity.window.decorView
+
+            assertTrue(
+                "waiting row must name the queued file",
+                hasTextContaining(root, "second.bin")
+            )
+
+            assertNotNull(
+                "REMOVE button expected for waiting item",
+                findButton(root, "REMOVE")
+            )
+
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun removeButtonDropsWaitingItem() {
+
+        val first = "https://example.com/first.bin"
+        val second = "https://example.com/second.bin"
+
+        FluxTransferQueueStore.save(
+            storeDir(),
+            listOf(
+                FluxQueuedItem(first),
+                FluxQueuedItem(second)
+            )
+        )
+
+        val (controller, activity) = launch()
+
+        try {
+
+            val remove = findButton(
+                activity.window.decorView, "REMOVE"
+            )
+            assertNotNull(remove)
+
+            remove!!.performClick()
+
+            assertTrue(
+                FluxTransferQueueStore
+                    .load(storeDir()).isEmpty()
+            )
+            assertFalse(
+                hasTextContaining(
+                    activity.window.decorView, "second.bin"
+                )
+            )
+
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun completedHistoryShownOnRelaunch() {
+
+        FluxDownloadHistoryStore.append(
+            storeDir(),
+            FluxHistoryEntry(
+                url = "https://example.com/already-done.bin",
+                displayName = "already-done.bin",
+                bytes = 161980000L,
+                sha256 = "a".repeat(64),
+                completedAtMillis = 1700000000000L
+            )
+        )
+
+        val (controller, activity) = launch()
+
+        try {
+
+            assertTrue(
+                "Done row must appear after relaunch",
+                hasTextContaining(
+                    activity.window.decorView,
+                    "already-done.bin"
+                )
+            )
+
+        } finally {
+            controller.close()
+        }
+    }
+}

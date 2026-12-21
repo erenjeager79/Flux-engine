@@ -88,6 +88,20 @@ class MainActivity : Activity() {
     private lateinit var cancel: Button
     private lateinit var pauseResume: Button
 
+    // Phase 9 queue (PACKAGE-COMPARISON design): sequential
+    // FIFO, one active transfer; pending items persist in
+    // FluxTransferQueueStore and drain automatically when
+    // the active transfer completes or is discarded.
+    private val queueItems = mutableListOf<FluxQueuedItem>()
+
+    private lateinit var queueContainer: LinearLayout
+    private lateinit var historyContainer: LinearLayout
+    private lateinit var pauseAll: Button
+    private lateinit var resumeAll: Button
+
+    private var activeQueueLabel: TextView? = null
+    private var activeQueueName = ""
+
     // F4.11 durable session state (survives process death
     // via FluxTransferSessionStore on disk; these fields
     // are only the in-process mirrors).
@@ -207,6 +221,187 @@ class MainActivity : Activity() {
         pauseResume.text = "Resume Download"
     }
 
+    // Phase 9: --- queue + history helpers ----------------
+
+    private fun persistQueue() {
+
+        try {
+
+            FluxTransferQueueStore.save(
+                sessionDir(),
+                queueItems.toList()
+            )
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun queueDisplayName(url: String): String {
+
+        val guessed = URLUtil.guessFileName(url, null, null)
+        return guessed?.takeIf { it.isNotBlank() }
+            ?: url.substringAfterLast('/').ifBlank { url }
+    }
+
+    /** Rebuilds the waiting-queue rows (+ active row). */
+    private fun refreshQueueUi() {
+
+        if (!::queueContainer.isInitialized) return
+
+        queueContainer.removeAllViews()
+        activeQueueLabel = null
+
+        if (engine != null || activeSessionUrl != null) {
+
+            val name = activeQueueName.ifBlank {
+                activeSessionUrl?.let { queueDisplayName(it) }
+                    ?: "Active download"
+            }
+
+            val label = TextView(this).apply {
+
+                text = "Downloading: $name"
+                textSize = 14f
+                setTextColor(Color.parseColor("#42D6A4"))
+                setPadding(0, dp(6), 0, dp(6))
+            }
+
+            activeQueueLabel = label
+            queueContainer.addView(label)
+        }
+
+        if (queueItems.isEmpty()) {
+
+            if (activeQueueLabel == null) {
+
+                val empty = TextView(this).apply {
+
+                    text = "Queue empty"
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#97A5BC"))
+                    setPadding(0, dp(6), 0, dp(6))
+                }
+
+                queueContainer.addView(empty)
+            }
+
+            return
+        }
+
+        queueItems.forEachIndexed { index, item ->
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val label = TextView(this).apply {
+
+                text = "${index + 1}. " +
+                    "${queueDisplayName(item.url)} — Queued"
+                textSize = 14f
+                setTextColor(Color.parseColor("#F1F5F9"))
+                setPadding(0, dp(6), dp(8), dp(6))
+            }
+
+            val remove = Button(this).apply {
+
+                text = "REMOVE"
+                textSize = 13f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#713344"))
+            }
+
+            remove.setOnClickListener {
+
+                val removed = queueItems.removeAt(index)
+                persistQueue()
+                refreshQueueUi()
+
+                status.text = "Removed from queue: " +
+                    queueDisplayName(removed.url)
+            }
+
+            row.addView(
+                label,
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            row.addView(remove, -2, dp(40))
+
+            queueContainer.addView(row)
+        }
+    }
+
+    /** Rebuilds the Done/history rows (newest first). */
+    private fun refreshHistoryUi() {
+
+        if (!::historyContainer.isInitialized) return
+
+        historyContainer.removeAllViews()
+
+        val entries = try {
+
+            FluxDownloadHistoryStore.load(sessionDir())
+
+        } catch (_: Exception) {
+
+            emptyList()
+        }
+
+        if (entries.isEmpty()) {
+
+            val empty = TextView(this).apply {
+
+                text = "No completed downloads yet"
+                textSize = 14f
+                setTextColor(Color.parseColor("#97A5BC"))
+                setPadding(0, dp(6), 0, dp(6))
+            }
+
+            historyContainer.addView(empty)
+            return
+        }
+
+        for (entry in entries.asReversed().take(20)) {
+
+            val label = TextView(this).apply {
+
+                text = "Done: ${entry.displayName} • " +
+                    mb(entry.bytes.toDouble())
+                textSize = 14f
+                setTextColor(Color.parseColor("#97A5BC"))
+                setPadding(0, dp(6), 0, dp(6))
+            }
+
+            historyContainer.addView(label)
+        }
+    }
+
+    /**
+     * Phase 9 drain: starts the head waiting item when the
+     * slot is free. A paused/offered active transfer blocks
+     * the queue (design decision 4) — drain is a no-op
+     * while `pendingResume` is set or a transfer is live.
+     */
+    private fun drainQueue() {
+
+        if (engine != null || pendingResume != null) return
+        if (queueItems.isEmpty()) return
+
+        val next = queueItems.removeAt(0)
+        persistQueue()
+        refreshQueueUi()
+
+        input.setText(next.url)
+
+        if (next.expectedHash.isNotEmpty()) {
+
+            expectedHashInput.setText(next.expectedHash)
+        }
+
+        download(next.url, null, next.expectedHash)
+    }
+
     /**
      * F4.11 round 3: this Activity instance is new, but
      * the process-scoped controller still owns a live
@@ -230,7 +425,8 @@ class MainActivity : Activity() {
         lastCheckpointBytes = previousBytes
 
         start.isEnabled = false
-        paste.isEnabled = false
+        // Phase 9: Paste stays enabled during a transfer —
+        // it enqueues waiting items instead of downloading.
         selector.isEnabled = false
         transport.isEnabled = false
         clearLearning.isEnabled = false
@@ -258,6 +454,12 @@ class MainActivity : Activity() {
         }
 
         bar.isIndeterminate = task.total < 0L
+
+        // Phase 9: show the reattached transfer + waiting
+        // queue (and prefill the link field — round-5 bundle).
+        activeSessionUrl?.let { activeQueueName =
+            queueDisplayName(it) }
+        refreshQueueUi()
 
         handler.removeCallbacks(monitor)
         handler.postDelayed(monitor, 500L)
@@ -572,6 +774,43 @@ class MainActivity : Activity() {
 
         pauseResume.isEnabled = false
 
+        // Phase 9 queue UI: waiting rows appear here;
+        // Paste & Download enqueues while busy, drains
+        // FIFO as transfers complete.
+        label(
+            "Queue",
+            17f,
+            "#F1F5F9"
+        )
+
+        queueContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        root.addView(queueContainer)
+
+        pauseAll = button(
+            "Pause all",
+            "#24395B"
+        )
+
+        resumeAll = button(
+            "Resume all",
+            "#2563EB"
+        )
+
+        label(
+            "History / Done",
+            17f,
+            "#F1F5F9"
+        )
+
+        historyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        root.addView(historyContainer)
+
         label(
             "Storage: Downloads / Flux",
             14f,
@@ -666,14 +905,76 @@ class MainActivity : Activity() {
 
             } else {
 
-                val link = clip.getItemAt(0)
+                val text = clip.getItemAt(0)
                     .coerceToText(this)
                     .toString()
-                    .trim()
 
-                input.setText(link)
+                // Phase 9: batch paste — one URL per line,
+                // HTTPS-only, duplicates skipped (existing
+                // queue/active URLs count as existing).
+                val existing = HashSet<String>().apply {
 
-                download(link)
+                    addAll(queueItems.map { it.url })
+
+                    activeSessionUrl?.let { add(it) }
+                }
+
+                val parsed = FluxPasteParser.parse(
+                    text, existing
+                )
+
+                if (parsed.valid.isEmpty()) {
+
+                    status.text = if (parsed.invalid.isNotEmpty()) {
+
+                        "Invalid HTTPS URL"
+
+                    } else {
+
+                        "Clipboard is empty"
+                    }
+
+                } else {
+
+                    val hash = expectedHashInput
+                        .text.toString().trim()
+
+                    input.setText(parsed.valid.first())
+
+                    if (engine == null && queueItems.isEmpty()) {
+
+                        // Idle: first link starts now, the
+                        // rest wait FIFO behind it.
+                        val rest = parsed.valid.drop(1)
+
+                        queueItems.addAll(
+                            rest.map {
+                                FluxQueuedItem(it, hash)
+                            }
+                        )
+                        persistQueue()
+                        refreshQueueUi()
+
+                        download(parsed.valid.first())
+
+                    } else {
+
+                        // Busy (or an offer blocks the slot):
+                        // everything waits in FIFO order.
+                        queueItems.addAll(
+                            parsed.valid.map {
+                                FluxQueuedItem(it, hash)
+                            }
+                        )
+                        persistQueue()
+                        refreshQueueUi()
+
+                        status.text = "Queued " +
+                            parsed.valid.size +
+                            " download(s) — " +
+                            queueItems.size + " waiting"
+                    }
+                }
             }
         }
 
@@ -787,6 +1088,58 @@ class MainActivity : Activity() {
                 "Finalizing publication..."
             }
         }
+        // Phase 9: Pause all / Resume all. Pause all only
+        // ever pauses (no toggle); Resume all resumes the
+        // live paused transfer, the durable offer, or —
+        // when idle — drains the waiting queue.
+        pauseAll.setOnClickListener {
+
+            val current = engine
+
+            if (current != null && !current.isPaused()) {
+
+                pauseResume.performClick()
+            }
+        }
+
+        resumeAll.setOnClickListener {
+
+            val current = engine
+
+            when {
+
+                engine == null && pendingResume != null ->
+
+                    pauseResume.performClick()
+
+                current != null && current.isPaused() ->
+
+                    pauseResume.performClick()
+
+                engine == null ->
+
+                    drainQueue()
+
+                else -> {
+                    // Live and running: nothing to resume.
+                }
+            }
+        }
+
+        // Phase 9: restore persisted queue + Done history
+        // before relaunch decisions (reattach / offer /
+        // drain) render or act on them.
+        queueItems.clear()
+        queueItems.addAll(
+            try {
+                FluxTransferQueueStore.load(sessionDir())
+            } catch (_: Exception) {
+                emptyList()
+            }
+        )
+        refreshQueueUi()
+        refreshHistoryUi()
+
         // F4.11 round 3 relaunch logic: if the process
         // survived (e.g. recents-clear kept it cached), a
         // transfer may still be running under the
@@ -802,6 +1155,15 @@ class MainActivity : Activity() {
         } else {
 
             offerResumeIfAvailable()
+
+            // Phase 9: idle relaunch with waiting items
+            // (process died while transfers queued) —
+            // start draining unless a resume offer is
+            // blocking the slot.
+            if (pendingResume == null) {
+
+                drainQueue()
+            }
         }
     }
 
@@ -834,16 +1196,29 @@ class MainActivity : Activity() {
                 cancel.isEnabled = false
                 pauseResume.isEnabled = false
 
-                status.text = if (
+                val finishedCompleted =
                     task.total > 0L &&
                         task.downloaded.get() >= task.total
-                ) {
+
+                status.text = if (finishedCompleted) {
 
                     "Completed"
 
                 } else {
 
                     "Stopped"
+                }
+
+                // Phase 9: reflect any background Done
+                // record, and drain the queue when the
+                // finished-under-us transfer frees the slot.
+                activeQueueName = ""
+                refreshQueueUi()
+                refreshHistoryUi()
+
+                if (finishedCompleted) {
+
+                    drainQueue()
                 }
 
                 return
@@ -898,6 +1273,28 @@ class MainActivity : Activity() {
                 task.tailSplits.get() +
                 " | Stalls: " +
                 task.metrics.stalls.get()
+
+            // Phase 9: live queue row percentage.
+            activeQueueLabel?.let { row ->
+
+                val pct = if (total > 0L) {
+
+                    (done * 100L / total).coerceIn(0L, 100L)
+
+                } else {
+
+                    -1L
+                }
+
+                row.text = if (pct >= 0L) {
+
+                    "Downloading: $activeQueueName — $pct%"
+
+                } else {
+
+                    "Downloading: $activeQueueName"
+                }
+            }
 
             // F4.11 + BUG-R4: the monitor owns the status
             // line during a live transfer — stale texts
@@ -989,7 +1386,8 @@ class MainActivity : Activity() {
 
     private fun download(
         link: String,
-        resume: FluxTransferSession? = null
+        resume: FluxTransferSession? = null,
+        expectedHashOverride: String? = null
     ) {
 
         if (engine != null) return
@@ -1013,9 +1411,10 @@ class MainActivity : Activity() {
             return
         }
 
-        val expectedHash = expectedHashInput
-            .text.toString()
-            .trim()
+        // Phase 9: queued items carry the hash captured
+        // at enqueue time; direct starts read the field.
+        val expectedHash = expectedHashOverride
+            ?: expectedHashInput.text.toString().trim()
 
         if (
             expectedHash.isNotEmpty() &&
@@ -1146,7 +1545,8 @@ class MainActivity : Activity() {
         sampleGeneration = 0
 
         start.isEnabled = false
-        paste.isEnabled = false
+        // Phase 9: Paste stays enabled — while busy it
+        // enqueues waiting items (batch paste included).
         selector.isEnabled = false
         transport.isEnabled = false
         clearLearning.isEnabled = false
@@ -1154,6 +1554,10 @@ class MainActivity : Activity() {
         cancel.isEnabled = true
         pauseResume.isEnabled = true
         pauseResume.text = "Pause Download"
+
+        // Phase 9: name the active queue row.
+        activeQueueName = queueDisplayName(url.toString())
+        refreshQueueUi()
 
         status.text = "Connecting..."
         speed.text = "0.00 MB/s"
@@ -1679,6 +2083,29 @@ class MainActivity : Activity() {
 
                 completedSuccessfully = true
 
+                // Phase 9/history (owner round 6): record
+                // the publication NOW, on the transfer
+                // thread — if this Activity is already
+                // destroyed (recents-clear mid-download),
+                // the Done entry still persists for the
+                // next relaunch instead of vanishing.
+                try {
+
+                    FluxDownloadHistoryStore.append(
+                        sessionDir(),
+                        FluxHistoryEntry(
+                            url = url.toString(),
+                            displayName = actualName,
+                            bytes = result.bytes,
+                            sha256 = integrity.sha256,
+                            completedAtMillis =
+                                System.currentTimeMillis()
+                        )
+                    )
+
+                } catch (_: Exception) {
+                }
+
                 task.finish()
 
                 val elapsed =
@@ -1746,6 +2173,8 @@ class MainActivity : Activity() {
                     } else {
                         "Completed • Size checked"
                     }
+
+                    refreshHistoryUi()
 
                     lastHash = integrity.sha256
 
@@ -1985,6 +2414,32 @@ class MainActivity : Activity() {
                     verifying = false
                     cancel.isEnabled = false
                     pauseResume.isEnabled = false
+
+                    // Phase 9: the active row is gone;
+                    // waiting rows remain visible.
+                    activeQueueName = ""
+                    refreshQueueUi()
+
+                    // Phase 9 drain (design decision 1):
+                    // completion or explicit cancel frees
+                    // the slot for the next FIFO item.
+                    // Failures deliberately do NOT drain —
+                    // the preserved session blocks the
+                    // queue until resumed/discarded, and
+                    // the waiting items stay listed.
+                    if (pendingRestartUrl == null &&
+                        (completedSuccessfully ||
+                            userRequestedDiscard)
+                    ) {
+
+                        drainQueue()
+
+                    } else if (queueItems.isNotEmpty()) {
+
+                        status.text = status.text.toString() +
+                            " — " + queueItems.size +
+                            " queued waiting"
+                    }
                 }
             }
 

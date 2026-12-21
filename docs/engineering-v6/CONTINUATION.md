@@ -8,7 +8,7 @@ CURRENT SIGNING IDENTITY: CI debug certificate per run (fingerprint in artifact 
 CURRENT VERIFIED TEST COUNT: 406 (floor `--minimum 406` in .github/workflows/build.yml)
 CURRENT CHECKPOINT: Phases 0–6 implementation complete to CI/L2 evidence; Phase 8 F8.1–F8.4 complete; autonomous work exhausted — remainder is owner-gated (below)
 LAST COMPLETED MICRO-TASKS: F8.1 review (4 defects fixed), F8.2 security audit, F8.3 traceability, F8.4 deliverables pack + benchmark APK, F0.1/F0.4 memory completion, F8.5 RC assessment (NOT PASSED — blocked)
-NEXT MICRO-TASK: BUG-R4 recents-cycling fix per MASTER-PROMPT.md SS5 (owner round 4 report), owner round-5 retest, THEN Phase 9 queue. MASTER-PROMPT.md is the continuation contract — read it first every session.
+NEXT MICRO-TASK: owner round-7 retest of Phase 9 queue + Done history (FIFO drain, batch paste, background-finish Done row; MASTER-PROMPT.md SS5b + F4.11 round 6), then F7.1/F7.2 owner device work. MASTER-PROMPT.md is the continuation contract — read it first every session.
 OPEN RELEASE BLOCKERS: F7.1, F7.2 (owner device/approvals); F4.11 device report; release signing identity. V1.0 RC gate evaluated in F8.5-RC-ASSESSMENT.md: NOT PASSED
 UNVERIFIED FEATURES: everything at L3 — background/screen-off behaviour, fsync semantics on device, visual UI, all competitive performance claims. No device verification has occurred
 KNOWN PERFORMANCE LIMITATIONS: V2 policies (burst/adaptive/range/tail/storage-gate) implemented but flag-OFF by default on F3.7 evidence; Cronet rejected on size (F6.2); native rejected on Amdahl bounds (F6.4)
