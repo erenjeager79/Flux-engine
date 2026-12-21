@@ -269,6 +269,14 @@ class FluxQueueUiTest {
 
             target.callOnClick()
 
+            // AlertController.ButtonHandler posts the
+            // click as a Handler message; it only runs
+            // when the looper idles AFTER the click
+            // (CI evidence: listeners present, but the
+            // removal handler never fired without this).
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
             // Evidence first: the handler persists the
             // queue synchronously, so an empty store right
             // now proves the confirm handler ran (the
