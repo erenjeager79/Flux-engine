@@ -381,6 +381,22 @@ jobs:
 
           print(text)
 
+          # Surface assertion failures as workflow
+          # annotations so they are readable via the
+          # Checks API even when raw logs/artifacts
+          # are unavailable.
+          for failure in failures[:10]:
+
+              clean = failure.replace(
+                  "%", "%25"
+              ).replace(
+                  "\r", " "
+              ).replace(
+                  "\n", " | "
+              )
+
+              print(f"::error::{clean[:900]}")
+
           (output / "tests.md").write_text(text)
 
           with open(
