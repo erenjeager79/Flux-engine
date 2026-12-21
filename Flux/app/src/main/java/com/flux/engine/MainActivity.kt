@@ -86,6 +86,7 @@ class MainActivity : Activity() {
     private lateinit var paste: Button
     private lateinit var start: Button
     private lateinit var cancel: Button
+    private lateinit var pauseResume: Button
 
     private var started = 0L
     private var previousTime = 0L
@@ -387,6 +388,15 @@ class MainActivity : Activity() {
 
         cancel.isEnabled = false
 
+        // F4.11 owner-device feedback: pause/resume for
+        // the live transfer (in-process transport pause).
+        pauseResume = button(
+            "Pause Download",
+            "#24395B"
+        )
+
+        pauseResume.isEnabled = false
+
         label(
             "Storage: Downloads / Flux",
             14f,
@@ -499,6 +509,28 @@ class MainActivity : Activity() {
             )
         }
 
+        pauseResume.setOnClickListener {
+
+            val current = engine ?: return@setOnClickListener
+
+            if (current.isPaused()) {
+
+                current.resume()
+
+                pauseResume.text = "Pause Download"
+
+                status.text = "Resuming..."
+
+            } else {
+
+                current.pause()
+
+                pauseResume.text = "Resume Download"
+
+                status.text = "Paused"
+            }
+        }
+
         cancel.setOnClickListener {
 
             val current = engine
@@ -506,6 +538,8 @@ class MainActivity : Activity() {
             FluxTaskRegistry.controller.cancelActive()
 
             cancel.isEnabled = false
+
+            pauseResume.isEnabled = false
 
             status.text = if (
                 current?.isCancelled() == true
@@ -574,6 +608,19 @@ class MainActivity : Activity() {
                 task.tailSplits.get() +
                 " | Stalls: " +
                 task.metrics.stalls.get()
+
+            // F4.11: honest paused state in the status line.
+            if (task.isPaused()) {
+
+                status.text = "Paused"
+
+            } else if (
+                status.text == "Paused" ||
+                status.text == "Resuming..."
+            ) {
+
+                status.text = "Downloading to private stage"
+            }
 
             if (total > 0) {
 
@@ -755,6 +802,8 @@ class MainActivity : Activity() {
         clearLearning.isEnabled = false
         input.isEnabled = false
         cancel.isEnabled = true
+        pauseResume.isEnabled = true
+        pauseResume.text = "Pause Download"
 
         status.text = "Connecting..."
         speed.text = "0.00 MB/s"
@@ -1490,6 +1539,7 @@ class MainActivity : Activity() {
 
                     verifying = false
                     cancel.isEnabled = false
+                    pauseResume.isEnabled = false
                 }
             }
 

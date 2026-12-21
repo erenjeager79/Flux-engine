@@ -56,6 +56,12 @@ class FluxTaskController(
 
     private var activeToken: FluxExecutionToken? = null
 
+    // F4.11 owner-device feedback: the last rendered
+    // diagnostics text, retained after finish so the
+    // Diagnostics action still shows the completed
+    // transfer instead of an empty snapshot.
+    private var lastDiagnosticsText: String? = null
+
     @Synchronized
     fun start(config: FluxTaskConfig): FluxEngine {
 
@@ -82,6 +88,7 @@ class FluxTaskController(
     fun finish(task: FluxEngine) {
 
         if (active === task) {
+            lastDiagnosticsText = task.diagnosticsText()
             activeToken?.let { registry.release(it) }
             active = null
             activeToken = null
@@ -101,6 +108,7 @@ class FluxTaskController(
         }
 
         if (activeToken == token) {
+            active?.let { lastDiagnosticsText = it.diagnosticsText() }
             active = null
             activeToken = null
         }
@@ -132,9 +140,11 @@ class FluxTaskController(
      * F5.2 (P16 SS06): authoritative UI snapshot bound to
      * the live execution. Fields the engine does not yet
      * publish (total bytes, rates) stay null and render
-     * honestly as indeterminate. Pause is not offered
-     * until the Room pause protocol is wired to the UI —
-     * no fake controls (P16 SS08).
+     * honestly as indeterminate. F4.11: in-process
+     * transport pause/resume is now real on the live
+     * generation (canPause/canResume reflect it); the
+     * Room pause protocol for process-death durability
+     * remains separate and is not claimed here.
      */
     @Synchronized
     fun cardSnapshot(
@@ -162,8 +172,8 @@ class FluxTaskController(
             averageBytesPerSecond = null,
             stableBytesPerSecond = null,
             activeWorkers = task.activeWorkers.get(),
-            canPause = false,
-            canResume = false,
+            canPause = true,
+            canResume = task.isPaused(),
             canCancel = true,
             canRetry = false,
             canOpen = false
@@ -178,7 +188,9 @@ class FluxTaskController(
         return if (task != null) {
             task.diagnosticsText()
         } else {
-            FluxDiagnostics.render(
+            // F4.11: after finish, show the completed
+            // transfer's diagnostics rather than zeros.
+            lastDiagnosticsText ?: FluxDiagnostics.render(
                 FluxDiagnostics.snapshot(
                     FluxMetrics(), null, null
                 )

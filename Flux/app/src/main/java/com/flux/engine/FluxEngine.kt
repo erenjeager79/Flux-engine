@@ -96,6 +96,15 @@ private class RangeRejected(message: String) :
 private class StorageWriteException(message: String) :
     IOException(message)
 
+/**
+ * F4.11 owner-device feedback: cooperative pause signal.
+ * Deliberately NOT an IOException: the worker retry path
+ * must never classify a pause as a transfer failure.
+ * Lease progress already committed to the scheduler is
+ * retained, so resume re-requests only the remainder.
+ */
+private class PausedSignal : Exception("Paused")
+
 class FluxEngine(
     private val client: OkHttpClient,
     private val learnedWorkers: Int = 4,
@@ -222,11 +231,65 @@ class FluxEngine(
 
     fun isCancelled(): Boolean = cancelled.get()
 
+    // F4.11: cooperative transport-level pause/resume for
+    // the live generation. Parallel workers abort the
+    // in-flight lease transfer (PausedSignal) and park in
+    // awaitResume(); scheduler lease bounds already reflect
+    // committed bytes, so resume re-requests only the
+    // remainder. Single-stream copies park in place with
+    // the stage channel open. Process-death durability
+    // remains the Room protocol layer (F4.x), unchanged.
+    private val pauseGate = Object()
+
+    @Volatile
+    private var pauseRequested = false
+
+    fun pause() {
+        synchronized(pauseGate) {
+            pauseRequested = true
+        }
+    }
+
+    fun resume() {
+        synchronized(pauseGate) {
+            pauseRequested = false
+            pauseGate.notifyAll()
+        }
+    }
+
+    fun isPaused(): Boolean = pauseRequested
+
+    private fun awaitResume() {
+        synchronized(pauseGate) {
+            while (pauseRequested && !cancelled.get()) {
+                try {
+                    pauseGate.wait(200L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+        checkRunning()
+    }
+
+    private fun throwIfPaused() {
+        if (pauseRequested) {
+            throw PausedSignal()
+        }
+    }
+
     fun cancel() {
 
         if (!controller.cancel()) return
 
         cancelled.set(true)
+
+        // Wake parked workers so cancellation is prompt
+        // even while paused (F4.11 pause support).
+        synchronized(pauseGate) {
+            pauseGate.notifyAll()
+        }
 
         scheduler?.stop()
 
@@ -521,6 +584,13 @@ class FluxEngine(
 
                 checkRunning()
 
+                // F4.11: single-stream pause parks in place;
+                // the stage channel and stream position are
+                // preserved exactly across resume.
+                if (pauseRequested) {
+                    awaitResume()
+                }
+
                 val count = source.read(buffer)
 
                 if (count == -1) break
@@ -663,6 +733,10 @@ class FluxEngine(
 
         checkRunning()
 
+        // F4.11: abort before opening a request while
+        // paused; the lease is re-transferred on resume.
+        throwIfPaused()
+
         val bounds = schedule.bounds(lease)
 
         val start = bounds.first
@@ -749,6 +823,11 @@ class FluxEngine(
                 while (true) {
 
                     checkRunning()
+
+                    // F4.11: committed bytes already advanced
+                    // the lease bounds; aborting here keeps
+                    // the remainder for resume re-request.
+                    throwIfPaused()
 
                     val current = schedule.bounds(lease)
 
@@ -932,7 +1011,9 @@ class FluxEngine(
 
         monitor.scheduleWithFixedDelay(
             {
-                if (!isCancelled()) {
+                // F4.11: a user pause is not a stall; the
+                // watchdog stays silent while paused.
+                if (!isCancelled() && !pauseRequested) {
 
                     watchdog.inspect(
                         downloaded.get(),
@@ -958,6 +1039,12 @@ class FluxEngine(
                         while (true) {
 
                             checkRunning()
+
+                            // F4.11: park idle workers before
+                            // claiming new leases while paused.
+                            if (pauseRequested) {
+                                awaitResume()
+                            }
 
                             if (failure.get() != null) break
 
@@ -986,6 +1073,18 @@ class FluxEngine(
                                     schedule.complete(lease)
 
                                     break
+
+                                } catch (e: PausedSignal) {
+
+                                    // F4.11: park until resume
+                                    // (or cancellation, which
+                                    // awaitResume rethrows as
+                                    // CancellationException).
+                                    // The inner loop then
+                                    // re-transfers the same
+                                    // lease; bounds reflect
+                                    // only uncommitted bytes.
+                                    awaitResume()
 
                                 } catch (e: IOException) {
 

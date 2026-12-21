@@ -433,7 +433,7 @@ tasks:
     evidence: [CI, L3]
     gate: [N-12]
     status: BLOCKED
-    blocker: owner device report (install + pause/resume/persist/background on hardware)
+    blocker: owner device retest round 2 — pause/resume button, background/screen-off, reboot recovery (round 1 evidence in F4.11-DEVICE-REPORT.md)
 
   # ---------------------------------------------------------------- phase 5
   - id: F5.1
