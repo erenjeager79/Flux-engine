@@ -36,7 +36,7 @@ class FluxResumeTest {
             ((i * 17 + 3) % 241).toByte()
         }
 
-    private class FixtureServer(
+    private inner class FixtureServer(
         val ignoreRange: AtomicBoolean = AtomicBoolean(false),
         val etag: AtomicReference<String> =
             AtomicReference("\"fixture-v1\""),
