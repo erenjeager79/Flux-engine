@@ -174,128 +174,22 @@ class FluxTransferService : Service() {
     }
 
     private fun postTerminal(engine: FluxEngine?) {
-
-        if (terminalPosted) return
-        terminalPosted = true
-
-        val cancelled = engine?.isCancelled() ?: false
-
-        val rendered = FluxNotificationPolicy.render(
-            displayName = displayName,
-            state = if (cancelled) "CANCELLED" else "DONE",
-            downloaded = engine?.downloaded?.get() ?: 0L,
-            total = null,
-            cancelled = cancelled
-        )
-
-        val manager = notificationManager()
-        manager?.notify(
-            NOTIFICATION_ID,
-            buildNotification(rendered, terminal = true)
-        )
+        // STUB for bisect
     }
 
-    private fun enterForeground() {
-
-        val rendered = FluxNotificationPolicy.render(
-            displayName = displayName,
-            state = "DOWNLOADING",
-            downloaded = controller.active?.downloaded?.get()
-                ?: 0L,
-            total = null
-        )
-
-        val notification = buildNotification(rendered)
-
-        if (
-            Build.VERSION.SDK_INT >=
-            Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-        ) {
-
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-
-        } else {
-
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        private fun enterForeground() {
+        // STUB for bisect
     }
 
-    private fun buildNotification(
+        private fun buildNotification(
         rendered: FluxNotificationPolicy.Rendered,
         terminal: Boolean = false
     ): Notification {
-
-        val openIntent = Intent(
-            this,
-            MainActivity::class.java
-        ).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_CLEAR_TASK
-            putExtra(
-                EXTRA_TOKEN_GENERATION,
-                token?.generation ?: -1L
-            )
-            putExtra(
-                EXTRA_TOKEN_TASK,
-                token?.taskId?.value ?: ""
-            )
-        }
-
-        val openPending = PendingIntent.getActivity(
-            this,
-            REQUEST_OPEN,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or
-                PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val builder = Notification.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(rendered.title)
-            .setContentText(rendered.body)
-            .setContentIntent(openPending)
-            .setOngoing(!terminal)
-            .setSilent(true)
-
-        val percent = rendered.progressPercent
-        if (percent != null) {
-            builder.setProgress(100, percent, false)
-        } else {
-            builder.setProgress(0, 0, true)
-        }
-
-        val current = token
-        if (current != null && !terminal) {
-
-            builder.addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_media_pause,
-                    "Pause",
-                    actionPendingIntent(
-                        ACTION_PAUSE, current, REQUEST_PAUSE
-                    )
-                ).build()
-            )
-
-            builder.addAction(
-                Notification.Action.Builder(
-                    android.R.drawable.ic_menu_close_clear_cancel,
-                    "Cancel",
-                    actionPendingIntent(
-                        ACTION_CANCEL, current, REQUEST_CANCEL
-                    )
-                ).build()
-            )
-        }
-
-        return builder.build()
+        // STUB for bisect
+        return Notification.Builder(this, CHANNEL_ID).build()
     }
 
-    private fun actionPendingIntent(
+        private fun actionPendingIntent(
         action: String,
         tokenRef: FluxExecutionToken,
         requestCode: Int
