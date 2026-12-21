@@ -34,6 +34,19 @@ class MainActivity : Activity() {
         .followRedirects(true)
         .followSslRedirects(false)
         .retryOnConnectionFailure(true)
+        // Round 12 (owner speed report): OkHttp's default
+        // pool holds only 5 idle connections. At 16
+        // workers doing lease churn (3-8 MB leases),
+        // connections beyond 5 were evicted and re-created
+        // (fresh TCP+TLS handshakes) instead of reused.
+        // 32 idle slots cover every worker.
+        .connectionPool(
+            okhttp3.ConnectionPool(
+                32,
+                5,
+                TimeUnit.MINUTES
+            )
+        )
         .build()
 
     private val h1Client by lazy {
@@ -44,7 +57,7 @@ class MainActivity : Activity() {
             )
             .connectionPool(
                 okhttp3.ConnectionPool(
-                    16,
+                    32,
                     5,
                     TimeUnit.MINUTES
                 )

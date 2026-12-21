@@ -92,7 +92,13 @@ object FluxPolicy {
             return FluxDecision(
                 selected.transport,
                 if (requestedWorkers == 0) {
-                    selected.workers.coerceIn(1, 8)
+                    // Round 12: was coerceIn(1, 8) — Auto
+                    // could never start above 8 workers
+                    // even with a measured 16-worker
+                    // profile. Aligned with the settings
+                    // ceiling default (maximumAutoWorkers
+                    // = 16).
+                    selected.workers.coerceIn(1, 16)
                 } else {
                     requestedWorkers
                 },

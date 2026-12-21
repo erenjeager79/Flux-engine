@@ -174,7 +174,13 @@ object FluxDirectDestination {
                                         kept, off, 4 - off
                                     )
 
-                                    if (n < 0) break
+                                    // Zero progress is
+                                    // treated as EOF: a
+                                    // provider/shadow that
+                                    // spins on 0 must fail
+                                    // the probe (stage
+                                    // fallback), never hang.
+                                    if (n <= 0) break
 
                                     off += n
                                 }

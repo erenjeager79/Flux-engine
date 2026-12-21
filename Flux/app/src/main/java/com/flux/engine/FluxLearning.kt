@@ -171,11 +171,13 @@ class FluxLearning(
 
             for (workers in 1..16) {
 
-                // Auto is limited to eight workers.
-                if (
-                    requestedWorkers == 0 &&
-                    workers > 8
-                ) continue
+                // Round 12: Auto previously never even
+                // built profiles above 8 workers, so the
+                // policy could not learn/select 9-16 for
+                // a host (settings ceiling default is 16).
+                // Profiles are only selectable with real
+                // samples (FluxPolicy), so cold hosts
+                // still start at the default.
 
                 profiles.add(
                     read(
