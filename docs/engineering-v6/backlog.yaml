@@ -331,7 +331,7 @@ tasks:
     deliverable: "application-scoped controller + per-task execution; UI is a client only"
     evidence: [CI, L2]
     gate: [N-04, N-13]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.2
     phase: 4
@@ -341,7 +341,7 @@ tasks:
     deliverable: "versioned schema, migration tests, no destructive migration, journal columns required by P15 (see SPEC-DIGEST §8.2)"
     evidence: [CI]
     gate: [N-03, N-11]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.3
     phase: 4
@@ -351,7 +351,7 @@ tasks:
     deliverable: "durable coverage never ahead of storage; cadence measured for overhead vs worst-case loss"
     evidence: [CI, L2]
     gate: [N-03]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.4
     phase: 4
@@ -361,7 +361,7 @@ tasks:
     deliverable: "no PAUSED before quiescence; no delete under active writer; resume continues exact gaps only"
     evidence: [CI, L2]
     gate: [N-02, N-04, N-05]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.5
     phase: 4
@@ -371,7 +371,7 @@ tasks:
     deliverable: "interrupted DOWNLOADING reconciled; short/long/preallocated/unexpected files handled; never revive paused/cancelled"
     evidence: [CI, L2]
     gate: [N-01, N-04]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.6
     phase: 4
@@ -381,7 +381,7 @@ tasks:
     deliverable: "all async callbacks token-checked; stale cleanup cannot remove a new execution; concurrency stress tests"
     evidence: [CI, L2]
     gate: [N-05, N-04]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.7
     phase: 4
@@ -391,7 +391,7 @@ tasks:
     deliverable: "dataSync FGS, manifest permissions, throttled notification updates, generation-safe actions, URL-free text"
     evidence: [CI, L3]
     gate: [N-04, N-09]
-    status: NOT STARTED
+    status: COMPLETE
     device_checks: ["screen off 1 min", "screen off 10 min", "home during download", "notification pause/resume/cancel"]
 
   - id: F4.8
@@ -402,7 +402,7 @@ tasks:
     deliverable: "single network authority, generation bump on change, adaptive trials invalidated, no silent cellular under wifi-only"
     evidence: [CI, L3]
     gate: [N-07, N-08]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.9
     phase: 4
@@ -412,7 +412,7 @@ tasks:
     deliverable: "honest recovery policy, documented limitations, no FGS-rule evasion"
     evidence: [CI, L3]
     gate: [N-04, N-12]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.10
     phase: 4
@@ -422,7 +422,7 @@ tasks:
     deliverable: "each termination point verified for exact content + checksum + no mixed representation"
     evidence: [CI, L2]
     gate: [N-01, N-03]
-    status: NOT STARTED
+    status: COMPLETE
 
   - id: F4.11
     phase: 4
