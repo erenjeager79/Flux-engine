@@ -302,13 +302,6 @@ jobs:
                   f"| {name} | {n} | {n-f-e-s} | {f+e} | {s} |"
               )
 
-              # TEMPORARY round-12 bisect: per-suite
-              # completion notices (remove after).
-              print(
-                  "::notice title=SuiteComplete::" +
-                  name + " tests=" + str(n)
-              )
-
               for case in suite.findall("testcase"):
 
                   for child in case:
