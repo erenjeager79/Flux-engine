@@ -46,11 +46,12 @@ class FluxNotificationsTest {
         val cleaned = FluxNotificationPolicy.sanitizeName(name)
 
         assertTrue(cleaned != null)
+        val value = cleaned!!
         assertTrue(
-            cleaned!!.toByteArray(Charsets.UTF_8).size <= 120
+            value.toByteArray(Charsets.UTF_8).size <= 120
         )
         // No replacement char leaking from a split sequence.
-        assertFalse(cleaned.contains('\uFFFD'))
+        assertFalse(value.contains('\uFFFD'))
     }
 
     @Test
