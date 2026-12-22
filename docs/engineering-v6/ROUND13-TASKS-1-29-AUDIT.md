@@ -365,3 +365,65 @@ first — a race whose winner depends on runner timing. Fix (test-only, in
 capturing the handler's own write deterministically. The durable
 persisted-store assertions are unchanged; no production code touched.
 Classification: pre-existing flaky test, not a round-13 regression.
+
+## Round-13 addendum 2 — Tasks 30–32 forensics + code-proven fixes
+
+Scope note: owner Task-33 artifacts (Dark hex/size/journal/installed
+artifact ids) are still outstanding, so the SS-A *instance* (H1 vs H2 vs
+H4) is formally unresolved. Everything below is closed on **code
+evidence** that holds under either hypothesis; the instance verdict
+awaits the 4 minimal asks (prompt Task 33).
+
+### Task 30 — Storage (SS-D 72.1 GB vs 33.7 GB): verdict CORRECT-GIVEN-EXPECTED
+- Gate re-audited single-source (audit Task 18): decision and display both
+  derive from `FluxSpaceGate` (direct = 1x + margin). On SS-D numbers the
+  refusal is arithmetically correct for a true 72.1×10⁹ B total.
+- Expected provenance (audit Task 19): fresh parallel = probe 206
+  Content-Range total; fresh single = final 200 Content-Length; resume =
+  probe total cross-checked against persisted `totalBytes`. No code path
+  found that inflates expected beyond server-stated totals.
+- Residual classes that are *server-true* (undetectable in gate logic):
+  wrapper/container totals (e.g. a 72.1 GB zip wrapping a smaller wanted
+  file) — correct refusal for the resource as addressed; remedy is
+  addressing the inner file, not gate changes.
+- Assumption flagged: gate reads `stageDirectory.usableSpace` for both
+  strategies; internal and emulated-Downloads volumes coincide on typical
+  devices (/data) but this is an assumption (discriminator if ever
+  suspected: `stat -f` both paths on device).
+- Regression: `ssDScreenshot72GbDirectStillInsufficient` pins parity.
+
+### Task 31 — Zip/bin (SS-A Dark): code paths CLOSED for both hypotheses
+- Root code facts: resolver maps `application/zip → zip` and respects
+  CD/path `.zip`; sniffer previously respected any real extension;
+  `identify()` advisory for zip. Multiple paths could produce a
+  zip-named MKV (H1) — all now funneled through offset-0 magic at
+  publication (and peek sites).
+- Fix (`0221796`): `FluxContentSniffer.contradictionCorrection` —
+  EBML/ISO-BMFF named `.zip` → video ext; PK named
+  `.mkv/.webm/.mp4/.mov` → `.zip`; genuine containers/APK untouched.
+  Wired via `needsSniff` at provisional/stage/direct-rename + publication
+  net. Under H2 (genuine zip) the name stays `.zip` and extraction CRC
+  failures would then be a *transfer-integrity* question (Task 32), not
+  a naming one. Under H1 the published name is now correct by magic.
+- Instance discriminator still owed: first-16-bytes hex of the SS-A file.
+
+### Task 32 — Corruption (CRC + "not downloaded from 46:10"): truncation class CLOSED, holes class OPEN
+- Fix (`62a253e`): publication expectation is now the server total
+  (`FluxGuard.publicationExpectedSize(stageSize, result.bytes)`) in both
+  branches. A missing-tail transfer (engine under-count vs server total)
+  is now **rejected at verification with the stage preserved** for resume,
+  instead of publishing truncated bytes as complete. No user hash needed.
+- Explicitly NOT closed: zero-hole files whose size equals the total
+  (ledger over-claim with correct length) still pass absent a user hash.
+  Closing that class needs a coverage-completeness proof at publication
+  (persisted intervals must union to [0,total)) — designed as future work,
+  not silently claimed. Checkpoint over-claim remains mitigated by
+  reserve-slack conservatism (audit Task 10); legacy fsync ordering
+  remains unproven on device.
+- SS-A instance (truncation vs holes vs other-app error, H2/H3/H5) still
+  needs: published size vs server total + hex at head/tail. The 46:10
+  player position is consistent with a tail truncation (now rejected) —
+  consistency is not proof.
+
+Evidence levels: fixes CI-proven at floor 496 (runs pending final tip
+confirmation in this addendum's commit); SS-A instance DEVICE-UNVERIFIED.
