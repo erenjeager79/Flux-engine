@@ -106,6 +106,50 @@ class FluxGuardTest {
         ) { false }
     }
 
+    @Test
+    fun publicationExpectationPrefersServerTotal() {
+
+        // Round 13 (Task 32): server total wins whenever
+        // it exists; engine accounting is only a fallback
+        // for unknown-length responses.
+        assertEquals(
+            500L,
+            FluxGuard.publicationExpectedSize(500L, 3L)
+        )
+        assertEquals(
+            500L,
+            FluxGuard.publicationExpectedSize(500L, 500L)
+        )
+        assertEquals(
+            7L,
+            FluxGuard.publicationExpectedSize(0L, 7L)
+        )
+        assertEquals(
+            7L,
+            FluxGuard.publicationExpectedSize(-1L, 7L)
+        )
+    }
+
+    @Test(expected = IOException::class)
+    fun verifyRejectsEngineUndercountAgainstServerTotal() {
+
+        // The SS-A shape: engine reports 3 bytes, server
+        // total is 500. Expecting the engine's own figure
+        // (old behavior) would publish this truncated
+        // file as complete; expecting the server total
+        // must reject it.
+        val data = "abc".toByteArray()
+
+        FluxGuard.verify(
+            ByteArrayInputStream(data),
+            "file.bin",
+            FluxGuard.publicationExpectedSize(
+                500L, data.size.toLong()
+            ),
+            ""
+        ) { false }
+    }
+
     @Test(expected = IOException::class)
     fun emptyFileRejected() {
 

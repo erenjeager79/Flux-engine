@@ -3196,7 +3196,11 @@ class MainActivity : Activity() {
                         FluxGuard.verify(
                             input,
                             actualName,
-                            result.bytes,
+                            FluxGuard
+                                .publicationExpectedSize(
+                                    stageSize,
+                                    result.bytes
+                                ),
                             expectedHash,
                             null
                         ) {
@@ -3213,7 +3217,11 @@ class MainActivity : Activity() {
                         FluxGuard.verify(
                             stagedInput,
                             actualName,
-                            result.bytes,
+                            FluxGuard
+                                .publicationExpectedSize(
+                                    stageSize,
+                                    result.bytes
+                                ),
                             expectedHash,
                             publicationOutput
                                 ?: error(

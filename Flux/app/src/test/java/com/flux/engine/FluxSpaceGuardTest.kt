@@ -72,6 +72,44 @@ class FluxSpaceGuardTest {
     }
 
     @Test
+    fun ssDScreenshot72GbDirectStillInsufficient() {
+
+        // Round-13 SS-D (12:54): "needs about 72.1 GB
+        // (direct to Downloads/Flux), only 33.7 GB free".
+        // Given a true 72.1e9-byte total the refusal is
+        // CORRECT for direct mode (1x + margin > 33.7 GB).
+        // This pins decision/display parity on the exact
+        // screenshot numbers: both derivations must say
+        // 72.1e9 + margin, so a future regression where
+        // the gate quietly charges 2x again fails here.
+        val expected = 72_100_000_000L
+        val available = 33_700_000_000L
+
+        assertEquals(
+            FluxSpaceDecision.INSUFFICIENT,
+            FluxSpaceGate.decide(
+                FluxStorageStrategy
+                    .DIRECT_PENDING_DESTINATION,
+                available,
+                expected,
+                expected,
+                margin
+            )
+        )
+
+        assertEquals(
+            expected + margin,
+            FluxSpaceGate.requiredBytes(
+                FluxStorageStrategy
+                    .DIRECT_PENDING_DESTINATION,
+                expected,
+                expected,
+                margin
+            )
+        )
+    }
+
+    @Test
     fun privateStageStillNeedsDoubleSpace() {
 
         // Same numbers as the screenshot, stage strategy:
