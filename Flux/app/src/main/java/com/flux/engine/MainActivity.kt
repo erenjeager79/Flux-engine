@@ -51,6 +51,18 @@ class MainActivity : Activity() {
             .build()
     }
 
+    private val partials by lazy {
+        FluxPartialStore(
+            java.io.File(noBackupFilesDir, "transfer-stage")
+        )
+    }
+
+    // Set only when the user chooses to delete partial data.
+    @Volatile
+    private var discardRequested = false
+
+    private lateinit var clearPartials: Button
+
     private val learning by lazy {
         FluxLearning(applicationContext)
     }
@@ -368,7 +380,7 @@ class MainActivity : Activity() {
         )
 
         cancel = button(
-            "Cancel Download",
+            "Stop Download",
             "#713344"
         )
 
@@ -407,6 +419,15 @@ class MainActivity : Activity() {
             "Reset intelligent profiles",
             "#24395B"
         )
+
+        clearPartials = button(
+            "Delete unfinished downloads",
+            "#24395B"
+        )
+
+        clearPartials.setOnClickListener {
+            confirmDeletePartials()
+        }
 
         clearLearning.setOnClickListener {
 
@@ -475,21 +496,120 @@ class MainActivity : Activity() {
         }
 
         cancel.setOnClickListener {
+            confirmStop()
+        }
 
-            val current = engine
+        // Data without a journal can never be resumed.
+        partials.cleanOrphans()
 
-            current?.cancel()
+        partials.entries().firstOrNull()?.let { saved ->
+
+            input.setText(saved.url)
+
+            status.text = "Unfinished download found"
+
+            details.text =
+                mb(saved.snapshot.completed.toDouble()) +
+                " of " + mb(saved.snapshot.size.toDouble()) +
+                " saved. Tap Start Download to continue."
+        }
+
+        refreshPartials()
+    }
+
+    private fun refreshPartials() {
+
+        clearPartials.isEnabled =
+            engine == null && partials.entries().isNotEmpty()
+    }
+
+    private fun confirmDeletePartials() {
+
+        if (engine != null) return
+
+        val saved = partials.entries()
+
+        if (saved.isEmpty()) return
+
+        val bytes = saved.sumOf { it.snapshot.completed }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Delete unfinished downloads?")
+            .setMessage(
+                "${saved.size} unfinished, " +
+                mb(bytes.toDouble()) +
+                " downloaded. They will have to start again."
+            )
+            .setNegativeButton("Keep", null)
+            .setPositiveButton("Delete") { _, _ ->
+
+                if (engine == null) {
+
+                    val failed = saved.count {
+
+                        // Another screen may still be stopping it.
+                        if (!partials.acquire(it.url)) {
+                            true
+                        } else try {
+                            runCatching {
+                                partials.discard(it.url)
+                            }.isFailure
+                        } finally {
+                            partials.release(it.url)
+                        }
+                    }
+
+                    status.text = if (failed > 0) {
+                        "Some unfinished downloads were not deleted"
+                    } else {
+                        "Unfinished downloads deleted"
+                    }
+
+                    details.text = "No active download"
+
+                    refreshPartials()
+                }
+            }
+            .show()
+    }
+
+    private fun confirmStop() {
+
+        val current = engine ?: return
+
+        fun stop(discard: Boolean) {
+
+            // The download may have ended while the dialog was open.
+            if (engine !== current) return
+
+            // Set first: the transfer thread reads it on exit.
+            discardRequested = discard
+
+            current.cancel()
 
             cancel.isEnabled = false
 
-            status.text = if (
-                current?.isCancelled() == true
-            ) {
-                "Cancelling..."
+            status.text = if (current.isCancelled()) {
+                if (discard) "Cancelling..." else "Saving progress..."
             } else {
                 "Finalizing publication..."
             }
         }
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Stop download?")
+            .setMessage(
+                "Keep the downloaded part to continue later, " +
+                "if the server supports it."
+            )
+            .setPositiveButton("Stop and keep") { _, _ ->
+                stop(false)
+            }
+            .setNeutralButton("Stop and delete") { _, _ ->
+                stop(true)
+            }
+            .setNegativeButton("Continue", null)
+            .show()
     }
 
     private val monitor = object : Runnable {
@@ -508,9 +628,13 @@ class MainActivity : Activity() {
             val elapsed =
                 (now - started).coerceAtLeast(1L)
 
+            // Restored bytes were not downloaded in this session.
+            val restored = task.resumedBytes
+
             if (
                 sampleGeneration != task.generation ||
-                done < previousBytes
+                done < previousBytes ||
+                previousBytes < restored
             ) {
                 previousBytes = done
                 previousTime = now
@@ -525,7 +649,9 @@ class MainActivity : Activity() {
                 (done - previousBytes)
                     .coerceAtLeast(0L) * 1000.0 / delta
 
-            val avg = done * 1000.0 / elapsed
+            val avg =
+                (done - restored).coerceAtLeast(0L) *
+                1000.0 / elapsed
 
             peakSpeed = maxOf(peakSpeed, current)
 
@@ -649,6 +775,14 @@ class MainActivity : Activity() {
 
         val learned = decision.workers
 
+        val partialKey = url.toString()
+
+        if (!partials.acquire(partialKey)) {
+            status.text =
+                "The previous attempt is still stopping. Try again."
+            return
+        }
+
         val networkStats = FluxTransportStats()
 
         val selectedClient = when (transportMode) {
@@ -661,9 +795,55 @@ class MainActivity : Activity() {
                 .eventListener(networkStats)
                 .build()
 
+        val stageFile = partials.dataFile(partialKey)
+
+        var stageResponse: Response? = null
+
+        var stageSize = -1L
+
+        var stageOutput: java.io.RandomAccessFile? = null
+
+        fun openStage(
+            response: Response,
+            expected: Long,
+            fresh: Boolean
+        ): FileChannel {
+
+            stageOutput?.close()
+
+            val file = java.io.RandomAccessFile(stageFile, "rw")
+
+            stageOutput = file
+
+            if (fresh) file.setLength(0L)
+
+            stageResponse = response
+
+            stageSize = expected
+
+            return file.channel
+        }
+
         val task = FluxEngine(
             transferClient,
-            learned
+            learned,
+            object : FluxRecovery {
+
+                override fun load(): FluxSnapshot? =
+                    partials.load(partialKey)
+
+                override fun reopen(
+                    response: Response,
+                    size: Long
+                ): FileChannel =
+                    openStage(response, size, false)
+
+                override fun save(snapshot: FluxSnapshot) =
+                    partials.save(partialKey, snapshot)
+
+                override fun clear() =
+                    partials.forget(partialKey)
+            }
         )
 
         val selectedProtocol =
@@ -674,6 +854,8 @@ class MainActivity : Activity() {
             }
 
         engine = task
+
+        discardRequested = false
 
         verifying = false
 
@@ -704,6 +886,7 @@ class MainActivity : Activity() {
         selector.isEnabled = false
         transport.isEnabled = false
         clearLearning.isEnabled = false
+        clearPartials.isEnabled = false
         input.isEnabled = false
         cancel.isEnabled = true
 
@@ -723,15 +906,10 @@ class MainActivity : Activity() {
 
         Thread {
 
-            var stage: java.io.File? = null
-
-            var stageOutput: FileOutputStream? = null
-
-            var stageResponse: Response? = null
-
-            var stageSize = -1L
-
             var stageStart = 0L
+
+            // True when the stored bytes must not be reused.
+            var discardStage = false
 
             var pending: Uri? = null
             var output: FileOutputStream? = null
@@ -914,11 +1092,9 @@ class MainActivity : Activity() {
 
                 stageStart = SystemClock.elapsedRealtime()
 
-                val stageDirectory =
-                    java.io.File(
-                        noBackupFilesDir,
-                        "transfer-stage"
-                    )
+                val stageDirectory = checkNotNull(
+                    stageFile.parentFile
+                )
 
                 if (
                     !stageDirectory.exists() &&
@@ -927,21 +1103,29 @@ class MainActivity : Activity() {
                     error("Cannot create staging directory")
                 }
 
-                val stageFile =
-                    java.io.File.createTempFile(
-                        "flux_${task.controller.generation}_",
-                        ".partial",
-                        stageDirectory
-                    )
+                // Saved bytes already occupy their share of space.
+                partials.load(partialKey)?.let { saved ->
 
-                stage = stageFile
+                    if (
+                        stageDirectory.usableSpace <
+                        saved.missing.sumOf { it.length } +
+                        saved.size + 16L * 1024 * 1024
+                    ) {
+                        error(
+                            "Insufficient space to continue; progress kept"
+                        )
+                    }
+                }
 
                 val result = task.download(
                     request,
                     selected
                 ) { response, expected ->
 
-                    stageOutput?.close()
+                    // Truncates first, so replaced data does not
+                    // count against the free space.
+                    val stageChannel =
+                        openStage(response, expected, true)
 
                     if (expected > 0L) {
 
@@ -961,15 +1145,6 @@ class MainActivity : Activity() {
                             )
                         }
                     }
-
-                    stageResponse = response
-
-                    stageSize = expected
-
-                    val stream =
-                        FileOutputStream(stageFile, false)
-
-                    stageOutput = stream
 
                     val host = response.request.url.host
 
@@ -995,7 +1170,7 @@ class MainActivity : Activity() {
                         }
                     }
 
-                    stream.channel
+                    stageChannel
                 }
 
                 stageOutput?.close()
@@ -1141,38 +1316,48 @@ class MainActivity : Activity() {
 
                 pending = null
 
+                discardStage = true
+
                 task.finish()
 
                 val elapsed =
                     (SystemClock.elapsedRealtime() - started)
                         .coerceAtLeast(1L)
 
-                val finalSpeed =
-                    result.bytes * 1000.0 / elapsed
+                // Speeds describe this session only.
+                val sessionBytes =
+                    result.bytes - task.resumedBytes
 
+                val finalSpeed =
+                    sessionBytes * 1000.0 / elapsed
+
+                // Auto starts next time from the worker count that
+                // it finished with, not the one it started with.
                 val recordedWorkers =
                     if (result.workers == 1) {
                         1
                     } else if (selected == 0) {
-                        minOf(
-                            learned,
-                            result.workers
-                        )
+                        task.finalTarget.coerceIn(2, 8)
                     } else {
                         result.workers
                     }
 
-                runCatching {
+                // A resumed or interrupted run does not measure
+                // how well a worker count performs.
+                if (task.resumedBytes == 0L && !task.interrupted) {
 
-                    learning.record(
-                        url.host,
-                        networkType,
-                        transportMode,
-                        recordedWorkers,
-                        result.bytes,
-                        finalSpeed,
-                        task.retries.get()
-                    )
+                    runCatching {
+
+                        learning.record(
+                            url.host,
+                            networkType,
+                            transportMode,
+                            recordedWorkers,
+                            result.bytes,
+                            finalSpeed,
+                            task.retries.get()
+                        )
+                    }
                 }
 
                 val duration = String.format(
@@ -1208,7 +1393,7 @@ class MainActivity : Activity() {
                             .coerceAtLeast(1L)
 
                     val transferSpeed =
-                        result.bytes * 1000.0 / transferElapsed
+                        sessionBytes * 1000.0 / transferElapsed
 
                     val hashStatus =
                         if (expectedHash.isNotEmpty()) {
@@ -1219,6 +1404,7 @@ class MainActivity : Activity() {
 
                     diagnostics.append(
                         "\nStored bytes: ${integrity.bytes}" +
+                        "\nResumed bytes: ${task.resumedBytes}" +
                         "\nSignature: ${integrity.signature}" +
                         "\nSHA-256: $hashStatus" +
                         "\nVerification: ${verificationTime} ms" +
@@ -1248,7 +1434,7 @@ class MainActivity : Activity() {
                         "\nFinal chunk bytes: ${task.finalChunk}" +
                         "\n" +
                         task.metrics.report(
-                            result.bytes,
+                            sessionBytes,
                             transferFinished - stageStart
                         )
                     )
@@ -1280,7 +1466,15 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
 
                 if (
+                    e is FluxRejectedException ||
+                    (task.isCancelled() && discardRequested)
+                ) {
+                    discardStage = true
+                }
+
+                if (
                     !task.isCancelled() &&
+                    !task.interrupted &&
                     (
                         e is java.net.SocketTimeoutException ||
                         e is java.net.SocketException ||
@@ -1303,7 +1497,16 @@ class MainActivity : Activity() {
                     discardPending()
                 }.isFailure
 
+                val kept = if (discardStage) {
+                    null
+                } else {
+                    partials.load(partialKey)
+                }
+
                 val message = when {
+
+                    task.isCancelled() && kept != null ->
+                        "Stopped; progress saved"
 
                     task.isCancelled() -> "Cancelled"
 
@@ -1356,6 +1559,13 @@ class MainActivity : Activity() {
 
                     details.text = if (cleanupFailed) {
                         "Download failed; check unfinished storage"
+                    } else if (kept?.missing?.isEmpty() == true) {
+                        "Fully downloaded but not saved to " +
+                        "Downloads. Tap Start Download to retry."
+                    } else if (kept != null) {
+                        mb(kept.completed.toDouble()) +
+                        " of " + mb(kept.size.toDouble()) +
+                        " saved. Tap Start Download to continue."
                     } else {
                         "Download not completed"
                     }
@@ -1372,9 +1582,18 @@ class MainActivity : Activity() {
                     stageOutput?.close()
                 }
 
+                // Keep the data only while a journal describes it.
                 runCatching {
-                    stage?.delete()
+
+                    if (
+                        discardStage ||
+                        partials.load(partialKey) == null
+                    ) {
+                        partials.discard(partialKey)
+                    }
                 }
+
+                partials.release(partialKey)
 
                 runOnUiThread {
 
@@ -1393,6 +1612,8 @@ class MainActivity : Activity() {
 
                     verifying = false
                     cancel.isEnabled = false
+
+                    refreshPartials()
                 }
             }
 

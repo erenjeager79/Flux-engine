@@ -1,6 +1,7 @@
 package com.flux.engine
 
 import okhttp3.Call
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -82,9 +83,33 @@ private class RangeRejected(message: String) :
 private class StorageWriteException(message: String) :
     IOException(message)
 
+/** Shared download address. Signed redirects may expire mid-transfer. */
+private class Link(
+    val original: HttpUrl,
+    resolved: HttpUrl
+) {
+
+    @Volatile
+    var current: HttpUrl = resolved
+        private set
+
+    @Synchronized
+    fun expire(used: HttpUrl) {
+        if (current == used) current = original
+    }
+
+    @Synchronized
+    fun renew(resolved: HttpUrl) {
+        if (current == original) current = resolved
+    }
+}
+
 class FluxEngine(
     private val client: OkHttpClient,
-    private val learnedWorkers: Int = 4
+    private val learnedWorkers: Int = 4,
+    private val recovery: FluxRecovery? = null,
+    private val outageLimitMs: Long = 600_000L,
+    private val checkpointMs: Long = 10_000L
 ) {
 
     val controller = FluxController()
@@ -131,6 +156,19 @@ class FluxEngine(
         private const val CHUNK_LARGE = 4194304L
         private const val MAX_CHUNK_RETRIES = 3
 
+        // Limits once the server has proven it can serve the file.
+        private const val MAX_SERVER_RETRIES = 10
+        private const val SERVER_BACKOFF_LIMIT = 30_000L
+        private const val NETWORK_BACKOFF_LIMIT = 5_000L
+        private const val OUTAGE_MS = 3_000L
+
+        // Saved progress worth protecting from an automatic restart.
+        private const val VALUABLE_BYTES = 67108864L
+
+        private const val BATCH_NANOS = 200_000_000L
+
+        private val EXPIRED_LINK = setOf(401, 403, 404, 410)
+
         private val RANGE_PATTERN =
             Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
 
@@ -154,6 +192,16 @@ class FluxEngine(
     var workerLimit = 1
         private set
 
+    /** Bytes that an earlier session had already stored. */
+    @Volatile
+    var resumedBytes = 0L
+        private set
+
+    /** True if every worker lost the network at some point. */
+    @Volatile
+    var interrupted = false
+        private set
+
     @Volatile
     var generation = 0
         private set
@@ -164,6 +212,9 @@ class FluxEngine(
     private val calls = mutableSetOf<Call>()
 
     private var abortGroup = false
+
+    @Volatile
+    private var adaptiveRun = false
 
     fun isCancelled(): Boolean = cancelled.get()
 
@@ -328,6 +379,33 @@ class FluxEngine(
         ) {
             error("Unexpected content encoding")
         }
+    }
+
+    /**
+     * Returns a value that is safe to send as If-Range, or null.
+     *
+     * A date is only trusted when the server sends no ETag at all
+     * and the file is clearly older than the response (RFC 9110).
+     */
+    private fun strongValidator(response: Response): String? {
+
+        val tag = response.header("ETag")
+
+        if (tag != null) {
+            return tag.takeIf { STRONG_ETAG.matches(it) }
+        }
+
+        val modified =
+            response.headers.getDate("Last-Modified")
+                ?: return null
+
+        val served =
+            response.headers.getDate("Date")
+                ?: return null
+
+        if (served.time - modified.time < 60_000L) return null
+
+        return response.header("Last-Modified")
     }
 
     private fun parseRange(
@@ -515,9 +593,11 @@ class FluxEngine(
 
     private fun transferLease(
         request: Request,
+        link: Link,
+        address: HttpUrl,
         lease: FluxLease,
         size: Long,
-        etag: String,
+        validator: String,
         channel: FileChannel,
         schedule: FluxScheduler,
         buffer: ByteArray
@@ -533,11 +613,12 @@ class FluxEngine(
         if (start >= end) return
 
         val rangeRequest = request.newBuilder()
+            .url(address)
             .header(
                 "Range",
                 "bytes=$start-${end - 1}"
             )
-            .header("If-Range", etag)
+            .header("If-Range", validator)
             .build()
 
         execute(rangeRequest) { response ->
@@ -560,13 +641,17 @@ class FluxEngine(
 
             validateType(response)
 
-            if (response.request.url != request.url) {
+            // Only the original address may redirect to a new one.
+            if (
+                response.request.url != address &&
+                address != link.original
+            ) {
                 throw RangeRejected(
                     "Worker URL changed"
                 )
             }
 
-            if (response.header("ETag") != etag) {
+            if (strongValidator(response) != validator) {
                 throw RangeRejected(
                     "Resource validator changed"
                 )
@@ -587,6 +672,10 @@ class FluxEngine(
                 )
             }
 
+            link.renew(response.request.url)
+
+            mode = describe(schedule)
+
             val body = response.body
                 ?: throw IOException(
                     "Missing response body"
@@ -605,89 +694,220 @@ class FluxEngine(
 
             body.byteStream().use { source ->
 
+                // The source returns about 8 KiB per read, so
+                // reads are combined before taking locks and
+                // writing to storage.
+                var filled = 0
+
+                fun commit(): Boolean {
+
+                    if (filled == 0) return true
+
+                    val count = filled
+
+                    filled = 0
+
+                    return store(
+                        lease,
+                        size,
+                        channel,
+                        schedule,
+                        buffer,
+                        count
+                    )
+                }
+
                 while (true) {
 
                     checkRunning()
 
                     val current = schedule.bounds(lease)
 
-                    val remaining =
-                        current.second - current.first
-
-                    if (remaining <= 0L) break
-
-                    val wanted = minOf(
-                        remaining,
+                    val limit = minOf(
+                        current.second - current.first,
                         buffer.size.toLong()
                     ).toInt()
 
-                    val count = source.read(
-                        buffer,
-                        0,
-                        wanted
-                    )
+                    if (limit <= 0) break
 
-                    if (count == -1) {
-                        throw java.io.EOFException(
-                            "Incomplete range response"
-                        )
-                    }
-
-                    if (count == 0) continue
-
-                    metrics.payloadBytes.addAndGet(
-                        count.toLong()
-                    )
-
-                    workerCall.get()?.let {
-                        watchdog.progress(it)
-                    }
-
-                    val reservation =
-                        schedule.reserve(lease, count)
-
-                    val amount = reservation.second
-
-                    if (amount <= 0) break
+                    var started = 0L
 
                     try {
 
-                        write(
-                            channel,
-                            buffer,
-                            amount,
-                            reservation.first
-                        )
+                        while (filled < limit) {
+
+                            checkRunning()
+
+                            val count = source.read(
+                                buffer,
+                                filled,
+                                limit - filled
+                            )
+
+                            if (count == -1) {
+                                throw java.io.EOFException(
+                                    "Incomplete range response"
+                                )
+                            }
+
+                            metrics.payloadBytes.addAndGet(
+                                count.toLong()
+                            )
+
+                            workerCall.get()?.let {
+                                watchdog.progress(it)
+                            }
+
+                            filled += count
+
+                            // Slow connections still report
+                            // progress promptly.
+                            val now = System.nanoTime()
+
+                            if (started == 0L) {
+                                started = now
+                            } else if (
+                                now - started >= BATCH_NANOS
+                            ) {
+                                break
+                            }
+                        }
 
                     } catch (e: IOException) {
-                        throw FluxStorageException(e)
+
+                        // Keep what arrived before the fault.
+                        checkRunning()
+                        commit()
+
+                        throw e
                     }
 
-                    val successful =
-                        downloaded.addAndGet(
-                            amount.toLong()
-                        )
-
-                    metrics.progress(
-                        successful,
-                        size
-                    )
-
-                    schedule.committed(
-                        lease,
-                        amount,
-                        successful
-                    )
-
-                    workerLimit = schedule.workerTarget()
-
-                    tailSplits.set(
-                        schedule.splits.get()
-                    )
-
-                    if (amount < count) break
+                    // False means the end of this range now
+                    // belongs to another worker.
+                    if (!commit()) break
                 }
             }
+        }
+    }
+
+    private fun describe(schedule: FluxScheduler): String {
+
+        val kind = if (adaptiveRun) "Adaptive" else "Parallel"
+
+        return "$kind: ${schedule.workerTarget()} workers"
+    }
+
+    private fun store(
+        lease: FluxLease,
+        size: Long,
+        channel: FileChannel,
+        schedule: FluxScheduler,
+        buffer: ByteArray,
+        count: Int
+    ): Boolean {
+
+        val reservation = schedule.reserve(lease, count)
+
+        val amount = reservation.second
+
+        if (amount <= 0) return false
+
+        try {
+
+            write(
+                channel,
+                buffer,
+                amount,
+                reservation.first
+            )
+
+        } catch (e: IOException) {
+            throw FluxStorageException(e)
+        }
+
+        val successful =
+            downloaded.addAndGet(amount.toLong())
+
+        metrics.progress(successful, size)
+
+        schedule.committed(lease, amount, successful)
+
+        workerLimit = schedule.workerTarget()
+
+        tailSplits.set(schedule.splits.get())
+
+        return amount == count
+    }
+
+    /**
+     * Records progress. The snapshot is taken before the flush, so
+     * the journal never claims bytes that are not on disk.
+     */
+    private fun checkpoint(
+        schedule: FluxScheduler,
+        channel: FileChannel,
+        size: Long,
+        validator: String
+    ) {
+
+        val target = recovery ?: return
+
+        runCatching {
+
+            val missing = schedule.missing()
+
+            channel.force(false)
+
+            target.save(
+                FluxSnapshot(size, validator, missing)
+            )
+        }
+    }
+
+    /** Decides whether a failed range is attempted again. */
+    private fun mayRetry(
+        e: IOException,
+        attempts: Int,
+        schedule: FluxScheduler
+    ): Boolean {
+
+        // Later failures are judged more patiently than a server
+        // that has never delivered a usable range.
+        val proven =
+            resumedBytes > 0L || schedule.hasProgress()
+
+        if (!proven) {
+            return retryable(e) &&
+                attempts < MAX_CHUNK_RETRIES
+        }
+
+        return when {
+
+            // Mirrors behind one address can disagree briefly.
+            e is RangeRejected ->
+                attempts < MAX_CHUNK_RETRIES
+
+            e is FluxHttpException &&
+                e.status in EXPIRED_LINK ->
+                attempts < MAX_CHUNK_RETRIES
+
+            // A dropped network can interrupt a handshake. A bad
+            // certificate is never retried.
+            e is javax.net.ssl.SSLHandshakeException ->
+                generateSequence<Throwable>(e) { it.cause }
+                    .none {
+                        it is java.security.cert
+                            .CertificateException
+                    } && schedule.idleMillis() < outageLimitMs
+
+            !retryable(e) -> false
+
+            e is FluxHttpException ->
+                attempts < MAX_SERVER_RETRIES
+
+            // Keep trying while any worker still progresses, and
+            // for a bounded time after the last useful byte.
+            else -> schedule.idleMillis() < outageLimitMs
         }
     }
 
@@ -715,21 +935,29 @@ class FluxEngine(
 
     private fun parallel(
         request: Request,
+        original: HttpUrl,
         firstLength: Long,
         size: Long,
-        etag: String,
+        validator: String,
         channel: FileChannel,
         initialWorkers: Int,
         maxWorkers: Int,
-        adaptive: Boolean
+        adaptive: Boolean,
+        ranges: List<Segment>?
     ): Int {
+
+        val link = Link(original, request.url)
+
+        adaptiveRun = adaptive
 
         val schedule = FluxScheduler(
             firstLength,
             size,
             initialWorkers,
             maxWorkers,
-            adaptive
+            adaptive,
+            ranges = ranges,
+            fastStart = adaptive
         )
 
         scheduler = schedule
@@ -769,6 +997,28 @@ class FluxEngine(
             TimeUnit.MILLISECONDS
         )
 
+        // Never interrupted: interrupting a thread that is using a
+        // FileChannel closes the file for every worker.
+        val checkpoints =
+            Executors.newSingleThreadScheduledExecutor()
+
+        if (recovery != null) {
+
+            checkpoints.scheduleWithFixedDelay(
+                {
+                    checkpoint(
+                        schedule,
+                        channel,
+                        size,
+                        validator
+                    )
+                },
+                checkpointMs,
+                checkpointMs,
+                TimeUnit.MILLISECONDS
+            )
+        }
+
         try {
 
             for (worker in 0 until maxWorkers) {
@@ -795,13 +1045,17 @@ class FluxEngine(
 
                                 schedule.awaitPermission()
 
+                                val address = link.current
+
                                 try {
 
                                     transferLease(
                                         request,
+                                        link,
+                                        address,
                                         lease,
                                         size,
-                                        etag,
+                                        validator,
                                         channel,
                                         schedule,
                                         buffer
@@ -820,25 +1074,59 @@ class FluxEngine(
                                     }
 
                                     if (
-                                        !retryable(e) ||
-                                        lease.attempts >=
-                                            MAX_CHUNK_RETRIES
+                                        !mayRetry(
+                                            e,
+                                            lease.attempts,
+                                            schedule
+                                        )
                                     ) {
                                         throw e
                                     }
 
-                                    val delay = FluxRetry.delay(
-                                        (e as? FluxHttpException)
-                                            ?.retryAfter,
-                                        lease.attempts
-                                    )
+                                    val http =
+                                        e as? FluxHttpException
+
+                                    if (
+                                        http != null &&
+                                        http.status in EXPIRED_LINK
+                                    ) {
+                                        link.expire(address)
+                                    }
+
+                                    val delay = if (
+                                        http?.retryAfter != null
+                                    ) {
+                                        FluxRetry.delay(
+                                            http.retryAfter,
+                                            lease.attempts
+                                        )
+                                    } else {
+                                        FluxRetry.recoveryDelay(
+                                            lease.attempts,
+                                            if (http != null) {
+                                                SERVER_BACKOFF_LIMIT
+                                            } else {
+                                                NETWORK_BACKOFF_LIMIT
+                                            }
+                                        )
+                                    }
 
                                     lease.attempts++
+                                    lease.recovered = 0L
 
                                     retries.incrementAndGet()
 
-                                    mode =
+                                    val outage = http == null &&
+                                        schedule.idleMillis() >=
+                                            OUTAGE_MS
+
+                                    if (outage) interrupted = true
+
+                                    mode = if (outage) {
+                                        "Waiting for network"
+                                    } else {
                                         "Recovery: retry ${lease.attempts}"
+                                    }
 
                                     if (
                                         e is FluxHttpException &&
@@ -853,18 +1141,19 @@ class FluxEngine(
 
                                     } else {
 
-                                        schedule.individualFailure()
+                                        // An outage is not evidence
+                                        // of too many workers.
+                                        if (!outage) {
+                                            schedule
+                                                .individualFailure()
+                                        }
 
                                         waitRetry(delay)
                                     }
                                 }
                             }
 
-                            mode = if (adaptive) {
-                                "Adaptive: ${schedule.workerTarget()} workers"
-                            } else {
-                                "Parallel: ${schedule.workerTarget()} workers"
-                            }
+                            mode = describe(schedule)
                         }
 
                     } catch (t: Throwable) {
@@ -921,25 +1210,33 @@ class FluxEngine(
 
             pool.shutdown()
 
-            var interrupted = false
+            checkpoints.shutdown()
 
-            while (!pool.isTerminated) {
+            var stoppedEarly = false
 
-                try {
+            for (service in listOf(pool, checkpoints)) {
 
-                    pool.awaitTermination(
-                        1,
-                        TimeUnit.SECONDS
-                    )
+                while (!service.isTerminated) {
 
-                } catch (_: InterruptedException) {
-                    interrupted = true
+                    try {
+
+                        service.awaitTermination(
+                            1,
+                            TimeUnit.SECONDS
+                        )
+
+                    } catch (_: InterruptedException) {
+                        stoppedEarly = true
+                    }
                 }
             }
 
+            // No writer is left. Save the exact final state.
+            checkpoint(schedule, channel, size, validator)
+
             scheduler = null
 
-            if (interrupted) {
+            if (stoppedEarly) {
 
                 Thread.currentThread().interrupt()
 
@@ -1007,11 +1304,58 @@ class FluxEngine(
         }
     }
 
+    /**
+     * Reopens saved bytes when the start of the file still matches
+     * the server. Returns null if the content is different.
+     */
+    private fun resume(
+        response: Response,
+        snapshot: FluxSnapshot,
+        firstLength: Int
+    ): FileChannel? {
+
+        val head = response.body?.bytes()
+            ?: throw IOException("Missing response body")
+
+        if (head.size != firstLength) {
+            throw IOException("Incomplete segment")
+        }
+
+        val channel = checkNotNull(recovery)
+            .reopen(response, snapshot.size)
+
+        val stored = ByteBuffer.allocate(firstLength)
+
+        while (stored.hasRemaining()) {
+
+            val count = channel.read(
+                stored,
+                stored.position().toLong()
+            )
+
+            if (count < 0) return null
+        }
+
+        if (!head.contentEquals(stored.array())) return null
+
+        resumedBytes = snapshot.completed
+
+        downloaded.set(resumedBytes)
+
+        return channel
+    }
+
     fun download(
         request: Request,
         requestedWorkers: Int,
-        open: (Response, Long) -> FileChannel
+        openNew: (Response, Long) -> FileChannel
     ): FluxResult {
+
+        // Saved progress is forgotten before it is overwritten.
+        val open = { response: Response, length: Long ->
+            recovery?.clear()
+            openNew(response, length)
+        }
 
         require(requestedWorkers in setOf(0, 1, 2, 4, 8, 16))
 
@@ -1027,13 +1371,10 @@ class FluxEngine(
             .header("Accept-Encoding", "identity")
             .build()
 
-        if (
-            requestedWorkers == 1 ||
-            (
-                requestedWorkers == 0 &&
-                learnedWorkers == 1
-            )
-        ) {
+        val saved = recovery?.load()
+
+        // With recovery available, one worker can also resume.
+        if (requestedWorkers == 1 && recovery == null) {
             return single(
                 baseRequest,
                 open,
@@ -1057,10 +1398,22 @@ class FluxEngine(
         var maxWorkers = 1
         var isAdaptive = false
 
+        var ranges: List<Segment>? = null
+
         var fallbackReason = "Single stream fallback"
 
         val immediate = withHttpRetry {
             execute<FluxResult?>(probe) { response ->
+
+            if (
+                saved != null &&
+                response.code in
+                listOf(200, 400, 403, 405, 416, 501)
+            ) {
+                throw IOException(
+                    "Server refused to resume (HTTP ${response.code}); progress kept"
+                )
+            }
 
             if (response.code == 200) {
                 return@execute singleResponse(
@@ -1122,14 +1475,37 @@ class FluxEngine(
                 )
             }
 
-            val tag = response.header("ETag")
+            val tag = strongValidator(response)
 
-            if (
-                tag == null ||
-                !STRONG_ETAG.matches(tag)
-            ) {
+            if (tag == null) {
+
+                if (saved != null && saved.size == size) {
+                    throw IOException(
+                        "Cannot confirm the server file; progress kept"
+                    )
+                }
+
                 fallbackReason = "Single: no strong ETag"
                 return@execute null
+            }
+
+            // Same size but another identity is ambiguous: mirrors
+            // can disagree. Never discard hours of work on a guess.
+            if (
+                saved != null &&
+                saved.size == size &&
+                saved.validator != tag
+            ) {
+                throw IOException(
+                    "Server reports a different file version; progress kept"
+                )
+            }
+
+            val matching = saved?.takeIf {
+                it.size == size &&
+                    it.missing.all { range ->
+                        range.start >= firstLength
+                    }
             }
 
             val available = (size - firstLength) / MIN_SEGMENT
@@ -1141,6 +1517,7 @@ class FluxEngine(
                     size < 16_000_000L -> 4L
                     isH2 -> 4L
                     size < 64_000_000L -> 4L
+                    size >= FluxRangePolicy.LARGE_FILE -> 16L
                     else -> 8L
                 }
 
@@ -1159,10 +1536,24 @@ class FluxEngine(
                 initialWorkers = maxWorkers
             }
 
-            if (maxWorkers < 2) {
-                fallbackReason = "Single: small file"
+            val resumableSingle =
+                requestedWorkers == 1 && size >= VALUABLE_BYTES
+
+            if (
+                maxWorkers < 2 &&
+                matching == null &&
+                !resumableSingle
+            ) {
+                fallbackReason = if (requestedWorkers == 1) {
+                    "Single stream"
+                } else {
+                    "Single: small file"
+                }
                 return@execute null
             }
+
+            maxWorkers = maxWorkers.coerceAtLeast(1)
+            initialWorkers = initialWorkers.coerceAtLeast(1)
 
             validator = tag
 
@@ -1177,16 +1568,40 @@ class FluxEngine(
                 "Parallel: $initialWorkers workers"
             }
 
+            if (matching != null) {
+
+                channel = resume(
+                    response,
+                    matching,
+                    firstLength.toInt()
+                )
+
+                if (channel != null) {
+
+                    ranges = matching.missing
+
+                    return@execute null
+                }
+            }
+
             val destination = open(response, size)
 
             channel = destination
 
-            copy(
-                response,
-                destination,
-                0L,
-                firstLength
-            )
+            if (matching != null) {
+
+                // The probe was consumed by the comparison.
+                ranges = listOf(Segment(0L, size))
+
+            } else {
+
+                copy(
+                    response,
+                    destination,
+                    0L,
+                    firstLength
+                )
+            }
 
             null
         }
@@ -1208,28 +1623,49 @@ class FluxEngine(
 
         checkRunning()
 
-        val usedWorkers = try {
+        val usedWorkers = if (ranges?.isEmpty() == true) {
+
+            // Only verification and publication were interrupted.
+            1
+
+        } else try {
 
             parallel(
                 resolved,
+                baseRequest.url,
                 firstLength,
                 size,
                 validator,
                 destination,
                 initialWorkers,
                 maxWorkers,
-                isAdaptive
+                isAdaptive,
+                ranges
             )
 
         } catch (e: RangeRejected) {
 
             checkRunning()
 
+            if (
+                recovery != null &&
+                downloaded.get() >= VALUABLE_BYTES
+            ) {
+
+                // The next start compares the file with the server
+                // before deciding whether a restart is necessary.
+                throw IOException(
+                    "Server stopped serving the same file; progress kept",
+                    e
+                )
+            }
+
             synchronized(lock) {
                 abortGroup = false
             }
 
             downloaded.set(0)
+            resumedBytes = 0L
             generation++
 
             return single(
@@ -1250,6 +1686,14 @@ class FluxEngine(
         }
 
         destination.force(false)
+
+        // The download is complete either way. Without this record
+        // a failed publication would only repeat the last seconds.
+        runCatching {
+            recovery?.save(
+                FluxSnapshot(size, validator, emptyList())
+            )
+        }
 
         checkRunning()
 

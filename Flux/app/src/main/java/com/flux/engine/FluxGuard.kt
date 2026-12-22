@@ -11,6 +11,10 @@ data class IntegrityResult(
     val signature: String
 )
 
+/** The stored bytes are not the requested file, so discard them. */
+class FluxRejectedException(message: String) :
+    IOException(message)
+
 object FluxGuard {
 
     private const val BUFFER = 262144
@@ -67,7 +71,7 @@ object FluxGuard {
             text.startsWith("<script")
 
         if (html) {
-            throw IOException(
+            throw FluxRejectedException(
                 "HTML webpage received instead of file"
             )
         }
@@ -121,13 +125,13 @@ object FluxGuard {
             extension in setOf("mp4", "m4v", "m4a") &&
             !mp4
         ) {
-            throw IOException(
+            throw FluxRejectedException(
                 "Missing expected MP4 signature"
             )
         }
 
         if (extension == "apk" && !zip) {
-            throw IOException(
+            throw FluxRejectedException(
                 "Missing expected APK signature"
             )
         }
@@ -200,14 +204,14 @@ object FluxGuard {
                 expectedSize >= 0 &&
                 bytes > expectedSize
             ) {
-                throw IOException(
+                throw FluxRejectedException(
                     "Unexpected extra stored bytes"
                 )
             }
         }
 
         if (bytes != expectedSize) {
-            throw IOException(
+            throw FluxRejectedException(
                 "Integrity failure: incorrect file size"
             )
         }
@@ -224,6 +228,8 @@ object FluxGuard {
             expectedHash.isNotEmpty() &&
             !hash.equals(expectedHash, true)
         ) {
+            // Not a rejection of the stored bytes: the expected
+            // value may simply have been typed incorrectly.
             throw IOException(
                 "SHA-256 mismatch: file rejected"
             )

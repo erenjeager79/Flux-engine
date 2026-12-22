@@ -11,6 +11,7 @@
 
         <activity
             android:name="com.flux.engine.MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true">
 
             <intent-filter>

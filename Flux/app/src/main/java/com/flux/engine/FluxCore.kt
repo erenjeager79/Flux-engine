@@ -132,6 +132,57 @@ object FluxRetry {
             .ThreadLocalRandom.current()
             .nextLong(200L)
     }
+
+    /** Bounded backoff for faults that a long transfer should outlive. */
+    fun recoveryDelay(attempt: Int, limit: Long): Long {
+
+        val base =
+            400L * (1L shl attempt.coerceIn(0, 16))
+
+        return minOf(base, limit) + java.util.concurrent
+            .ThreadLocalRandom.current()
+            .nextLong(200L)
+    }
+}
+
+/**
+ * Range sizes for very large files.
+ *
+ * Each request costs at least one idle round trip, so requests are
+ * sized by time. Ranges shrink only when little work is left, which
+ * keeps workers finishing together at any file size.
+ */
+object FluxRangePolicy {
+
+    private const val MIB = 1024L * 1024
+
+    const val LARGE_FILE = 1024L * MIB
+
+    const val MINIMUM = 4L * MIB
+    const val INITIAL = 16L * MIB
+    const val MAXIMUM = 128L * MIB
+
+    private const val SECONDS_PER_REQUEST = 20.0
+
+    fun size(
+        unassigned: Long,
+        workers: Int,
+        bytesPerSecondPerWorker: Double
+    ): Long {
+
+        val wanted = if (bytesPerSecondPerWorker > 0.0) {
+            (bytesPerSecondPerWorker * SECONDS_PER_REQUEST)
+                .toLong()
+        } else {
+            INITIAL
+        }
+
+        val fairShare =
+            unassigned / (2L * workers.coerceAtLeast(1))
+
+        return minOf(wanted, fairShare)
+            .coerceIn(MINIMUM, MAXIMUM)
+    }
 }
 
 class FluxHttpException(
@@ -226,6 +277,12 @@ class FluxLease(
     var lastTime = System.nanoTime()
     var sampledBytes = 0L
 
+    // End of the bytes that were actually written.
+    var written = cursor
+
+    // Useful bytes since the last failure.
+    var recovered = 0L
+
     val remaining: Long
         get() = end - cursor
 }
@@ -238,8 +295,21 @@ class FluxScheduler(
     private val adaptive: Boolean,
     private val nanoTime: () -> Long = {
         System.nanoTime()
-    }
+    },
+    ranges: List<Segment>? = null,
+    private val fastStart: Boolean = false
 ) {
+
+    private companion object {
+
+        const val SECOND = 1_000_000_000L
+
+        // A failing range is healthy again after this much progress.
+        const val RECOVERED_BYTES = 256L * 1024
+    }
+
+    private val large =
+        endExclusive - start >= FluxRangePolicy.LARGE_FILE
 
     private val gate = Object()
 
@@ -278,6 +348,17 @@ class FluxScheduler(
 
     private var fixedPlan = false
 
+    // Doubling phase of an automatic transfer.
+    private var growing = fastStart
+
+    private var failedTrials = 0
+
+    private var workerRate = 0.0
+
+    private var sessionBytes = 0L
+
+    private var lastCommit = nanoTime()
+
     private var chunk = when {
 
         endExclusive - start >= 512L * 1024 * 1024 ->
@@ -298,7 +379,37 @@ class FluxScheduler(
         require(initialWorkers in 1..maximum)
         require(maximum <= 16)
 
-        if (
+        if (ranges != null) {
+
+            require(
+                FluxSnapshot(endExclusive, "ranges", ranges)
+                    .isValid()
+            )
+
+            // Holes left by an earlier session go first. An
+            // untouched end of file is assigned normally.
+            val tail = ranges.lastOrNull()?.takeIf {
+                it.endExclusive == endExclusive &&
+                    it.length > maximum * 4L * 1024 * 1024
+            }
+
+            for (range in ranges) {
+
+                if (range === tail) continue
+
+                pending.addLast(
+                    FluxLease(
+                        ++nextId,
+                        -1,
+                        range.start,
+                        range.endExclusive
+                    )
+                )
+            }
+
+            cursor = tail?.start ?: endExclusive
+
+        } else if (
             endExclusive - start <=
             maximum * 4L * 1024 * 1024
         ) {
@@ -338,6 +449,56 @@ class FluxScheduler(
     fun currentChunk(): Long =
         synchronized(gate) { chunk }
 
+    /** True once this session has received useful data. */
+    fun hasProgress(): Boolean =
+        synchronized(gate) { sessionBytes > 0L }
+
+    /** Time since any worker last stored data. */
+    fun idleMillis(): Long =
+        synchronized(gate) {
+            (nanoTime() - lastCommit) / 1_000_000L
+        }
+
+    /** Ranges created so far, including restored ones and splits. */
+    fun issued(): Long =
+        synchronized(gate) { nextId }
+
+    /** Bytes that no worker currently owns. */
+    fun unassigned(): Long =
+        synchronized(gate) {
+            endExclusive - cursor +
+                pending.sumOf { it.remaining }
+        }
+
+    /** Every range that has not been completely written yet. */
+    fun missing(): List<Segment> {
+
+        val parts = synchronized(gate) {
+
+            active.values.map { it.written to it.end } +
+                pending.map { it.cursor to it.end } +
+                listOf(cursor to endExclusive)
+        }
+
+        val merged = mutableListOf<Segment>()
+
+        for ((from, to) in parts.sortedBy { it.first }) {
+
+            if (from >= to) continue
+
+            val last = merged.lastOrNull()
+
+            if (last != null && last.endExclusive == from) {
+                merged[merged.lastIndex] =
+                    Segment(last.start, to)
+            } else {
+                merged.add(Segment(from, to))
+            }
+        }
+
+        return merged
+    }
+
     fun individualFailure() {
 
         synchronized(gate) {
@@ -353,6 +514,7 @@ class FluxScheduler(
                 target--
 
                 trialWorkers = 0
+                growing = false
 
                 cooldownUntil =
                     now + 6_000_000_000L
@@ -391,6 +553,7 @@ class FluxScheduler(
 
                         // FLUX C.04: invalidate obsolete trial
             trialWorkers = 0
+            growing = false
             stableWindows = 0
             baseline = 0.0
 
@@ -479,6 +642,14 @@ class FluxScheduler(
                 }
 
                 if (cursor < endExclusive) {
+
+                    if (large) {
+                        chunk = FluxRangePolicy.size(
+                            endExclusive - cursor,
+                            target,
+                            workerRate
+                        )
+                    }
 
                     val length = minOf(
                         chunk,
@@ -619,11 +790,45 @@ class FluxScheduler(
 
         synchronized(gate) {
 
+            // The write already finished, so record it even if
+            // the scheduler has been stopped in the meantime.
+            lease.written += amount
+
             if (stopped) return
 
             lease.sampledBytes += amount
 
+            sessionBytes += amount
+
+            lease.recovered += amount
+
+            if (lease.recovered >= RECOVERED_BYTES) {
+                lease.attempts = 0
+            }
+
             val now = nanoTime()
+
+            // An outage says nothing about worker efficiency.
+            if (
+                fastStart &&
+                now - lastCommit >= 5L * SECOND
+            ) {
+
+                if (trialWorkers > 0) {
+                    target = trialWorkers
+                    trialWorkers = 0
+                }
+
+                windowBytes = 0L
+                previousRate = 0.0
+                smoothed = 0.0
+                stableWindows = 0
+                lastTune = maxOf(now, retryUntil)
+                lease.lastTime = now
+                lease.sampledBytes = 0L
+            }
+
+            lastCommit = now
 
             val interval = now - lease.lastTime
 
@@ -638,6 +843,12 @@ class FluxScheduler(
                 } else {
                     lease.rate * 0.65 +
                     measured * 0.35
+                }
+
+                workerRate = if (workerRate == 0.0) {
+                    measured
+                } else {
+                    workerRate * 0.9 + measured * 0.1
                 }
 
                 lease.lastTime = now
@@ -679,7 +890,8 @@ class FluxScheduler(
             val fraction =
                 totalBytes.toDouble() / endExclusive
 
-            if (fraction >= 0.80) {
+            // Huge files still have hours of work left at 80%.
+            if (!large && fraction >= 0.80) {
 
                 chunk = 2L * 1024 * 1024
 
@@ -692,7 +904,11 @@ class FluxScheduler(
                 return
             }
 
-            if (fraction >= 0.65) {
+            if (large) {
+
+                // Sized for each request in acquire().
+
+            } else if (fraction >= 0.65) {
 
                 chunk = 3L * 1024 * 1024
 
@@ -725,13 +941,29 @@ class FluxScheduler(
 
                     rollbackCount++
 
-                    cooldownUntil =
-                        now + 12_000_000_000L
+                    growing = false
+
+                    // Retest less often while nothing changes.
+                    cooldownUntil = now + if (fastStart) {
+                        12L * SECOND shl
+                            failedTrials.coerceAtMost(4)
+                    } else {
+                        12L * SECOND
+                    }
+
+                    failedTrials++
 
                 } else {
 
-                    cooldownUntil =
-                        now + 6_000_000_000L
+                    failedTrials = 0
+
+                    if (fastStart) smoothed = rate
+
+                    cooldownUntil = now + if (growing) {
+                        3L * SECOND
+                    } else {
+                        6L * SECOND
+                    }
                 }
 
                 trialWorkers = 0
@@ -750,18 +982,30 @@ class FluxScheduler(
                     stableWindows = 0
                 }
 
+                // A trial is judged within seconds, so it can still
+                // pay off when a little more work than that is left.
+                val worthTesting = if (large) {
+                    endExclusive - totalBytes > smoothed * 15.0
+                } else {
+                    fraction < 0.60
+                }
+
                 if (
-                    stableWindows >= 2 &&
+                    stableWindows >= (if (growing) 1 else 2) &&
                     target < maximum &&
                     cursor < endExclusive &&
-                    fraction < 0.60
+                    worthTesting
                 ) {
 
                     baseline = smoothed
 
                     trialWorkers = target
 
-                    target++
+                    target = if (growing) {
+                        minOf(target * 2, maximum)
+                    } else {
+                        target + 1
+                    }
 
                     peak = maxOf(peak, target)
 
@@ -773,6 +1017,8 @@ class FluxScheduler(
                 ) {
 
                     target--
+
+                    growing = false
 
                     cooldownUntil =
                         now + 8_000_000_000L
