@@ -1,0 +1,680 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P13  title: FLUX RECOVERY — PERSISTENT QUEUE AND CRASH-SAFE RECOVERY (T13+T14)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 13 ================
+
+FLUX RECOVERY
+PERSISTENT QUEUE AND CRASH-SAFE RECOVERY
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T13 + T14
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Make FLUX capable of surviving:
+Activity destruction.
+Process termination.
+Android background restrictions.
+Device restart.
+Temporary network loss.
+Storage exhaustion.
+Permission revocation.
+Expired authorized URLs.
+Interrupted verification.
+Interrupted publication.
+
+Preserve proven recoverable progress.
+
+Never claim unsupported recovery guarantees.
+
+========================================================
+02. PERSISTENCE ARCHITECTURE
+========================================================
+
+Use Room for structured persistent task metadata.
+
+Use app-private filesystem storage for staged downloads where required.
+
+Use DataStore for user preferences and settings.
+
+Avoid storing large files as database blobs.
+
+Avoid database writes for every received buffer.
+
+Separate:
+Task metadata.
+Durable range coverage.
+Queue scheduling.
+Retry policy.
+Resource identity.
+Publication journal.
+Performance observations.
+Cleanup obligations.
+
+========================================================
+03. PROPOSED ROOM ENTITY
+========================================================
+
+Verify current Room compatibility before adding dependencies or annotation-processing configuration.
+
+Reference Kotlin:
+
+package com.flux.engine.persistence
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "flux_tasks")
+data class FluxTaskEntity(
+
+    @PrimaryKey
+    val id: String,
+
+    val generation: Long,
+
+    val state: String,
+
+    val executionPhase: String,
+
+    val resourceReference: String?,
+
+    val resourceHost: String?,
+
+    val strongETag: String?,
+
+    val lastModified: String?,
+
+    val expectedBytes: Long?,
+
+    val stageRelativePath: String?,
+
+    val destinationReference: String?,
+
+    val displayName: String?,
+
+    val mimeType: String?,
+
+    val durableBytes: Long,
+
+    val retryCount: Int,
+
+    val retryNotBeforeEpochMs: Long?,
+
+    val priority: Int,
+
+    val requestedWorkers: Int,
+
+    val createdEpochMs: Long,
+
+    val updatedEpochMs: Long,
+
+    val checkpointRevision: Long,
+
+    val failureCategory: String?
+)
+
+Store stable string identifiers rather than enum ordinal positions vulnerable to reordering.
+
+Use intentionally defined persistence mapping.
+
+Do not persist raw exception messages that can expose signed URLs or credentials.
+
+resourceReference represents a secure retrieval reference, not permission to persist plaintext secrets.
+
+For sensitive URLs evaluate minimal required persistence, app-private protected credential storage and user-provided URL replacement as appropriate.
+
+Do not silently send credentials to another origin.
+
+========================================================
+04. DURABLE INTERVAL ENTITY
+========================================================
+
+package com.flux.engine.persistence
+
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+
+@Entity(
+    tableName = "flux_durable_ranges",
+    primaryKeys = ["taskId", "generation", "startInclusive"],
+    foreignKeys = [
+        ForeignKey(
+            entity = FluxTaskEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["taskId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index(value = ["taskId", "generation"])]
+)
+data class FluxDurableRangeEntity(
+    val taskId: String,
+    val generation: Long,
+    val startInclusive: Long,
+    val endExclusive: Long
+)
+
+Store only validated durable coverage.
+
+Do not persist:
+Optimistic allocation.
+Reserved unwritten bytes.
+Unverified network payload counts.
+
+Prevent overlapping intervals through transactional validation and normalization.
+
+Generation migration must preserve compatible durable coverage through an explicit atomic recovery operation.
+
+Do not accidentally lose valid recovery coverage merely because a new execution generation is created.
+
+Evaluate keeping resource-version identity separate from execution generation if that simplifies recovery.
+
+========================================================
+05. REFERENCE COMPARE-AND-SET DAO
+========================================================
+
+package com.flux.engine.persistence
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface FluxTaskDao {
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insert(task: FluxTaskEntity)
+
+    @Query("SELECT * FROM flux_tasks WHERE id = :id")
+    suspend fun get(id: String): FluxTaskEntity?
+
+    @Query("SELECT * FROM flux_tasks WHERE id = :id")
+    fun observe(id: String): Flow<FluxTaskEntity?>
+
+    @Query(
+        """
+        SELECT * FROM flux_tasks
+        ORDER BY priority DESC, createdEpochMs ASC, id ASC
+        """
+    )
+    fun observeAll(): Flow<List<FluxTaskEntity>>
+
+    @Query(
+        """
+        UPDATE flux_tasks
+        SET state = :newState,
+            updatedEpochMs = :now
+        WHERE id = :id
+          AND generation = :generation
+          AND state = :expectedState
+        """
+    )
+    suspend fun transition(
+        id: String,
+        generation: Long,
+        expectedState: String,
+        newState: String,
+        now: Long
+    ): Int
+
+    @Query(
+        """
+        UPDATE flux_tasks
+        SET durableBytes = :bytes,
+            checkpointRevision = :newRevision,
+            updatedEpochMs = :now
+        WHERE id = :id
+          AND generation = :generation
+          AND checkpointRevision = :expectedRevision
+          AND state = :expectedState
+        """
+    )
+    suspend fun updateCheckpoint(
+        id: String,
+        generation: Long,
+        expectedRevision: Long,
+        newRevision: Long,
+        expectedState: String,
+        bytes: Long,
+        now: Long
+    ): Int
+}
+
+A compare-and-set update succeeds only when the affected row count is exactly one.
+
+Zero updated rows may indicate stale authorization, concurrent modification or an invalid state.
+
+Never continue execution after an unsuccessful ownership transition without reconciliation.
+
+The DAO alone does not enforce the state machine.
+
+Controller validation and appropriate Room transactions remain mandatory.
+
+========================================================
+06. REFERENCE DURABLE RANGE ARITHMETIC
+========================================================
+
+Implement independently testable interval operations.
+
+package com.flux.engine
+
+data class FluxCoverageInterval(
+    val start: Long,
+    val endExclusive: Long
+) {
+    init {
+        require(start >= 0L)
+        require(endExclusive > start)
+    }
+
+    val length: Long
+        get() = endExclusive - start
+}
+
+object FluxCoverage {
+
+    fun normalize(intervals: List<FluxCoverageInterval>): List<FluxCoverageInterval> {
+
+        if (intervals.isEmpty()) return emptyList()
+
+        val sorted = intervals.sortedWith(
+            compareBy<FluxCoverageInterval> { it.start }.thenBy { it.endExclusive }
+        )
+
+        val result = ArrayList<FluxCoverageInterval>()
+        var current = sorted.first()
+
+        for (index in 1 until sorted.size) {
+
+            val next = sorted[index]
+
+            if (next.start <= current.endExclusive) {
+                current = FluxCoverageInterval(
+                    current.start,
+                    maxOf(current.endExclusive, next.endExclusive)
+                )
+            } else {
+                result.add(current)
+                current = next
+            }
+        }
+
+        result.add(current)
+        return result
+    }
+
+    fun missing(
+        totalBytes: Long,
+        durable: List<FluxCoverageInterval>
+    ): List<FluxCoverageInterval> {
+
+        require(totalBytes >= 0L)
+
+        val normalized = normalize(durable)
+        val gaps = ArrayList<FluxCoverageInterval>()
+
+        var cursor = 0L
+
+        for (range in normalized) {
+            require(range.endExclusive <= totalBytes)
+            if (cursor < range.start) {
+                gaps.add(FluxCoverageInterval(cursor, range.start))
+            }
+            cursor = range.endExclusive
+        }
+
+        if (cursor < totalBytes) {
+            gaps.add(FluxCoverageInterval(cursor, totalBytes))
+        }
+
+        return gaps
+    }
+
+    fun coveredBytes(intervals: List<FluxCoverageInterval>): Long {
+        var total = 0L
+        for (range in normalize(intervals)) {
+            total = Math.addExact(total, range.length)
+        }
+        return total
+    }
+
+    fun isComplete(
+        totalBytes: Long,
+        durable: List<FluxCoverageInterval>
+    ): Boolean {
+        return missing(totalBytes, durable).isEmpty()
+    }
+}
+
+Normalization is useful for validated persisted coverage.
+
+Do not use normalization to conceal illegal overlapping active ownership.
+
+The active scheduler must detect overlap independently.
+
+========================================================
+07. REFERENCE COVERAGE TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+class FluxCoverageTest {
+
+    @Test
+    fun detectsMiddleGap() {
+        val ranges = listOf(
+            FluxCoverageInterval(0L, 10L),
+            FluxCoverageInterval(20L, 30L)
+        )
+        assertEquals(
+            listOf(FluxCoverageInterval(10L, 20L)),
+            FluxCoverage.missing(30L, ranges)
+        )
+    }
+
+    @Test
+    fun adjacentIntervalsMerge() {
+        val result = FluxCoverage.normalize(
+            listOf(
+                FluxCoverageInterval(10L, 20L),
+                FluxCoverageInterval(0L, 10L)
+            )
+        )
+        assertEquals(listOf(FluxCoverageInterval(0L, 20L)), result)
+    }
+
+    @Test
+    fun duplicateBytesCannotHideMissingBytes() {
+        val intervals = listOf(
+            FluxCoverageInterval(0L, 50L),
+            FluxCoverageInterval(0L, 50L)
+        )
+        assertEquals(50L, FluxCoverage.coveredBytes(intervals))
+        assertFalse(FluxCoverage.isComplete(100L, intervals))
+    }
+
+    @Test
+    fun legitimateEmptyResourceHasCompleteCoverage() {
+        assertTrue(FluxCoverage.isComplete(0L, emptyList()))
+    }
+
+    @Test
+    fun supportsTenGiB() {
+        val total = 10_737_418_240L
+        val intervals = listOf(
+            FluxCoverageInterval(0L, 5_368_709_120L),
+            FluxCoverageInterval(5_368_709_120L, total)
+        )
+        assertTrue(FluxCoverage.isComplete(total, intervals))
+    }
+
+    @Test
+    fun randomizedCoverageMatchesIndependentBitmap() {
+
+        val random = Random(713945)
+
+        repeat(1000) {
+
+            val total = random.nextInt(1, 1000)
+            val expected = BooleanArray(total)
+            val intervals = ArrayList<FluxCoverageInterval>()
+
+            repeat(random.nextInt(1, 50)) {
+
+                val start = random.nextInt(total)
+                val end = random.nextInt(start + 1, total + 1)
+
+                intervals.add(FluxCoverageInterval(start.toLong(), end.toLong()))
+
+                for (i in start until end) {
+                    expected[i] = true
+                }
+            }
+
+            assertEquals(
+                expected.count { it }.toLong(),
+                FluxCoverage.coveredBytes(intervals)
+            )
+
+            assertEquals(
+                expected.all { it },
+                FluxCoverage.isComplete(total.toLong(), intervals)
+            )
+        }
+    }
+}
+
+========================================================
+08. CRASH-CONSISTENT CHECKPOINT PROTOCOL
+========================================================
+
+The filesystem and Room database cannot be treated as one atomic transaction.
+
+Use an ordered durability protocol.
+
+STEP A:
+Capture an immutable snapshot of eligible successfully written unique intervals.
+Exclude all outstanding reservations and partial write operations not yet reconciled.
+
+STEP B:
+Coordinate the relevant writer barrier.
+Prevent incompatible generation changes, truncation or replacement during checkpoint establishment.
+
+STEP C:
+Establish appropriate filesystem durability.
+For supported local FileChannel storage evaluate force(false) versus force(true) according to file extension and metadata requirements.
+Verify actual storage semantics.
+Do not assume every content URI provides equivalent durability guarantees.
+
+STEP D:
+Only after successful synchronization, persist the associated interval snapshot.
+Use one Room transaction for:
+Generation check.
+Expected checkpoint revision.
+Range modifications.
+Durable byte total.
+New checkpoint revision.
+Necessary recovery metadata.
+
+STEP E:
+Publish durable checkpoint progress.
+
+STEP F:
+Release relevant coordination.
+
+If filesystem synchronization fails:
+Do not advance durable database coverage.
+
+If the database transaction fails after synchronization:
+Previously durable database state remains authoritative.
+Additional physically written bytes may safely be downloaded again.
+
+Never accept database coverage ahead of proven storage.
+
+========================================================
+09. CHECKPOINT FREQUENCY EXPERIMENT
+========================================================
+
+Evaluate combinations such as:
+Every 1 second.
+Every 2 seconds.
+Every 5 seconds.
+Every 4 MiB.
+Every 16 MiB.
+Every 32 MiB.
+Every 64 MiB.
+
+These are experimental candidates.
+
+Measure:
+Synchronization overhead.
+Database transaction overhead.
+Useful throughput.
+Worst recoverable progress loss.
+Battery and storage impact.
+Cancellation latency.
+
+Do not force synchronization for every packet.
+
+Do not sacrifice gigabytes of progress to save a small amount of synchronization overhead.
+
+Always attempt required final checkpoint operations during orderly pause and transfer completion.
+
+========================================================
+10. STARTUP RECOVERY RECONCILIATION
+========================================================
+
+On application or execution host startup:
+
+Load unfinished tasks.
+
+For each task:
+Inspect persisted state.
+Inspect execution generation.
+Inspect cancellation intent.
+Inspect actual temporary storage.
+Inspect resource identity.
+Inspect durable intervals.
+Inspect publication journal.
+Inspect retry eligibility.
+
+Do not assume a task persisted as DOWNLOADING is still executing.
+
+After confirming no existing execution owns it, reconcile interrupted execution into an appropriate recoverable state.
+
+Never automatically retry a user-paused task.
+
+Never revive a cancelled task.
+
+Never restart a completed publication blindly.
+
+========================================================
+11. RESOURCE IDENTITY REVALIDATION
+========================================================
+
+For HTTP range recovery:
+Prefer strong ETag validation.
+Use appropriate conditional range requests.
+Validate actual response status and Content-Range.
+Verify total resource length when known.
+Do not combine differing representations.
+
+A matching filename and size alone are insufficient.
+
+A changed signed URL may identify the same resource, but must be revalidated before combining bytes.
+
+Do not infer resource identity from host alone.
+
+Without an appropriate validator:
+Use a sufficiently established alternative integrity mechanism or restart safely.
+
+Do not silently resume untrusted content.
+
+========================================================
+12. MISSING OR CONTRADICTORY FILES
+========================================================
+
+Database claims partial progress but file is missing:
+Do not continue from nonexistent bytes.
+
+File shorter than declared durable coverage:
+Invalidate unsupported coverage or restart safely.
+
+File longer than durable coverage:
+Do not automatically accept the extra bytes.
+
+Preallocated file has expected length:
+Do not treat length as evidence of complete coverage.
+
+Unexpected externally modified stage:
+Do not publish without reestablishing integrity.
+
+Never trust apparent filesystem length as the sole completion condition.
+
+========================================================
+13. QUEUE AND RETRY PERSISTENCE
+========================================================
+
+Persist:
+Priority.
+Queue order.
+User pause state.
+Retry attempt count.
+Retry deadline.
+Last classified failure.
+Relevant remaining budgets.
+
+Use monotonic elapsed time for active in-process waiting.
+
+For recovery across reboot, persist appropriate wall-clock deadlines and reconcile clock changes.
+
+Avoid unexpectedly early retries following wall-clock changes where reliable timing evidence exists.
+
+Honor server Retry-After.
+
+Do not restore unlimited retry budgets after every process restart.
+
+========================================================
+14. DATABASE MIGRATIONS
+========================================================
+
+Maintain versioned Room schemas.
+
+Export and preserve schema history.
+
+Test migrations from every supported released version.
+
+Never enable destructive migration to solve ordinary schema development difficulties.
+
+Protect existing download records.
+
+Test:
+Database upgrade.
+Interrupted migration.
+Missing nullable legacy fields.
+Unknown persisted state mapping.
+Malformed interval metadata.
+Multiple queued tasks.
+Transaction rollback.
+Duplicate task identity.
+
+========================================================
+15. CRASH-INJECTION TESTS
+========================================================
+
+Simulate termination at:
+Before positional write.
+During partial positional write.
+Immediately after write.
+Before filesystem synchronization.
+After synchronization but before database commit.
+During database transaction.
+Immediately after database commit.
+During pause.
+During network reconnection.
+During resource revalidation.
+During verification.
+During publication.
+After publication but before database completion.
+
+For every successful restored controlled transfer:
+Verify exact expected contents.
+Verify known checksum.
+Verify no missing interval.
+Verify no mixed representation.
+
+================= END FLUX PACKAGE 13 =================

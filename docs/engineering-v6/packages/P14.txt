@@ -1,0 +1,419 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P14  title: FLUX BACKGROUND — ANDROID EXECUTION AND NETWORK CONTINUITY (T15)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 14 ================
+
+FLUX BACKGROUND
+ANDROID EXECUTION AND NETWORK CONTINUITY
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T15
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Support reliable user-initiated downloads while:
+The screen is off.
+The application is minimized.
+The Activity is recreated.
+The device rotates.
+Notifications are interacted with.
+The network changes.
+Android restricts background execution.
+
+Follow actual supported Android platform requirements.
+
+Do not promise uninterrupted execution when the operating system can legitimately terminate work.
+
+========================================================
+02. OFFICIAL ANDROID RESEARCH
+========================================================
+
+Before implementation inspect current documentation:
+
+https://developer.android.com/develop/background-work
+https://developer.android.com/develop/background-work/services/fgs
+https://developer.android.com/develop/background-work/services/fgs/service-types
+https://developer.android.com/develop/background-work/services/fgs/timeout
+https://developer.android.com/develop/background-work/background-tasks/uidt
+https://developer.android.com/develop/background-work/background-tasks/persistent
+https://developer.android.com/develop/connectivity/network-ops/reading-network-state
+
+Verify actual API levels, target SDK behavior, device support and dependency compatibility.
+
+Do not invent Android service declarations or APIs.
+
+========================================================
+03. EXECUTION HOST SELECTION
+========================================================
+
+Evaluate:
+User-initiated data transfer jobs on supported Android versions for suitable explicit user transfers.
+Foreground data-sync services where appropriate and permitted.
+WorkManager for suitable deferred recovery, maintenance and eligible background operations.
+
+Do not use WorkManager as an unconditional replacement for every immediate high-speed transfer.
+
+Do not deploy multiple competing execution mechanisms for the same task.
+
+Maintain one authoritative execution controller.
+
+Android execution mechanisms are hosts for the engine.
+
+The engine must not depend on an Activity instance.
+
+========================================================
+04. PROPOSED EXECUTION HOST ABSTRACTION
+========================================================
+
+package com.flux.engine
+
+interface FluxExecutionHost {
+    suspend fun requestExecution(taskId: FluxTaskId)
+    suspend fun requestStop(taskId: FluxTaskId)
+    suspend fun reconcile()
+}
+
+The execution host must coordinate with the controller.
+
+It must not independently duplicate a task already owned by an active execution.
+
+Separate Android-specific implementation from the reusable transfer engine.
+
+========================================================
+05. FOREGROUND SERVICE REFERENCE MANIFEST
+========================================================
+
+The following is a conditional reference for an appropriate dataSync foreground-service implementation.
+
+Verify required permissions against actual compile SDK, target SDK and supported Android releases.
+
+Proposed relevant declarations:
+
+<uses-permission android:name="android.permission.INTERNET" />
+
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+Inside application:
+
+<service
+    android:name=".background.FluxDownloadService"
+    android:exported="false"
+    android:foregroundServiceType="dataSync" />
+
+Do not duplicate existing declarations.
+
+Only include permissions justified by implemented functionality.
+
+Add user-initiated transfer job declarations separately when that mechanism is actually implemented.
+
+Do not introduce broad storage permissions.
+
+========================================================
+06. ANDROID VERSION COMPATIBILITY
+========================================================
+
+Investigate:
+Foreground-service background start restrictions.
+Foreground-service type requirements.
+Notification runtime permission behavior.
+Data-sync foreground-service time limits on applicable Android and target SDK combinations.
+User-initiated transfer job eligibility.
+Job execution and notification requirements.
+Device restart restrictions.
+Restrictions on starting services from boot receivers.
+
+Do not assume START_STICKY guarantees continuation.
+
+Do not assume a broadcast receiver is permitted to launch unrestricted foreground work.
+
+When the operating system requests execution to stop:
+Stop or checkpoint work according to applicable API requirements.
+
+Avoid repeatedly restarting execution to evade platform limits.
+
+========================================================
+07. NOTIFICATION ARCHITECTURE
+========================================================
+
+Implement appropriate notification channels.
+
+Display:
+Filename.
+Progress.
+Useful current speed.
+Downloaded size.
+Total size when known.
+Current task state.
+Pause action.
+Resume action when eligible.
+Cancel action.
+
+Use explicit application-owned PendingIntents.
+
+Use appropriate immutable flags.
+
+Ensure task identity is unambiguous.
+
+Notification actions for one task must not overwrite or trigger another task's PendingIntent accidentally.
+
+Revalidate current task state when processing actions.
+
+Stale generation actions must not cancel a replacement transfer unexpectedly.
+
+Do not embed sensitive URLs in notifications.
+
+Do not update notifications for every network buffer.
+
+Evaluate throttled updates around 500-1000 ms and immediate important state changes.
+
+========================================================
+08. REFERENCE NETWORK POLICY
+========================================================
+
+package com.flux.engine
+
+data class FluxNetworkSnapshot(
+    val available: Boolean,
+    val internetCapability: Boolean,
+    val validated: Boolean,
+    val wifiTransport: Boolean,
+    val cellularTransport: Boolean,
+    val metered: Boolean,
+    val networkGeneration: Long
+)
+
+enum class FluxNetworkDecision {
+    ALLOW,
+    WAIT_FOR_NETWORK,
+    WAIT_FOR_WIFI,
+    REASSESS
+}
+
+object FluxNetworkPolicy {
+
+    fun evaluate(
+        network: FluxNetworkSnapshot,
+        wifiOnly: Boolean,
+        requireValidated: Boolean
+    ): FluxNetworkDecision {
+
+        if (!network.available || !network.internetCapability) {
+            return FluxNetworkDecision.WAIT_FOR_NETWORK
+        }
+
+        if (wifiOnly && !network.wifiTransport) {
+            return FluxNetworkDecision.WAIT_FOR_WIFI
+        }
+
+        if (requireValidated && !network.validated) {
+            return FluxNetworkDecision.REASSESS
+        }
+
+        return FluxNetworkDecision.ALLOW
+    }
+}
+
+This is a pure decision policy example.
+
+Network validation is a useful signal, not necessarily proof that every authorized server is reachable.
+
+Do not assume Wi-Fi implies unmetered networking.
+
+Do not treat VPN transport classification as equivalent to underlying Wi-Fi or cellular without suitable evidence.
+
+Implement explicit and understandable user policies.
+
+========================================================
+09. NETWORK MONITORING
+========================================================
+
+Evaluate supported ConnectivityManager network callbacks.
+
+Maintain one appropriately scoped network observation authority.
+
+Avoid registering a callback per HTTP worker.
+
+Observe:
+Network availability.
+Default network replacement.
+Transport changes.
+Internet capability.
+Validation status.
+Metered status.
+Relevant capability changes.
+
+Avoid blocking callback threads.
+
+Debounce transient changes where appropriate.
+
+Do not assume event callbacks always arrive in an application-preferred order.
+
+Reconcile actual current connectivity state.
+
+Unregister callbacks when no longer required.
+
+========================================================
+10. NETWORK CHANGE PROTOCOL
+========================================================
+
+When the relevant network changes:
+
+1. Increment logical network generation.
+2. Invalidate incompatible adaptive trials.
+3. Prevent permanently learning mixed-network evidence.
+4. Reassess Wi-Fi-only and metered policies.
+5. Stop unsuitable new assignments.
+6. Determine whether existing calls can continue safely.
+7. Recover failed connections through bounded retry.
+8. Revalidate resource identity where required.
+9. Restart bandwidth discovery conservatively when the new environment requires it.
+
+Do not immediately destroy all healthy transfers on every insignificant capability update.
+
+Do not silently continue over cellular when explicit Wi-Fi-only policy prohibits it.
+
+========================================================
+11. SCREEN-OFF AND POWER MANAGEMENT
+========================================================
+
+Investigate actual device behavior before adding power-management workarounds.
+
+Measure:
+Screen-on throughput.
+Screen-off throughput.
+Battery consumption.
+Thermal behavior.
+CPU activity.
+Wakeup frequency.
+Network availability.
+Transfer interruptions.
+
+Use bounded wake locks only when demonstrated necessary.
+
+If introduced:
+Acquire for justified bounded intervals.
+Apply safety timeouts.
+Release through exception-safe cleanup.
+Prevent duplicate acquisition.
+Test cancellation and process interruption.
+
+Avoid unnecessary permanent Wi-Fi locks.
+
+Do not demand battery-optimization exemptions by default.
+
+========================================================
+12. PROCESS DEATH RECOVERY
+========================================================
+
+Do not depend on:
+Activity.onDestroy.
+Service.onDestroy.
+A final cleanup callback.
+A final database write.
+An automatic restart guarantee.
+
+Android may terminate a process without orderly cleanup.
+
+Persistent checkpoints must already contain sufficient recoverable information.
+
+On execution recreation:
+1. Detect unfinished tasks.
+2. Reconcile stale active states.
+3. Reconcile available storage.
+4. Inspect explicit user cancellation and pause intent.
+5. Check network requirements.
+6. Respect applicable platform execution restrictions.
+7. Resume only eligible authorized work.
+
+A force-stopped application may require explicit user relaunch.
+
+Document actual limitations honestly.
+
+========================================================
+13. DEVICE RESTART RECOVERY
+========================================================
+
+Evaluate permitted recovery mechanisms according to the current Android version.
+
+Persist queued and interrupted tasks.
+
+On restart:
+Reconcile persistent state.
+Determine user-authorized continuation policy.
+Schedule eligible recovery.
+Do not revive manually paused tasks.
+Do not bypass foreground-service start restrictions.
+
+A visible notification or user action may be required for some recovery paths.
+
+Do not claim behavior unsupported by Android.
+
+========================================================
+14. INTEGRATION TEST MATRIX
+========================================================
+
+Test:
+Fresh installation.
+Application update with existing tasks.
+Notification permission granted.
+Notification permission denied.
+Activity rotation.
+Tablet landscape.
+Screen off for short transfer.
+Screen off for long transfer.
+Home button during download.
+Activity recreation.
+Process termination.
+Service recreation.
+Device reboot where supported.
+Wi-Fi to cellular transition.
+Cellular to Wi-Fi transition.
+VPN enable and disable.
+Airplane mode.
+Network loss and restoration.
+Storage exhaustion.
+Notification pause.
+Notification resume.
+Notification cancellation.
+Multiple simultaneous tasks.
+Foreground execution timeout where applicable.
+
+Ensure:
+No duplicate execution.
+No stale progress.
+No leaked callbacks.
+No indefinite unauthorized background work.
+No partial publication.
+No incorrect recovery.
+
+========================================================
+15. IMPLEMENTATION ORDER
+========================================================
+
+T15.01 Extract transfer ownership from MainActivity.
+T15.02 Introduce application-level controller scope.
+T15.03 Establish persistent execution coordination.
+T15.04 Introduce notification channel.
+T15.05 Implement appropriate execution host.
+T15.06 Connect notification actions.
+T15.07 Implement network observation.
+T15.08 Implement network policy.
+T15.09 Implement process-death reconciliation.
+T15.10 Implement applicable reboot recovery.
+T15.11 Validate screen-off behavior.
+T15.12 Audit battery and thermal impact.
+
+Do not release a background reliability claim without actual supported-device verification.
+
+================= END FLUX PACKAGE 14 =================

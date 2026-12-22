@@ -1,0 +1,558 @@
+# =============================================================================
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P02  title: MASTER ENGINEERING INTELLIGENCE PROTOCOL V6.0
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 02 ================
+
+
+FLUX ENGINE
+
+MASTER ENGINEERING INTELLIGENCE PROTOCOL V6.0
+
+
+This package defines HOW engineering decisions must be
+made throughout FLUX development.
+
+It supplements the original mandatory specification.
+
+========================================================
+01. FIRST PRINCIPLES ENGINEERING
+========================================================
+
+Do not assume that performance is determined primarily
+by programming language, worker count, library brand or
+application complexity.
+
+Model download completion as a critical-path problem.
+
+For a completed download:
+
+T_total = T_usable - T_initiated
+
+UsefulThroughput = VerifiedUniqueBytes / T_total
+
+Where overlapping work exists, do not incorrectly add
+overlapping phase durations.
+
+Investigate the actual critical path.
+
+Possible limiting resources include:
+
+- Available access-network bandwidth.
+- Remote server bandwidth.
+- Per-connection server limits.
+- Per-client server limits.
+- Congestion control.
+- Round-trip latency.
+- DNS and connection setup.
+- TLS negotiation.
+- HTTP multiplexing.
+- Request turnaround.
+- Scheduler idle periods.
+- Worker startup delays.
+- Range fragmentation.
+- File writing.
+- Verification.
+- Destination publication.
+- Memory allocation.
+- CPU.
+- Thermal limitations.
+- Retry amplification.
+
+A fast engine must determine which resource is currently
+limiting progress.
+
+Do not optimize a subsystem without identifying how
+its improvement could affect verified completion time.
+
+========================================================
+02. PERFORMANCE LIMIT MODEL
+========================================================
+
+Use an approximate capacity model:
+
+S_effective <= minimum of:
+
+NetworkCapacity
+ServerCapacity
+AggregateConnectionCapacity
+TransportCapacity
+StorageCapacity
+ProcessingCapacity
+
+This is a conceptual upper-bound model, not a claim
+that these capacities are independently measurable.
+
+For network capacity B and approximate per-connection
+productive throughput P:
+
+N_saturation ≈ ceil(B / P)
+
+This estimate is useful only when parallel connections
+provide reasonably independent additional capacity.
+
+HTTP/2 streams and shared congestion-control behavior
+can invalidate the independence assumption.
+
+Never equate requested workers with independent physical
+connections.
+
+Example:
+
+Network capacity:
+500 Mbps = 62.5 MB/s theoretical decimal maximum.
+
+Approximate productive connection capacity:
+5 MB/s.
+
+Ideal independent saturation estimate:
+13 connections.
+
+However actual saturation could occur sooner or later.
+
+Measure it.
+
+Do not declare 13 the optimal worker number.
+
+========================================================
+03. STARTUP COST MODEL
+========================================================
+
+For a resource of size F and eventual sustained
+throughput S:
+
+T_ideal = F / S
+
+T_actual = T_startup + T_transfer +
+           NonOverlappedCompletionCosts
+
+The relative cost of avoidable startup delay increases
+as useful transfer time becomes shorter.
+
+Example:
+
+100 MB resource.
+
+50 MB/s sustained throughput.
+
+Ideal transfer time: 2 seconds.
+
+One second of avoidable startup delay increases
+completion time from 2 to 3 seconds.
+
+Effective average becomes approximately 33.33 MB/s
+before additional completion costs.
+
+This demonstrates why connection establishment,
+metadata handling and first productive workers must
+be specifically optimized.
+
+Do not focus exclusively on peak transfer speed.
+
+========================================================
+04. RANGE TURNAROUND EFFICIENCY
+========================================================
+
+For a worker with:
+
+R = Range bytes.
+V = Productive bytes per second.
+L = Nonoverlapped request turnaround seconds.
+
+Approximate productive efficiency:
+
+E = (R / V) / ((R / V) + L)
+
+Equivalent:
+
+E = R / (R + V * L)
+
+Example:
+
+Worker speed = 10 MB/s.
+Range size = 2 MB.
+Request turnaround = 100 ms.
+
+Transfer duration = 200 ms.
+Total cycle = 300 ms.
+Approximate efficiency = 66.67 percent.
+
+With 8 MB ranges:
+
+Transfer duration = 800 ms.
+Total cycle = 900 ms.
+Approximate efficiency = 88.89 percent.
+
+With 32 MB ranges:
+
+Transfer duration = 3200 ms.
+Total cycle = 3300 ms.
+Approximate efficiency = 96.97 percent.
+
+These examples assume uncovered turnaround latency.
+
+Actual connection reuse, request pipelining,
+multiplexing and competing work can change the result.
+
+The conclusion is not to permanently use 32 MB ranges.
+
+The conclusion is to engineer range duration and
+turnaround efficiency according to measured conditions.
+
+========================================================
+05. THE RANGE SIZE ENGINEERING EQUATION
+========================================================
+
+Given desired productive efficiency E:
+
+R_min = (E / (1 - E)) * V * L
+
+For E = 0.90:
+
+R_min = 9 * V * L
+
+For E = 0.95:
+
+R_min = 19 * V * L
+
+Use this as a diagnostic estimate, not an unconditional
+allocation rule.
+
+Large ranges create potential disadvantages:
+
+- Slow final workers.
+- Reduced redistribution flexibility.
+- Longer recovery boundaries if checkpoints are poor.
+- Reduced parallel opportunities.
+- Higher exposure to server interruption.
+- Poor startup distribution.
+
+Small ranges create different disadvantages:
+
+- Excessive requests.
+- Extra headers.
+- Scheduler activity.
+- More turnaround gaps.
+- Additional failure opportunities.
+- More server load.
+
+Develop a hybrid policy.
+
+The optimal range size is a changing control variable.
+
+========================================================
+06. CONCURRENCY SCALING EFFICIENCY
+========================================================
+
+For measured useful throughput S(n) with n workers:
+
+MarginalGain =
+(S(n2) - S(n1)) / S(n1)
+
+IncrementalEfficiency =
+(S(n2) - S(n1)) / (n2 - n1)
+
+ScalingEfficiency =
+S(n) / (n * S(1))
+
+Use only comparable measurements.
+
+Example:
+
+4 workers = 20 MB/s.
+8 workers = 36 MB/s.
+16 workers = 39 MB/s.
+
+4 to 8:
+80 percent improvement.
+
+8 to 16:
+8.33 percent improvement.
+
+The extra eight workers may or may not be worthwhile.
+
+Evaluate:
+
+- Remaining bytes.
+- Connection initialization.
+- Failure probability.
+- Storage pressure.
+- Thermal pressure.
+- Marginal useful completion-time reduction.
+
+Choose the least expensive configuration that achieves
+near-optimal verified completion performance.
+
+Do not automatically choose maximum concurrency.
+
+========================================================
+07. EXPLORATION PROFITABILITY
+========================================================
+
+Before beginning expensive concurrency exploration:
+
+R = Remaining useful bytes.
+S0 = Current productive throughput.
+S1 = Predicted improved throughput.
+C = Estimated exploration cost in seconds.
+
+PredictedTimeWithoutChange = R / S0
+
+PredictedTimeWithChange = C + R / S1
+
+PredictedBenefit =
+PredictedTimeWithoutChange -
+PredictedTimeWithChange
+
+Only explore when plausible benefit exceeds:
+
+- Measurement uncertainty.
+- Exploration cost.
+- Connection startup cost.
+- Expected retry cost.
+- Relevant resource pressure.
+
+This simple model must be refined when new workers
+start concurrently with existing transfers.
+
+Do not charge overlapping setup time twice.
+
+For large downloads exploration can be profitable.
+
+For a nearly completed small resource exploration may
+be counterproductive.
+
+========================================================
+08. COMPETING SCHEDULER ARCHITECTURES
+========================================================
+
+Investigate at least these alternatives before declaring
+the optimal FLUX scheduler:
+
+A. Static equal-sized ranges.
+
+Benefits:
+Low control overhead.
+Few requests.
+Simple ownership.
+
+Risks:
+Slow workers dominate completion.
+Poor bandwidth adaptation.
+
+B. Dynamic bounded work queue.
+
+Benefits:
+Natural load balancing.
+Straightforward reassignment.
+Bounded work units.
+
+Risks:
+Request fragmentation.
+Turnaround overhead.
+
+C. Long-lived ranges with cooperative work stealing.
+
+Benefits:
+Reduced request overhead.
+Potential sustained high throughput.
+
+Risks:
+Ownership complexity.
+In-flight discarded data.
+Tail-split coordination.
+
+D. Duration-targeted variable ranges.
+
+Benefits:
+Adjustment to worker speed.
+Latency-aware allocation.
+
+Risks:
+Noisy rate estimation.
+Rapid environmental changes.
+Unstable feedback.
+
+E. Hybrid scheduling.
+
+Benefits:
+Fast initial distribution.
+Longer steady-state requests.
+Controlled late redistribution.
+
+Risks:
+Additional policy interactions.
+More regression scenarios.
+
+Build deterministic comparative tests.
+
+Do not implement five complete production downloaders.
+
+Separate policy evaluation from transport and storage
+where practical.
+
+Retain the simplest architecture that produces superior
+verified outcomes.
+
+========================================================
+09. ENGINEERING EXPERIMENT FORMAT
+========================================================
+
+For every proposed meaningful performance optimization
+record:
+
+EXPERIMENT ID:
+SOURCE COMMIT:
+PROBLEM:
+BASELINE:
+HYPOTHESIS:
+MECHANISM:
+CONTROLLED VARIABLES:
+CHANGED VARIABLE:
+PREDICTED BENEFIT:
+FAILURE CONDITIONS:
+TEST WORKLOAD:
+CORRECTNESS INVARIANTS:
+ACCEPTANCE THRESHOLD:
+ROLLBACK CONDITION:
+ACTUAL RESULTS:
+DECISION:
+REMAINING UNCERTAINTY:
+
+Do not select acceptance thresholds after viewing
+favorable results.
+
+Do not combine unrelated performance modifications
+when doing so prevents attribution.
+
+When changes inherently interact, explicitly test
+the combinations and record their interaction.
+
+========================================================
+10. ENGINEERING OPPOSITION PROTOCOL
+========================================================
+
+For every major architectural decision, perform
+separate adversarial review passes.
+
+PERFORMANCE REVIEWER:
+
+Find wasted network cycles, allocation, synchronization,
+startup latency and idle throughput.
+
+CONCURRENCY REVIEWER:
+
+Find races, deadlocks, stale ownership, duplicate
+execution and cancellation defects.
+
+HTTP REVIEWER:
+
+Find invalid identity assumptions, representation
+mixing, redirect mistakes and response-validation errors.
+
+STORAGE REVIEWER:
+
+Find durability gaps, partial writes, unsafe publication,
+cleanup errors and recovery corruption.
+
+ANDROID REVIEWER:
+
+Find lifecycle, process-death, permission, background
+and platform compatibility problems.
+
+QA REVIEWER:
+
+Find incorrect assumptions, untested paths,
+nondeterminism and misleading benchmark conclusions.
+
+PRIVACY REVIEWER:
+
+Find sensitive logs, stored URLs, credentials,
+unnecessary permissions and insecure redirect behavior.
+
+ORDINARY USER REVIEWER:
+
+Identify confusing behavior, unreliable controls,
+hidden delays and avoidable inconvenience.
+
+Do not require unnecessary architectural complexity
+simply to satisfy imagined future requirements.
+
+========================================================
+11. DISTINGUISH OBSERVATIONS AND INFERENCES
+========================================================
+
+Every substantial performance diagnosis must distinguish:
+
+OBSERVED:
+
+Directly measured behavior.
+
+DERIVED:
+
+Calculation from observed values.
+
+HYPOTHESIS:
+
+Plausible explanation requiring testing.
+
+CONFIRMED:
+
+Explanation established through suitable evidence.
+
+UNKNOWN:
+
+Insufficient evidence.
+
+Example:
+
+Observed:
+HTTP/1.1 was faster in two measured comparisons.
+
+Derived:
+Effective measured throughput difference.
+
+Hypothesis:
+Multiple physical connections improved aggregate
+capacity for that host.
+
+Not confirmed:
+HTTP/2 is universally slower.
+
+Do not convert a plausible explanation into a fact.
+
+========================================================
+12. ENGINEERING SUCCESS CONDITIONS
+========================================================
+
+An optimization is not successful merely because:
+
+- Its source appears sophisticated.
+- It increases worker count.
+- It increases displayed peak speed.
+- It uses native code.
+- It introduces machine learning.
+- It reduces a single microbenchmark duration.
+- It produces one favorable network result.
+
+A meaningful optimization must preserve correctness
+and demonstrate justified improvement in relevant
+verified performance or reliability metrics.
+
+Reject unnecessary complexity.
+
+Prefer measurable engineering over impressive terminology.
+
+A successful compilation without functional verification
+is an intermediate result, not completion.
+
+An optimization without a controlled baseline is an
+unverified hypothesis.
+
+An algorithm that increases displayed speed while
+worsening verified completion time is a regression.
+
+================= END FLUX PACKAGE 02 =================

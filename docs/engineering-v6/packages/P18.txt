@@ -1,0 +1,1105 @@
+================ BEGIN FLUX PACKAGE 18 ================
+
+FLUX ENGINEERING GUARDIAN
+
+AUTONOMOUS VERIFICATION AND SURGICAL DEBUGGING
+
+ENGINEERING AUTOMATION PROTOCOL V6.0
+
+========================================================
+
+01. OBJECTIVE
+
+========================================================
+
+Create a development environment in which the AI agent
+
+can independently:
+
+Inspect source.
+
+Implement small changes.
+
+Compile.
+
+Execute tests.
+
+Inspect complete errors.
+
+Identify root causes.
+
+Correct defects.
+
+Re-run failures.
+
+Detect regressions.
+
+Generate APK artifacts.
+
+Preserve engineering evidence.
+
+Continue development.
+
+The owner must not become the normal compiler,
+
+debugger, log collector or source-code editor.
+
+========================================================
+
+02. EXISTING CI FIRST
+
+========================================================
+
+Inspect:
+
+.github/workflows/build.yml
+
+Historical project root:
+
+Flux/
+
+Previously verified commands included:
+
+./gradlew :app:testDebugUnitTest
+
+./gradlew :app:assembleDebug
+
+Existing CI included:
+
+Gradle Wrapper validation.
+
+JDK 17.
+
+Android SDK setup.
+
+Unit tests.
+
+APK assembly.
+
+Signing metadata inspection.
+
+APK checksums.
+
+Source archive.
+
+Engineering report.
+
+Preserve working CI.
+
+Extend it incrementally.
+
+Do not replace a working pipeline wholesale merely
+
+to introduce these suggestions.
+
+Verify actual current paths, modules and tool versions.
+
+========================================================
+
+03. STANDARD ENGINEERING LOOP
+
+========================================================
+
+Before every independent micro-task:
+
+INSPECT:
+
+Relevant source, dependencies, tests and history.
+
+DEFINE:
+
+One clear objective and acceptance criteria.
+
+PREDICT:
+
+Likely mistakes, edge cases and regressions.
+
+VERIFY:
+
+Confirm uncertain APIs and compatibility.
+
+TEST DESIGN:
+
+Create focused tests first where practical.
+
+IMPLEMENT:
+
+Smallest complete relevant change.
+
+REVIEW:
+
+Inspect all modified files and complete relevant diff.
+
+COMPILE:
+
+Run narrowest meaningful compile operation.
+
+TEST:
+
+Run relevant deterministic and integration tests.
+
+DISCOVER DEFECTS:
+
+Inspect errors, warnings and cleanup behavior.
+
+SURGICAL CORRECTION:
+
+Correct actual identified root causes.
+
+RE-VERIFY:
+
+Repeat failed operations and related regressions.
+
+CHECKPOINT:
+
+Record actual evidence and preserve progress.
+
+CONTINUE:
+
+Proceed without requiring ordinary user approval.
+
+This cycle is mandatory.
+
+========================================================
+
+04. PROPOSED LOCAL VERIFICATION SCRIPT
+
+========================================================
+
+Suggested location:
+
+scripts/verify-flux.sh
+
+Adapt after actual repository inspection.
+
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+PROJECT="$ROOT/Flux"
+
+EVIDENCE="$ROOT/build/flux-evidence"
+
+mkdir -p "$EVIDENCE"
+
+cd "$PROJECT"
+
+test -f ./gradlew
+
+test -f ./gradle/wrapper/gradle-wrapper.jar
+
+COMMIT="$(git rev-parse HEAD)"
+
+printf '%s\n' "$COMMIT" \
+
+  > "$EVIDENCE/commit.txt"
+
+git status --short \
+
+  > "$EVIDENCE/working-tree.txt"
+
+java -version 2>&1 \
+
+  | tee "$EVIDENCE/java-version.log"
+
+bash ./gradlew --version \
+
+  | tee "$EVIDENCE/gradle-version.log"
+
+run_gradle() {
+
+    local label="$1"
+
+    shift
+
+    printf '\n=== %s ===\n' "$label"
+
+    bash ./gradlew \
+
+        "$@" \
+
+        --stacktrace \
+
+        --console=plain \
+
+        --warning-mode all \
+
+        2>&1 | tee "$EVIDENCE/$label.log"
+
+}
+
+run_gradle unit-tests :app:testDebugUnitTest
+
+run_gradle lint :app:lintDebug
+
+run_gradle debug-apk :app:assembleDebug
+
+APK="app/build/outputs/apk/debug/app-debug.apk"
+
+test -s "$APK"
+
+sha256sum "$APK" \
+
+  | tee "$EVIDENCE/apk.sha256"
+
+printf '\nVerification commands completed.\n'
+
+Important:
+
+This script is a proposed integration checkpoint gate.
+
+Do not require the entire script for every tiny change.
+
+Add :engine checks when that module exists.
+
+Adapt actual APK output paths for build variants.
+
+Keep generated evidence out of tracked source.
+
+Review logs before external publication.
+
+Never publish private source URLs, credentials or secrets.
+
+The script must fail on relevant Gradle failures.
+
+Do not use unconditional success wrappers.
+
+========================================================
+
+05. AUTOMATED TEST REPORT VALIDATOR
+
+========================================================
+
+Suggested location:
+
+scripts/check_test_reports.py
+
+Reference Python:
+
+from pathlib import Path
+
+import argparse
+
+import collections
+
+import sys
+
+import xml.etree.ElementTree as ET
+
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+
+    "directories",
+
+    nargs="+",
+
+    type=Path,
+
+)
+
+parser.add_argument(
+
+    "--minimum",
+
+    type=int,
+
+    required=True,
+
+)
+
+args = parser.parse_args()
+
+if args.minimum < 1:
+
+    raise SystemExit("Minimum must be positive")
+
+reports = set()
+
+for directory in args.directories:
+
+    if not directory.is_dir():
+
+        raise SystemExit(
+
+            f"Missing test directory: {directory}"
+
+        )
+
+    reports.update(
+
+        path.resolve()
+
+        for path in directory.rglob("TEST-*.xml")
+
+    )
+
+if not reports:
+
+    raise SystemExit("No test reports found")
+
+total = 0
+
+failed = 0
+
+errors = 0
+
+skipped = 0
+
+classes = collections.Counter()
+
+for report in sorted(reports):
+
+    try:
+
+        root = ET.parse(report).getroot()
+
+    except ET.ParseError as exc:
+
+        raise SystemExit(
+
+            f"Malformed XML: {report}: {exc}"
+
+        ) from exc
+
+    cases = list(root.iter("testcase"))
+
+    for case in cases:
+
+        total += 1
+
+        class_name = case.get(
+
+            "classname",
+
+            "UNKNOWN"
+
+        )
+
+        classes[class_name] += 1
+
+        if case.find("failure") is not None:
+
+            failed += 1
+
+        if case.find("error") is not None:
+
+            errors += 1
+
+        if case.find("skipped") is not None:
+
+            skipped += 1
+
+print(f"Reports: {len(reports)}")
+
+print(f"Tests: {total}")
+
+print(f"Failures: {failed}")
+
+print(f"Errors: {errors}")
+
+print(f"Skipped: {skipped}")
+
+for name, count in sorted(classes.items()):
+
+    print(f"{name}: {count}")
+
+if total < args.minimum:
+
+    print(
+
+        "ERROR: Unexpected test-count regression",
+
+        file=sys.stderr,
+
+    )
+
+    sys.exit(1)
+
+if failed or errors or skipped:
+
+    print(
+
+        "ERROR: Test verification failed",
+
+        file=sys.stderr,
+
+    )
+
+    sys.exit(1)
+
+print("PASS: Test report gate")
+
+Example invocation after verifying actual inventory:
+
+python3 scripts/check_test_reports.py \
+
+    Flux/app/build/test-results/testDebugUnitTest \
+
+    --minimum 73
+
+Do not assume 73 without repository confirmation.
+
+Preserve existing actual tests and class inventory.
+
+Raise the verified test floor as meaningful coverage
+
+is permanently added.
+
+A test count alone is insufficient.
+
+Prevent obsolete XML from making verification misleading.
+
+Validate appropriate current-run report directories.
+
+Add an expected-test inventory or equivalent regression
+
+mechanism where practical.
+
+Test this validator itself using:
+
+Valid reports.
+
+Missing reports.
+
+Malformed XML.
+
+Failed tests.
+
+Skipped tests.
+
+Unexpected test-count reduction.
+
+Multiple module reports.
+
+========================================================
+
+06. BUILD ARTIFACT INSPECTION SCRIPT
+
+========================================================
+
+Suggested location:
+
+scripts/inspect-apk.sh
+
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+APK="${1:?APK path required}"
+
+test -s "$APK"
+
+SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+
+test -n "$SDK"
+
+BUILD_TOOLS_VERSION="${BUILD_TOOLS_VERSION:?Set verified build-tools version}"
+
+TOOLS="$SDK/build-tools/$BUILD_TOOLS_VERSION"
+
+test -x "$TOOLS/apksigner"
+
+test -x "$TOOLS/aapt"
+
+printf '\n=== APK FILE ===\n'
+
+stat -c '%n %s bytes' "$APK"
+
+printf '\n=== SHA-256 ===\n'
+
+sha256sum "$APK"
+
+printf '\n=== SIGNATURE ===\n'
+
+"$TOOLS/apksigner" verify \
+
+    --verbose \
+
+    --print-certs \
+
+    "$APK"
+
+printf '\n=== PACKAGE METADATA ===\n'
+
+"$TOOLS/aapt" dump badging "$APK"
+
+printf '\n=== APK INSPECTION COMPLETED ===\n'
+
+For Linux-based Android CI.
+
+Adapt to actual runner environment.
+
+Validate expected:
+
+Application ID.
+
+Version code.
+
+Version name.
+
+Minimum SDK.
+
+Target SDK.
+
+Signing certificate fingerprint.
+
+Debuggable status.
+
+Expected variant identity.
+
+A successfully signed APK is not automatically compatible
+
+with the previously installed application.
+
+Verify actual signing identity.
+
+========================================================
+
+07. CI WORKFLOW STRATEGY
+
+========================================================
+
+Preserve existing working workflow.
+
+Add or refine:
+
+Fast pull request verification.
+
+Targeted development branch verification.
+
+Full integration checkpoint verification.
+
+Lint.
+
+Instrumented Android tests where available.
+
+Optimized benchmark build.
+
+APK metadata validation.
+
+Artifact checksum.
+
+Failure report preservation.
+
+Controlled laboratory experiments.
+
+Use appropriate GitHub Actions permissions.
+
+Default to read-only repository permissions where
+
+writes are unnecessary.
+
+Do not expose production signing secrets to untrusted
+
+pull requests or arbitrary workflow changes.
+
+Avoid executing repository code with privileged
+
+credentials unnecessarily.
+
+Verify supported GitHub Actions versions and official
+
+migration guidance before changing workflow dependencies.
+
+========================================================
+
+08. REGRESSION GATES
+
+========================================================
+
+The following conditions must block release:
+
+Unexpected compiler error.
+
+Failed correctness test.
+
+Skipped required regression test.
+
+Broken checksum comparison.
+
+Missing file coverage.
+
+Overlapping writes.
+
+Stale worker publication.
+
+Database coverage ahead of durable storage.
+
+Publication of partial files.
+
+Retry storm.
+
+Unbounded memory growth.
+
+Missing required APK artifact.
+
+Invalid signature.
+
+Unexpected application identity.
+
+Known update incompatibility.
+
+Serious privacy exposure.
+
+Do not bypass gates to obtain a green checkmark.
+
+========================================================
+
+09. AI GENERATED CODE RISK REVIEW
+
+========================================================
+
+Before integrating generated code check:
+
+Actual repository package names.
+
+Actual class signatures.
+
+Existing imports.
+
+Kotlin version features.
+
+Gradle plugin compatibility.
+
+Android API availability.
+
+Nullable platform types.
+
+Android permission requirements.
+
+Coroutine cancellation semantics.
+
+Exception propagation.
+
+File descriptor lifetime.
+
+Long arithmetic.
+
+Floating-point edge cases.
+
+Integer overflow.
+
+Time source consistency.
+
+Thread ownership.
+
+Resource ownership.
+
+Database transaction boundaries.
+
+Activity lifecycle.
+
+Existing test assumptions.
+
+Generated code must be treated as an engineering
+
+proposal until validated.
+
+Do not paste Kotlin reference examples wholesale into
+
+production without adapting them.
+
+========================================================
+
+10. SURGICAL DEBUGGING PROCEDURE
+
+========================================================
+
+For every failure:
+
+Capture complete relevant error output.
+
+Determine earliest meaningful failure.
+
+Distinguish source errors from secondary diagnostics.
+
+Reproduce the failure using the narrowest useful command.
+
+Identify responsible component.
+
+Determine expected behavior.
+
+Compare against last known good source.
+
+Write a regression test when practical.
+
+Apply minimal correction.
+
+Re-run the failed operation.
+
+Run affected regression group.
+
+Inspect complete relevant diff.
+
+Record root cause and outcome.
+
+Do not:
+
+Randomly change dependency versions.
+
+Remove valid working features.
+
+Disable tests.
+
+Hide exceptions.
+
+Delete safeguards.
+
+Rewrite unrelated components.
+
+Suppress warnings without investigation.
+
+Claim success after editing without re-verification.
+
+After three materially similar failures:
+
+Stop speculative modification.
+
+Isolate a minimal reproduction.
+
+Compare against known-good commit.
+
+Inspect official documentation.
+
+Reassess the original assumption.
+
+========================================================
+
+11. BUILD FAILURE TRIAGE
+
+========================================================
+
+Classify failures:
+
+SOURCE:
+
+Kotlin syntax.
+
+Unresolved references.
+
+Type mismatch.
+
+Incorrect imports.
+
+BUILD:
+
+Gradle configuration.
+
+Plugin compatibility.
+
+Dependency resolution.
+
+Manifest merging.
+
+TEST:
+
+Incorrect behavior.
+
+Incorrect test expectation.
+
+Concurrency race.
+
+Nondeterministic timing.
+
+ENVIRONMENT:
+
+Missing SDK.
+
+Missing JDK.
+
+Unavailable service.
+
+Runner limitations.
+
+Dependency repository outage.
+
+SIGNING:
+
+Certificate mismatch.
+
+Missing protected credential.
+
+Invalid configuration.
+
+Do not repeatedly modify source code to solve an
+
+environment-only failure.
+
+Do not request owner intervention for routine source
+
+or test failures.
+
+========================================================
+
+12. AUTOMATED PROPERTY TESTING
+
+========================================================
+
+Use deterministic seeded randomized tests for:
+
+Range allocation.
+
+Lease ownership.
+
+Partial writes.
+
+Recovery intervals.
+
+Concurrent cancellation.
+
+State transitions.
+
+Adaptive measurements.
+
+Retry budgets.
+
+Tail redistribution.
+
+Suggested routine test budget:
+
+Hundreds to thousands of deterministic operations.
+
+Suggested broader laboratory budget:
+
+Thousands to tens of thousands of operations where
+
+execution time permits.
+
+Record seed and failure trace.
+
+Provide minimal failing sequence.
+
+Do not rely on random wall-clock sleeps for race testing.
+
+Use:
+
+Injected clocks.
+
+Barriers.
+
+Latches.
+
+Controlled executors.
+
+Test dispatchers where supported.
+
+Explicit state observation.
+
+Verify tests do not accidentally pass without exercising
+
+the intended behavior.
+
+========================================================
+
+13. CONCURRENCY TEST ORACLES
+
+========================================================
+
+After every relevant operation assert:
+
+A worker owns at most its permitted work.
+
+An interval has at most one active write owner.
+
+Outstanding writes remain reserved.
+
+Committed coverage contains no duplicate useful bytes.
+
+Durable coverage is compatible with committed coverage.
+
+Completed coverage matches the expected resource.
+
+No stale generation can authorize new writes.
+
+No active worker remains after successful shutdown.
+
+No task is both terminal and actively executing.
+
+No more than one controller owns the transfer.
+
+========================================================
+
+14. PERFORMANCE REGRESSION DETECTION
+
+========================================================
+
+Maintain separate correctness and performance gates.
+
+Correctness failures:
+
+Immediate rejection.
+
+Performance degradation:
+
+Investigate against repeated comparable baseline.
+
+Do not fail ordinary CI solely because a shared runner
+
+had variable execution speed.
+
+Use deterministic policy-result regression thresholds
+
+where appropriate.
+
+Use repeated real benchmarks for actual performance.
+
+Record benchmark environment and source revision.
+
+Separate:
+
+Synthetic simulation.
+
+Local JVM integration.
+
+Android emulator.
+
+Physical device.
+
+External network.
+
+Never compare these as though equivalent.
+
+========================================================
+
+15. PERSISTENT DEVELOPMENT MEMORY
+
+========================================================
+
+Maintain:
+
+AGENTS.md
+
+README.md
+
+docs/REQUIREMENTS.md
+
+docs/ARCHITECTURE.md
+
+docs/TASKS.md
+
+docs/PROGRESS.md
+
+docs/DECISIONS.md
+
+docs/KNOWN_ISSUES.md
+
+docs/TEST_RESULTS.md
+
+docs/BENCHMARKS.md
+
+docs/BUILD_INSTRUCTIONS.md
+
+docs/CHANGELOG.md
+
+Additional proposed:
+
+docs/engineering-v6/INDEX.md
+
+docs/engineering-v6/EXPERIMENTS.md
+
+docs/engineering-v6/RECOVERY.md
+
+docs/engineering-v6/VERIFICATION.md
+
+Do not overwrite existing historical evidence.
+
+Each completed engineering task should record:
+
+Task ID.
+
+Objective.
+
+Source commit.
+
+Implementation status.
+
+Tests executed.
+
+Actual result.
+
+Known limitations.
+
+Next dependency.
+
+Keep memory concise enough for subsequent AI sessions
+
+to consume efficiently.
+
+Do not spend the entire development session generating
+
+documentation instead of software.
+
+========================================================
+
+16. CONTINUATION RECORD
+
+========================================================
+
+At meaningful checkpoints preserve:
+
+CURRENT BRANCH:
+
+CURRENT COMMIT:
+
+LAST GREEN COMMIT:
+
+CURRENT APK:
+
+CURRENT SIGNING IDENTITY:
+
+CURRENT VERIFIED TEST COUNT:
+
+CURRENT CHECKPOINT:
+
+LAST COMPLETED MICRO-TASK:
+
+NEXT MICRO-TASK:
+
+OPEN RELEASE BLOCKERS:
+
+UNVERIFIED FEATURES:
+
+KNOWN PERFORMANCE LIMITATIONS:
+
+REQUIRED OWNER ACTIONS:
+
+This record must allow another engineering agent to
+
+continue without reconstructing every previous chat.
+
+========================================================
+
+17. OWNER INTERACTION POLICY
+
+========================================================
+
+The owner should normally receive:
+
+Meaningful milestone APKs.
+
+Actual verification summaries.
+
+Critical architecture decisions.
+
+Necessary physical-device testing instructions.
+
+Genuine authorization blockers.
+
+Do not repeatedly request:
+
+Permission to inspect ordinary source.
+
+Permission to fix a compiler error.
+
+Permission to run ordinary unit tests.
+
+Permission to continue an already approved roadmap.
+
+Manual copying of every source correction.
+
+Proceed autonomously within actual permissions.
+
+================= END FLUX PACKAGE 18 =================

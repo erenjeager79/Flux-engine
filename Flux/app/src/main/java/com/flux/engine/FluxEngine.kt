@@ -64,7 +64,21 @@ object FluxSplitter {
 data class FluxResult(
     val bytes: Long,
     val workers: Int,
-    val mode: String
+    val mode: String,
+    // F1.2 (P09 SS04): dominant productive workers by attributed
+    // byte share, and that share (0.0..1.0). Learning credits
+    // these, never the requested/target/peak counts above.
+    val dominantWorkers: Int = 1,
+    val dominantShare: Double = 1.0,
+    // F1.3: protocol actually negotiated on the wire for this
+    // transfer (OkHttp Protocol name), "" when unattributable.
+    val negotiatedProtocol: String = "",
+    // F2.4 (P03, N-15): startup critical-path trace, elapsed ms
+    // from download initiation. -1 = milestone not reached
+    // (single-stream transfers never go parallel).
+    val startupProbeMs: Long = -1L,
+    val startupFirstWorkerMs: Long = -1L,
+    val startupEightWorkersMs: Long = -1L
 )
 
 private data class ChunkTask(
@@ -82,14 +96,89 @@ private class RangeRejected(message: String) :
 private class StorageWriteException(message: String) :
     IOException(message)
 
+/**
+ * F4.11 owner-device feedback: cooperative pause signal.
+ * Deliberately NOT an IOException: the worker retry path
+ * must never classify a pause as a transfer failure.
+ * Lease progress already committed to the scheduler is
+ * retained, so resume re-requests only the remainder.
+ */
+private class PausedSignal : Exception("Paused")
+
+/**
+ * F4.11 durable resume identity + coverage, persisted by
+ * the UI layer across process death (see
+ * FluxTransferSessionStore). [etag] must be the strong
+ * validator captured from the original response; coverage
+ * must lie within [0, totalBytes]. Both are revalidated
+ * against the server before any staged byte is trusted.
+ */
+data class ResumeState(
+    val coverage: List<FluxCoverageInterval>,
+    val etag: String?,
+    val totalBytes: Long,
+
+    // Round 10: companion validator for servers that send
+    // no strong ETag (common for 20-50 GB files). Resume
+    // identity then rests on exact weak-ETag match and/or
+    // Last-Modified match + total size + honored range,
+    // and is restricted to a sequential prefix (single
+    // stream). Parallel resume still requires strong ETag.
+    val lastModified: String? = null
+)
+
+/**
+ * Resume identity/range validation failed (validator or
+ * size changed, range not honored). The caller discards
+ * staged bytes and restarts the download fresh — staged
+ * bytes are never silently reinterpreted.
+ */
+class ResumeMismatchException(message: String) :
+    IOException(message)
+
 class FluxEngine(
     private val client: OkHttpClient,
-    private val learnedWorkers: Int = 4
+    private val learnedWorkers: Int = 4,
+    // F3.2 (P03): experimental header-gated parallel activation.
+    // OFF by default: sequential probe-then-parallel behavior is
+    // unchanged unless a caller explicitly opts in.
+    private val headerGatedActivation: Boolean = false,
+    // F3.3 (P04): Adaptive V2 multiphase controller. OFF by
+    // default: legacy scheduler trial logic is unchanged
+    // unless a caller explicitly opts in.
+    private val adaptiveV2: Boolean = false,
+    // F3.4 (P05): Range V2 duration-targeted allocation. OFF
+    // by default: legacy chunk sizing is unchanged unless a
+    // caller explicitly opts in.
+    private val rangeV2: Boolean = false,
+    // F3.5 (P06): predictive tail planning, single helper.
+    // OFF by default: legacy midpoint split is unchanged
+    // unless a caller explicitly opts in (active mode).
+    private val tailPlanV2: Boolean = false,
+    // F3.6 (P08): storage-pressure gate on write latency.
+    // OFF by default: positional-write timing is sampled but
+    // never throttles assignments unless opted in.
+    private val storageGate: Boolean = false
 ) {
 
     val controller = FluxController()
 
     val metrics = FluxMetrics()
+
+    /** F3.8 (P16 SS13): redacted textual diagnostics snapshot. */
+    fun diagnosticsText(): String =
+        FluxDiagnostics.render(
+            FluxDiagnostics.snapshot(
+                metrics,
+                scheduler,
+                workerHistogram.dominant()
+            )
+        )
+
+    // F1.2: per-transfer productive-concurrency histogram.
+    // Engine instances are single-use (startedOnce), so this is
+    // naturally scoped to one transfer.
+    private val workerHistogram = FluxWorkerHistogram()
 
     private val watchdog = FluxWatchdog(metrics)
 
@@ -150,6 +239,12 @@ class FluxEngine(
     var mode = "Connecting"
         private set
 
+    // F1.3: actual negotiated protocol name (e.g. "HTTP_2")
+    // captured from processed responses; "" until one is seen.
+    @Volatile
+    var negotiatedProtocol: String = ""
+        private set
+
     @Volatile
     var workerLimit = 1
         private set
@@ -167,11 +262,115 @@ class FluxEngine(
 
     fun isCancelled(): Boolean = cancelled.get()
 
+    // F4.11: cooperative transport-level pause/resume for
+    // the live generation. Parallel workers abort the
+    // in-flight lease transfer (PausedSignal) and park in
+    // awaitResume(); scheduler lease bounds already reflect
+    // committed bytes, so resume re-requests only the
+    // remainder. Single-stream copies park in place with
+    // the stage channel open. Process-death durability
+    // remains the Room protocol layer (F4.x), unchanged.
+    private val pauseGate = Object()
+
+    @Volatile
+    private var pauseRequested = false
+
+    // F4.11: scheduler start offset (probe prefix length)
+    // for coverage snapshots; -1 until parallel() runs.
+    @Volatile
+    private var parallelStart = -1L
+
+    fun pause() {
+        synchronized(pauseGate) {
+            pauseRequested = true
+        }
+    }
+
+    fun resume() {
+        synchronized(pauseGate) {
+            pauseRequested = false
+            pauseGate.notifyAll()
+        }
+    }
+
+    fun isPaused(): Boolean = pauseRequested
+
+    private fun awaitResume() {
+        synchronized(pauseGate) {
+            while (pauseRequested && !cancelled.get()) {
+                try {
+                    pauseGate.wait(200L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+        checkRunning()
+    }
+
+    private fun throwIfPaused() {
+        if (pauseRequested) {
+            throw PausedSignal()
+        }
+    }
+
+    /**
+     * F4.11: durable coverage snapshot for session
+     * persistence. Conservative: never claims bytes that
+     * are merely reserved (see FluxScheduler
+     * .coverageSnapshot). Parallel coverage comes from the
+     * scheduler plus the completed probe prefix; before
+     * parallel starts (or in single-stream mode) coverage
+     * is the sequential downloaded prefix.
+     */
+    fun snapshotCoverage(): List<FluxCoverageInterval> {
+
+        val schedule = scheduler
+
+        if (schedule != null && parallelStart >= 0L) {
+
+            val parts = schedule.coverageSnapshot()
+                .toMutableList()
+
+            // Non-gated: the probe prefix was fully copied
+            // before parallel work started. Gated mode keeps
+            // the prefix in flight concurrently, so it is
+            // conservatively re-downloaded on resume.
+            if (!headerGatedActivation && parallelStart > 0L) {
+
+                parts.add(
+                    0,
+                    FluxCoverageInterval(0L, parallelStart)
+                )
+            }
+
+            return FluxCoverage.normalize(parts)
+        }
+
+        val done = downloaded.get()
+
+        return if (done > 0L) {
+
+            listOf(FluxCoverageInterval(0L, done))
+
+        } else {
+
+            emptyList()
+        }
+    }
+
     fun cancel() {
 
         if (!controller.cancel()) return
 
         cancelled.set(true)
+
+        // Wake parked workers so cancellation is prompt
+        // even while paused (F4.11 pause support).
+        synchronized(pauseGate) {
+            pauseGate.notifyAll()
+        }
 
         scheduler?.stop()
 
@@ -221,11 +420,22 @@ class FluxEngine(
 
         metrics.observeWorkers(active)
 
+        workerHistogram.onSample(
+            active,
+            metrics.elapsed(),
+            downloaded.get()
+        )
+
         val rangeRequest =
             request.header("Range") != null
 
         val parallelRequest =
             request.header("If-Range") != null
+
+        // F2.4: 8th concurrently-active parallel worker.
+        if (parallelRequest && active >= 8) {
+            metrics.markEighthActive()
+        }
 
         if (rangeRequest) {
             metrics.rangeRequests.incrementAndGet()
@@ -249,7 +459,13 @@ class FluxEngine(
                 workerCall.remove()
             }
 
-            activeWorkers.decrementAndGet()
+            val stopped = activeWorkers.decrementAndGet()
+
+            workerHistogram.onSample(
+                stopped,
+                metrics.elapsed(),
+                downloaded.get()
+            )
 
             synchronized(lock) {
                 calls.remove(call)
@@ -259,17 +475,11 @@ class FluxEngine(
 
     private fun httpError(response: Response): Nothing {
 
-        if (
-            response.code in setOf(
-                408, 429, 500, 502, 503, 504
-            )
-        ) {
-            throw FluxHttpException(
-                response.code,
-                response.header("Retry-After")
-            )
-        }
-
+        // F1.7: every HTTP status is the same typed exception;
+        // retryable() alone decides by status. (Splitting
+        // non-retryable statuses into plain IOException made
+        // retryable() blind-retry them: it returns true for
+        // otherwise-unclassified IOExceptions.)
         val host = response.request.url.host
 
         val reason = when (response.code) {
@@ -298,7 +508,9 @@ class FluxEngine(
             ""
         }
 
-        throw IOException(
+        throw FluxHttpException(
+            response.code,
+            retry,
             "HTTP ${response.code}: $reason | $host$suffix"
         )
     }
@@ -362,9 +574,28 @@ class FluxEngine(
         offset: Long
     ) {
 
+        // F3.1 (P08 SS05): reject invalid parameters and any
+        // offset/length overflow before touching storage.
+        if (offset < 0L || count < 0) {
+            throw StorageWriteException(
+                "Invalid write parameters"
+            )
+        }
+
+        if (offset > Long.MAX_VALUE - count) {
+            throw StorageWriteException(
+                "Write offset overflow"
+            )
+        }
+
         val data = ByteBuffer.wrap(buffer, 0, count)
 
         var position = offset
+
+        // Zero-progress writes are tolerated briefly (some
+        // channels return 0 transiently), then fail closed:
+        // spinning forever on a stuck channel is not progress.
+        var zeroWrites = 0
 
         while (data.hasRemaining()) {
 
@@ -376,9 +607,26 @@ class FluxEngine(
                 throw StorageWriteException(e.message ?: "Storage write failed")
             }
 
-            if (written <= 0) {
-                throw StorageWriteException("Storage write failed")
+            if (written < 0) {
+                throw StorageWriteException(
+                    "Invalid positional write result"
+                )
             }
+
+            if (written == 0) {
+
+                zeroWrites++
+
+                if (zeroWrites >= 3) {
+                    throw StorageWriteException(
+                        "Storage made no write progress"
+                    )
+                }
+
+                continue
+            }
+
+            zeroWrites = 0
 
             position += written
         }
@@ -416,6 +664,13 @@ class FluxEngine(
             while (true) {
 
                 checkRunning()
+
+                // F4.11: single-stream pause parks in place;
+                // the stage channel and stream position are
+                // preserved exactly across resume.
+                if (pauseRequested) {
+                    awaitResume()
+                }
 
                 val count = source.read(buffer)
 
@@ -476,6 +731,8 @@ class FluxEngine(
 
         validateType(response)
 
+        negotiatedProtocol = response.protocol.name
+
         val length = response.body
             ?.contentLength()
             ?: error("Missing response body")
@@ -496,7 +753,39 @@ class FluxEngine(
 
         checkRunning()
 
-        return FluxResult(bytes, 1, reason)
+        val dominant = dominantWorkers()
+
+        return FluxResult(
+            bytes,
+            1,
+            reason,
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol
+        )
+    }
+
+    /**
+     * F1.2: flushes the histogram and resolves attribution.
+     * No samples at all means the transfer ran outside the
+     * parallel machinery (single-stream by construction):
+     * dominant 1 at full share. Samples with zero attributed
+     * bytes (e.g. zero-byte resource) report absent dominance.
+     */
+    private fun dominantWorkers(): Pair<Int, Double> {
+
+        workerHistogram.finish(
+            metrics.elapsed(),
+            downloaded.get()
+        )
+
+        workerHistogram.dominant()?.let { return it }
+
+        return if (workerHistogram.sampled) {
+            1 to 0.0
+        } else {
+            1 to 1.0
+        }
     }
 
     private fun single(
@@ -525,6 +814,10 @@ class FluxEngine(
 
         checkRunning()
 
+        // F4.11: abort before opening a request while
+        // paused; the lease is re-transferred on resume.
+        throwIfPaused()
+
         val bounds = schedule.bounds(lease)
 
         val start = bounds.first
@@ -552,10 +845,13 @@ class FluxEngine(
                 206 -> Unit
 
                 else ->
-                    throw FluxHttpException(
-                        response.code,
-                        response.header("Retry-After")
-                    )
+                    // F1.7: route through the central classifier.
+                    // Retryable statuses become FluxHttpException
+                    // (with Retry-After); 401/403/404/... become
+                    // typed non-retryable reasons instead of a
+                    // bare FluxHttpException saved only by the
+                    // retryable() recheck.
+                    httpError(response)
             }
 
             validateType(response)
@@ -609,6 +905,11 @@ class FluxEngine(
 
                     checkRunning()
 
+                    // F4.11: committed bytes already advanced
+                    // the lease bounds; aborting here keeps
+                    // the remainder for resume re-request.
+                    throwIfPaused()
+
                     val current = schedule.bounds(lease)
 
                     val remaining =
@@ -648,7 +949,24 @@ class FluxEngine(
 
                     val amount = reservation.second
 
+                    // F3.5 (P06 SS10): bytes read beyond the
+                    // (possibly shortened) ownership boundary
+                    // are discarded payload, never useful bytes.
+                    if (count > amount) {
+
+                        metrics.discardedPayloadBytes
+                            .addAndGet(
+                                (count - amount).toLong()
+                            )
+                    }
+
                     if (amount <= 0) break
+
+                    // F3.6 (P08 SS07): time the positional
+                    // write; the scheduler turns sustained
+                    // latency into an assignment throttle.
+                    // No-op cost when the gate is off.
+                    val writeStartNs = System.nanoTime()
 
                     try {
 
@@ -662,6 +980,11 @@ class FluxEngine(
                     } catch (e: IOException) {
                         throw FluxStorageException(e)
                     }
+
+                    schedule.storageWriteSample(
+                        System.nanoTime() - writeStartNs,
+                        amount
+                    )
 
                     val successful =
                         downloaded.addAndGet(
@@ -678,6 +1001,9 @@ class FluxEngine(
                         amount,
                         successful
                     )
+
+                    // F2.4: first parallel bytes committed.
+                    metrics.markFirstProductive()
 
                     workerLimit = schedule.workerTarget()
 
@@ -721,7 +1047,17 @@ class FluxEngine(
         channel: FileChannel,
         initialWorkers: Int,
         maxWorkers: Int,
-        adaptive: Boolean
+        adaptive: Boolean,
+        // F3.2: true when the prefix stream is still transferring
+        // concurrently (header-gated). The final coverage check
+        // below must then be skipped: downloaded lags size until
+        // the prefix completes. download() re-checks coverage
+        // after joining both phases, so safety is unchanged.
+        gatedPrefixPending: Boolean = false,
+        // F4.11 durable resume: seed the scheduler with
+        // exactly the missing intervals of a previous
+        // generation. Null (default) = fresh start.
+        seedGaps: List<FluxCoverageInterval>? = null
     ): Int {
 
         val schedule = FluxScheduler(
@@ -729,10 +1065,20 @@ class FluxEngine(
             size,
             initialWorkers,
             maxWorkers,
-            adaptive
+            adaptive,
+            adaptiveV2 = adaptiveV2,
+            rangeV2 = rangeV2,
+            tailPlanMode = if (tailPlanV2) 2 else 0,
+            storageGate = storageGate
         )
 
         scheduler = schedule
+
+        parallelStart = firstLength
+
+        if (seedGaps != null) {
+            schedule.seedPendingGaps(seedGaps)
+        }
 
         if (isCancelled()) {
             schedule.stop()
@@ -756,7 +1102,9 @@ class FluxEngine(
 
         monitor.scheduleWithFixedDelay(
             {
-                if (!isCancelled()) {
+                // F4.11: a user pause is not a stall; the
+                // watchdog stays silent while paused.
+                if (!isCancelled() && !pauseRequested) {
 
                     watchdog.inspect(
                         downloaded.get(),
@@ -783,11 +1131,25 @@ class FluxEngine(
 
                             checkRunning()
 
+                            // F4.11: park idle workers before
+                            // claiming new leases while paused.
+                            if (pauseRequested) {
+                                awaitResume()
+                            }
+
                             if (failure.get() != null) break
 
                             val lease =
                                 schedule.acquire(worker)
                                     ?: break
+
+                            // Round 12: network-loss parks
+                            // for THIS lease; attempts (the
+                            // bounded retry budget) are not
+                            // consumed while the radio/DNS
+                            // is down.
+                            var networkWaits = 0
+                            var networkWaitMs = 0L
 
                             while (true) {
 
@@ -811,12 +1173,73 @@ class FluxEngine(
 
                                     break
 
+                                } catch (e: PausedSignal) {
+
+                                    // F4.11: park until resume
+                                    // (or cancellation, which
+                                    // awaitResume rethrows as
+                                    // CancellationException).
+                                    // The inner loop then
+                                    // re-transfers the same
+                                    // lease; bounds reflect
+                                    // only uncommitted bytes.
+                                    awaitResume()
+
                                 } catch (e: IOException) {
 
                                     checkRunning()
 
                                     if (failure.get() != null) {
                                         return@Callable Unit
+                                    }
+
+                                    if (
+                                        FluxNetworkLoss
+                                            .isNetworkLoss(e) &&
+                                        !FluxNetworkLoss
+                                            .parkBudgetExceeded(
+                                                networkWaitMs
+                                            )
+                                    ) {
+
+                                        // Round 12 (owner
+                                        // airplane-mode
+                                        // report): radio off
+                                        // / DNS down / route
+                                        // lost must PARK,
+                                        // not burn the
+                                        // 3-attempt retry
+                                        // budget and die.
+                                        // Backoff escalates
+                                        // to a 30 s cap;
+                                        // pause/cancel still
+                                        // break out via
+                                        // awaitResume and
+                                        // waitRetry's
+                                        // checkRunning. The
+                                        // same lease is then
+                                        // re-transferred
+                                        // (positional writes
+                                        // make this safe).
+                                        mode =
+                                            "Waiting for network..."
+
+                                        awaitResume()
+
+                                        val parkMs =
+                                            FluxNetworkLoss
+                                                .backoffMs(
+                                                    networkWaits
+                                                )
+
+                                        waitRetry(parkMs)
+
+                                        networkWaits++
+                                        networkWaitMs += parkMs
+
+                                        awaitResume()
+
+                                        continue
                                     }
 
                                     if (
@@ -895,7 +1318,7 @@ class FluxEngine(
 
             failure.get()?.let { throw it }
 
-            if (downloaded.get() != size) {
+            if (!gatedPrefixPending && downloaded.get() != size) {
                 throw IOException(
                     "Incomplete range coverage"
                 )
@@ -917,7 +1340,12 @@ class FluxEngine(
 
             schedule.stop()
 
-            stopGroup()
+            // F3.2: in gated mode the prefix stream is still
+            // transferring on the calling thread when workers
+            // finish; stopGroup() would cancel its call.
+            if (!gatedPrefixPending) {
+                stopGroup()
+            }
 
             pool.shutdown()
 
@@ -978,6 +1406,8 @@ class FluxEngine(
     ): T {
 
         var attempt = 0
+        var networkWaits = 0
+        var networkWaitMs = 0L
 
         while (true) {
 
@@ -985,31 +1415,516 @@ class FluxEngine(
 
             try {
                 return operation()
-            } catch (e: FluxHttpException) {
+            } catch (e: IOException) {
 
-                if (!retryable(e) || attempt >= 3) {
+                if (FluxNetworkLoss.isNetworkLoss(e) &&
+                    !FluxNetworkLoss.parkBudgetExceeded(
+                        networkWaitMs
+                    )
+                ) {
+
+                    // Round 12: opening/probing while the
+                    // radio or DNS is down parks with
+                    // backoff instead of failing the whole
+                    // transfer (attempts not consumed).
+                    mode = "Waiting for network..."
+
+                    awaitResume()
+
+                    val parkMs = FluxNetworkLoss.backoffMs(
+                        networkWaits
+                    )
+
+                    waitRetry(parkMs)
+
+                    networkWaits++
+                    networkWaitMs += parkMs
+
+                    awaitResume()
+
+                } else if (e is FluxHttpException &&
+                    retryable(e) && attempt < 3
+                ) {
+
+                    val delay = FluxRetry.delay(
+                        e.retryAfter,
+                        attempt
+                    )
+
+                    retries.incrementAndGet()
+
+                    mode = "Server retry: ${attempt + 1}"
+
+                    attempt++
+
+                    waitRetry(delay)
+
+                } else {
+
                     throw e
                 }
+            }
+        }
+    }
 
-                val delay = FluxRetry.delay(
-                    e.retryAfter,
-                    attempt
+    /**
+     * F4.11: complement of normalized coverage within
+     * [0, total). Input must be sorted/merged (normalize
+     * first) and clamped to total by the caller.
+     */
+    private fun gapsOf(
+        covered: List<FluxCoverageInterval>,
+        total: Long
+    ): List<FluxCoverageInterval> {
+
+        val gaps = mutableListOf<FluxCoverageInterval>()
+        var current = 0L
+
+        for (interval in covered) {
+
+            if (interval.start > current) {
+
+                gaps.add(
+                    FluxCoverageInterval(current, interval.start)
+                )
+            }
+
+            current = maxOf(current, interval.endExclusive)
+
+            if (current >= total) break
+        }
+
+        if (current < total) {
+
+            gaps.add(FluxCoverageInterval(current, total))
+        }
+
+        return gaps
+    }
+
+    /**
+     * F4.11 durable resume (parallel + single-stream):
+     * revalidate identity (strong ETag + total size) with a
+     * probe, then transfer ONLY the missing intervals onto
+     * the existing stage channel. Any drift raises
+     * [ResumeMismatchException]; staged bytes are never
+     * silently reinterpreted as another resource.
+     */
+    private fun resumeDownload(
+        baseRequest: Request,
+        requestedWorkers: Int,
+        open: (Response, Long) -> FileChannel,
+        resume: ResumeState
+    ): FluxResult {
+
+        val weakEtag = resume.etag
+        val strongEtag = weakEtag?.takeIf {
+            STRONG_ETAG.matches(it)
+        }
+        val lastModified = resume.lastModified
+
+        if (strongEtag == null &&
+            weakEtag == null &&
+            lastModified == null
+        ) {
+
+            throw ResumeMismatchException(
+                "No persisted validator"
+            )
+        }
+
+        val covered = try {
+
+            FluxCoverage.normalize(resume.coverage)
+
+        } catch (e: Exception) {
+
+            throw ResumeMismatchException(
+                "Invalid persisted coverage"
+            )
+        }
+
+        for (interval in covered) {
+
+            if (interval.endExclusive > resume.totalBytes) {
+
+                throw ResumeMismatchException(
+                    "Persisted coverage exceeds size"
+                )
+            }
+        }
+
+        if (strongEtag == null) {
+
+            // Round 10: without a strong validator only a
+            // sequential prefix may continue (single-stream
+            // semantics). Gaps would require parallel range
+            // assembly whose identity cannot be proven.
+            val isPrefix = covered.isEmpty() ||
+                (covered.size == 1 &&
+                    covered[0].start == 0L)
+
+            if (!isPrefix) {
+
+                throw ResumeMismatchException(
+                    "Validator-free resume requires " +
+                    "sequential prefix"
+                )
+            }
+        }
+
+        mode = "Checking server capabilities"
+
+        val probe = baseRequest.newBuilder()
+            .header("Range", "bytes=0-${PROBE - 1}")
+            .build()
+
+        var size = -1L
+        var resolved = baseRequest
+        var channel: FileChannel? = null
+
+        withHttpRetry {
+
+            execute<FluxResult?>(probe) { response ->
+
+                if (response.code == 200) {
+
+                    throw ResumeMismatchException(
+                        "Server ignored resume range"
+                    )
+                }
+
+                if (response.code != 206) {
+                    httpError(response)
+                }
+
+                validateType(response)
+
+                negotiatedProtocol = response.protocol.name
+
+                val range = parseRange(response)
+                    ?: throw ResumeMismatchException(
+                        "Invalid resume probe"
+                    )
+
+                size = range.third
+
+                val responseEtag =
+                    response.header("ETag")
+
+                if (strongEtag != null) {
+
+                    if (responseEtag != strongEtag) {
+
+                        throw ResumeMismatchException(
+                            "Resource validator changed"
+                        )
+                    }
+
+                } else if (weakEtag != null) {
+
+                    if (responseEtag != weakEtag) {
+
+                        throw ResumeMismatchException(
+                            "Resource validator changed"
+                        )
+                    }
+                }
+
+                val responseModified =
+                    response.header("Last-Modified")
+
+                if (lastModified != null &&
+                    responseModified != null &&
+                    responseModified != lastModified
+                ) {
+
+                    throw ResumeMismatchException(
+                        "Resource timestamp changed"
+                    )
+                }
+
+                if (size != resume.totalBytes) {
+
+                    throw ResumeMismatchException(
+                        "Resource size changed"
+                    )
+                }
+
+                total = size
+
+                resolved = baseRequest.newBuilder()
+                    .url(response.request.url)
+                    .build()
+
+                // Open once for caller metadata capture;
+                // the probe body is discarded — covered
+                // bytes already exist in the stage file.
+                channel = open(response, size)
+
+                null
+            }
+        }
+
+        val destination = channel
+            ?: throw IOException("Resume channel missing")
+
+        val coveredBytes = covered.sumOf { it.length }
+        val gaps = gapsOf(covered, size)
+
+        downloaded.set(coveredBytes)
+        metrics.progress(coveredBytes, size)
+
+        // Round 10: validator-free resume is single-stream
+        // only (sequential prefix continuation).
+        val singleMode = strongEtag == null ||
+            requestedWorkers == 1 ||
+            (
+                requestedWorkers == 0 &&
+                    learnedWorkers == 1
                 )
 
-                retries.incrementAndGet()
+        if (singleMode) {
 
-                mode = "Server retry: ${attempt + 1}"
+            return singleResume(
+                resolved,
+                open,
+                strongEtag,
+                weakEtag,
+                lastModified,
+                size,
+                coveredBytes,
+                destination
+            )
+        }
 
-                attempt++
+        val maxWorkers = if (requestedWorkers == 0) {
 
-                waitRetry(delay)
+            learnedWorkers.coerceIn(2, 8)
+
+        } else {
+
+            requestedWorkers.coerceIn(1, 16)
+        }
+
+        workerLimit = maxWorkers
+        mode = "Parallel: $maxWorkers workers (resuming)"
+
+        val usedWorkers = try {
+
+            parallel(
+                resolved,
+                0L,
+                size,
+                // Non-null: singleMode==false implies a
+                // strong validator (see singleMode above).
+                strongEtag!!,
+                destination,
+                maxWorkers,
+                maxWorkers,
+                false,
+                seedGaps = gaps
+            )
+
+        } catch (e: RangeRejected) {
+
+            throw ResumeMismatchException(
+                "Range rejected on resume"
+            )
+        }
+
+        checkRunning()
+
+        if (downloaded.get() != size) {
+
+            throw IOException("Incomplete resume coverage")
+        }
+
+        if (destination.size() != size) {
+
+            throw IOException("Final storage mismatch")
+        }
+
+        destination.force(false)
+
+        checkRunning()
+
+        val dominant = dominantWorkers()
+
+        return FluxResult(
+            size,
+            usedWorkers,
+            "Parallel (resumed)",
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol,
+            metrics.probeCompleteMs(),
+            metrics.firstProductiveMs(),
+            metrics.eighthActiveMs()
+        )
+    }
+
+    /**
+     * F4.11 single-stream resume: continue the sequential
+     * prefix with Range + If-Range; any identity drift is a
+     * [ResumeMismatchException] for the caller's fresh
+     * restart. Full coverage returns immediately through
+     * the already-opened probe channel.
+     */
+    private fun singleResume(
+        request: Request,
+        open: (Response, Long) -> FileChannel,
+        strongEtag: String?,
+        weakEtag: String?,
+        lastModified: String?,
+        size: Long,
+        offset: Long,
+        probeChannel: FileChannel
+    ): FluxResult {
+
+        val reason = "Single stream (resumed)"
+
+        if (offset >= size) {
+
+            if (probeChannel.size() != size) {
+
+                throw IOException("Stored size mismatch")
             }
+
+            probeChannel.force(false)
+
+            checkRunning()
+
+            val dominant = dominantWorkers()
+
+            return FluxResult(
+                size,
+                1,
+                reason,
+                dominant.first,
+                dominant.second,
+                negotiatedProtocol
+            )
+        }
+
+        val rangeBuilder = request.newBuilder()
+            .header("Range", "bytes=$offset-")
+
+        // If-Range requires a strong-comparison validator:
+        // strong ETag preferred, Last-Modified fallback.
+        // Weak ETags are never sent (servers must ignore
+        // them for If-Range); identity is still checked
+        // against the response below.
+        val ifRangeValue = strongEtag ?: lastModified
+
+        if (ifRangeValue != null) {
+
+            rangeBuilder.header("If-Range", ifRangeValue)
+        }
+
+        val rangeRequest = rangeBuilder.build()
+
+        return execute(rangeRequest) { response ->
+
+            when (response.code) {
+
+                206 -> Unit
+
+                200, 412, 416 -> throw ResumeMismatchException(
+                    "Range not honored on resume"
+                )
+
+                else -> httpError(response)
+            }
+
+            validateType(response)
+
+            negotiatedProtocol = response.protocol.name
+
+            val responseEtag = response.header("ETag")
+
+            if (strongEtag != null) {
+
+                if (responseEtag != strongEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+
+            } else if (weakEtag != null) {
+
+                if (responseEtag != weakEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+            }
+
+            val responseModified =
+                response.header("Last-Modified")
+
+            if (lastModified != null &&
+                responseModified != null &&
+                responseModified != lastModified
+            ) {
+
+                throw ResumeMismatchException(
+                    "Resource timestamp changed"
+                )
+            }
+
+            val range = parseRange(response)
+                ?: throw ResumeMismatchException(
+                    "Invalid resume range"
+                )
+
+            if (range.first != offset || range.third != size) {
+
+                throw ResumeMismatchException(
+                    "Unexpected resume range"
+                )
+            }
+
+            val channel = open(response, size)
+
+            copy(
+                response,
+                channel,
+                offset,
+                size - offset
+            )
+
+            if (channel.size() != size) {
+
+                throw IOException("Stored size mismatch")
+            }
+
+            channel.force(false)
+
+            checkRunning()
+
+            val dominant = dominantWorkers()
+
+            FluxResult(
+                size,
+                1,
+                reason,
+                dominant.first,
+                dominant.second,
+                negotiatedProtocol
+            )
         }
     }
 
     fun download(
         request: Request,
         requestedWorkers: Int,
+        // F4.11 durable resume state; null = fresh download.
+        // Kept before `open` so trailing-lambda call sites
+        // are unchanged.
+        resume: ResumeState? = null,
         open: (Response, Long) -> FileChannel
     ): FluxResult {
 
@@ -1026,6 +1941,19 @@ class FluxEngine(
             .removeHeader("If-Range")
             .header("Accept-Encoding", "identity")
             .build()
+
+        // F4.11 durable resume: identity is revalidated
+        // against the persisted session before any staged
+        // byte is trusted (see resumeDownload).
+        if (resume != null) {
+
+            return resumeDownload(
+                baseRequest,
+                requestedWorkers,
+                open,
+                resume
+            )
+        }
 
         if (
             requestedWorkers == 1 ||
@@ -1059,6 +1987,17 @@ class FluxEngine(
 
         var fallbackReason = "Single stream fallback"
 
+        // F3.2: header-gated parallel phase started from inside
+        // the probe block (after headers validate, before the
+        // prefix body finishes). Null when the flag is off or
+        // the planner grants no additional workers.
+        var gatedThread: Thread? = null
+
+        val gatedOutcome =
+            java.util.concurrent.atomic.AtomicReference<
+                Result<Int>?
+            >(null)
+
         val immediate = withHttpRetry {
             execute<FluxResult?>(probe) { response ->
 
@@ -1072,6 +2011,7 @@ class FluxEngine(
 
             if (response.code in listOf(400, 403, 405, 416, 501)) {
                 fallbackReason = "Single: range rejected"
+                metrics.discardMilestones()
                 return@execute null
             }
 
@@ -1080,6 +2020,8 @@ class FluxEngine(
             }
 
             validateType(response)
+
+            negotiatedProtocol = response.protocol.name
 
             val range = parseRange(response)
                 ?: return@execute null
@@ -1115,10 +2057,15 @@ class FluxEngine(
                     throw IOException("Storage mismatch")
                 }
 
+                val dominant = dominantWorkers()
+
                 return@execute FluxResult(
                     bytes,
                     1,
-                    mode
+                    mode,
+                    dominant.first,
+                    dominant.second,
+                    negotiatedProtocol
                 )
             }
 
@@ -1129,6 +2076,7 @@ class FluxEngine(
                 !STRONG_ETAG.matches(tag)
             ) {
                 fallbackReason = "Single: no strong ETag"
+                metrics.discardMilestones()
                 return@execute null
             }
 
@@ -1181,12 +2129,121 @@ class FluxEngine(
 
             channel = destination
 
-            copy(
-                response,
-                destination,
-                0L,
-                firstLength
-            )
+            // F3.2: headers are validated (206, Content-Range,
+            // strong ETag, total size). The prefix stays
+            // exclusively owned by this probe stream; additional
+            // workers may start on the remaining interval now
+            // instead of after the prefix body completes.
+            if (headerGatedActivation) {
+
+                val plan = BurstActivationPlanner.plan(
+                    size,
+                    firstLength,
+                    maxWorkers,
+                    MIN_SEGMENT
+                )
+
+                if (plan.additionalWorkerBudget >= 1) {
+
+                    val thread = Thread {
+
+                        try {
+
+                            gatedOutcome.set(
+                                Result.success(
+                                    parallel(
+                                        resolved,
+                                        firstLength,
+                                        size,
+                                        validator,
+                                        destination,
+                                        initialWorkers,
+                                        maxWorkers,
+                                        isAdaptive,
+                                        gatedPrefixPending = true
+                                    )
+                                )
+                            )
+
+                        } catch (t: Throwable) {
+
+                            gatedOutcome.set(
+                                Result.failure(t)
+                            )
+                        }
+                    }
+
+                    gatedThread = thread
+                    thread.start()
+                }
+            }
+
+            var prefixSwallowed = false
+
+            try {
+
+                copy(
+                    response,
+                    destination,
+                    0L,
+                    firstLength
+                )
+
+            } catch (t: Throwable) {
+
+                // Prefix failed: stop gated workers WITHOUT
+                // cancelling the whole engine (the tail fallback
+                // must stay viable), wait for their cleanup.
+                // A collateral "Canceled" prefix failure caused
+                // by a gated worker's RangeRejected is swallowed
+                // so the tail's single-stream fallback handles
+                // it; other worker failures surface as root cause.
+                // A genuine prefix failure propagates as before.
+                gatedThread?.let { thread ->
+
+                    scheduler?.stop()
+                    stopGroup()
+                    thread.join()
+
+                    val failure = gatedOutcome.get()
+                        ?.exceptionOrNull()
+
+                    if (
+                        failure is RangeRejected &&
+                        t.message != "Cancelled"
+                    ) {
+
+                        // Collateral prefix failure from the
+                        // workers' rejection: let the tail's
+                        // single-stream fallback handle it.
+                        metrics.discardMilestones()
+                        prefixSwallowed = true
+
+                    } else if (isCancelled()) {
+
+                        // User cancellation surfaces as
+                        // CancellationException (F1.7 contract),
+                        // whatever the collateral symptom was
+                        // ("Canceled", short read, or worker error).
+                        throw CancellationException("Cancelled")
+
+                    } else if (
+                        failure != null &&
+                        t.message == "Canceled"
+                    ) {
+
+                        throw failure
+                    }
+                }
+
+                if (!prefixSwallowed) throw t
+            }
+
+            // F2.4: probe body fully transferred (or, when
+            // swallowed, discarded with the abandoned attempt).
+            if (!prefixSwallowed) {
+                metrics.markProbeComplete()
+            }
 
             null
         }
@@ -1210,16 +2267,36 @@ class FluxEngine(
 
         val usedWorkers = try {
 
-            parallel(
-                resolved,
-                firstLength,
-                size,
-                validator,
-                destination,
-                initialWorkers,
-                maxWorkers,
-                isAdaptive
-            )
+            val thread = gatedThread
+
+            if (thread != null) {
+
+                // F3.2: prefix already transferred concurrently;
+                // join the gated parallel phase and surface its
+                // outcome (RangeRejected handled below exactly
+                // like the sequential path).
+                thread.join()
+
+                val outcome = gatedOutcome.get()
+                    ?: throw IOException(
+                        "Parallel activation lost"
+                    )
+
+                outcome.getOrThrow()
+
+            } else {
+
+                parallel(
+                    resolved,
+                    firstLength,
+                    size,
+                    validator,
+                    destination,
+                    initialWorkers,
+                    maxWorkers,
+                    isAdaptive
+                )
+            }
 
         } catch (e: RangeRejected) {
 
@@ -1253,10 +2330,18 @@ class FluxEngine(
 
         checkRunning()
 
+        val dominant = dominantWorkers()
+
         return FluxResult(
             size,
             usedWorkers,
-            if (isAdaptive) "Adaptive" else "Parallel"
+            if (isAdaptive) "Adaptive" else "Parallel",
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol,
+            metrics.probeCompleteMs(),
+            metrics.firstProductiveMs(),
+            metrics.eighthActiveMs()
         )
     }
 }

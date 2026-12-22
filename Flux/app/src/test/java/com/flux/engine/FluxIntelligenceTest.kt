@@ -116,6 +116,48 @@ class FluxIntelligenceTest {
     }
 
     @Test
+    fun autoCanSelectSixteenLearnedWorkers() {
+
+        // Round 12: Auto previously clamped learned
+        // workers to 8. A measured 16-worker profile
+        // (samples >= 2, best score) must be selectable.
+        val result = FluxPolicy.choose(
+            listOf(
+                FluxProfile(
+                    1, 8, 10_000_000.0, 12, 0, 0.0
+                ),
+                FluxProfile(
+                    1, 16, 20_000_000.0, 12, 0, 0.0
+                )
+            ),
+            0,
+            0
+        )
+
+        assertEquals(16, result.workers)
+    }
+
+    @Test
+    fun autoCeilingClampsLearnedWorkers() {
+
+        // Round 12 (F5.3 wiring): the persisted settings
+        // ceiling bounds Auto selection even when a
+        // 16-worker profile has the best measured score.
+        val result = FluxPolicy.choose(
+            listOf(
+                FluxProfile(
+                    1, 16, 20_000_000.0, 12, 0, 0.0
+                )
+            ),
+            0,
+            0,
+            8
+        )
+
+        assertEquals(8, result.workers)
+    }
+
+    @Test
     fun manualWorkersAreRespected() {
 
         val result = FluxPolicy.choose(
@@ -163,10 +205,7 @@ class FluxIntelligenceTest {
         metrics.progress(85, 100)
         metrics.progress(95, 100)
 
-        val result = metrics.report(
-            100,
-            1000
-        )
+        val result = metrics.report(100)
 
         assertTrue(
             result.contains("50% reached:")

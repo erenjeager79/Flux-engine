@@ -1,0 +1,1083 @@
+================ BEGIN FLUX PACKAGE 15 ================
+
+FLUX STORAGE
+
+RECOVERABLE PUBLICATION AND INTEGRITY ENGINEERING
+
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+
+T16
+
+========================================================
+
+01. PRIMARY OBJECTIVE
+
+========================================================
+
+Deliver correctly verified usable files with minimum
+
+necessary storage duplication and publication latency.
+
+Preserve completed transfer data through recoverable
+
+publication failures.
+
+Never lose a valid multi-gigabyte transfer merely
+
+because final destination publication failed.
+
+========================================================
+
+02. INVESTIGATE EXISTING STORAGE PATH
+
+========================================================
+
+Previously observed behavior included:
+
+Private noBackupFilesDir staging.
+
+Temporary partial file.
+
+Positional FileChannel writes.
+
+MediaStore pending destination.
+
+Sequential copy.
+
+SHA-256 during copy.
+
+Destination size verification.
+
+IS_PENDING publication.
+
+Investigate previous cleanup risks:
+
+A finally block may attempt to delete the temporary
+
+stage even when publication fails.
+
+Correct this before introducing more aggressive
+
+storage optimizations.
+
+Do not simply remove all temporary cleanup.
+
+Introduce durable ownership and recovery tracking.
+
+========================================================
+
+03. STORAGE STRATEGY COMPETITION
+
+========================================================
+
+Evaluate three strategies.
+
+STRATEGY A:
+
+PRIVATE STAGE PLUS SAFE EXPORT
+
+Download to private temporary storage.
+
+Verify and export to destination.
+
+Benefits:
+
+Reliable private random-access behavior.
+
+Easier recovery.
+
+Controlled temporary file ownership.
+
+Costs:
+
+Potential duplicate storage.
+
+Additional read and write pass.
+
+Publication delay.
+
+STRATEGY B:
+
+DIRECT PENDING MEDIASTORE
+
+Create owned pending destination.
+
+Write directly using supported positional access.
+
+Verify exact contents and coverage.
+
+Publish only after validation.
+
+Benefits:
+
+Potential elimination of full-file export copy.
+
+Reduced peak storage requirements.
+
+Potentially faster usable completion.
+
+Risks:
+
+Provider behavior.
+
+Random-access capabilities.
+
+Durability guarantees.
+
+Permission changes.
+
+Pending item recovery.
+
+Interrupted publication.
+
+STRATEGY C:
+
+CAPABILITY-DRIVEN HYBRID
+
+Use direct destination only when safe and proven.
+
+Otherwise use recoverable private staging.
+
+Do not assume SAF providers permit reliable seeking,
+
+random writing, truncation, atomic rename or durable
+
+synchronization.
+
+Choose based on actual destination capabilities.
+
+========================================================
+
+04. STORAGE CAPABILITY MODEL
+
+========================================================
+
+package com.flux.engine
+
+enum class FluxStorageStrategy {
+
+    PRIVATE_STAGE,
+
+    DIRECT_PENDING_DESTINATION
+
+}
+
+data class FluxStorageCapabilities(
+
+    val applicationOwned: Boolean,
+
+    val pendingVisibilitySupported: Boolean,
+
+    val randomAccessVerified: Boolean,
+
+    val truncationVerified: Boolean,
+
+    val reopeningVerified: Boolean,
+
+    val durabilitySupported: Boolean,
+
+    val recoveryReferencePersistable: Boolean,
+
+    val destinationReadbackSupported: Boolean
+
+)
+
+object FluxStoragePlanner {
+
+    fun choose(
+
+        capabilities: FluxStorageCapabilities
+
+    ): FluxStorageStrategy {
+
+        val c = capabilities
+
+        return if (
+
+            c.applicationOwned &&
+
+            c.pendingVisibilitySupported &&
+
+            c.randomAccessVerified &&
+
+            c.truncationVerified &&
+
+            c.reopeningVerified &&
+
+            c.durabilitySupported &&
+
+            c.recoveryReferencePersistable &&
+
+            c.destinationReadbackSupported
+
+        ) {
+
+            FluxStorageStrategy.DIRECT_PENDING_DESTINATION
+
+        } else {
+
+            FluxStorageStrategy.PRIVATE_STAGE
+
+        }
+
+    }
+
+}
+
+This is a deliberately conservative starting policy.
+
+Capability evidence must come from actual supported
+
+provider behavior and controlled tests.
+
+A FileDescriptor alone is not proof of seekability.
+
+Never modify an existing user file to test capabilities.
+
+Use an exclusively owned temporary fixture where needed.
+
+========================================================
+
+05. PUBLICATION JOURNAL
+
+========================================================
+
+Introduce explicit persistent publication phases.
+
+package com.flux.engine
+
+enum class FluxPublicationPhase {
+
+    NONE,
+
+    STAGE_READY,
+
+    DESTINATION_RESERVED,
+
+    COPYING,
+
+    COPY_FINISHED,
+
+    VERIFYING_DESTINATION,
+
+    READY_TO_PUBLISH,
+
+    PUBLISH_COMMITTED,
+
+    CLEANUP_PENDING,
+
+    COMPLETE
+
+}
+
+Maintain a journal recording:
+
+Task ID.
+
+Resource version.
+
+Execution generation.
+
+Publication operation ID.
+
+Stage ownership.
+
+Destination URI or protected reference.
+
+Expected bytes.
+
+Expected checksum when available.
+
+Actual computed checksum.
+
+Current publication phase.
+
+Last confirmed copied boundary where trustworthy.
+
+Cleanup obligation.
+
+Failure category.
+
+Do not infer publication solely from temporary file
+
+existence.
+
+========================================================
+
+06. PUBLICATION COMMIT PROTOCOL
+
+========================================================
+
+For private staging:
+
+1. Confirm complete valid staged coverage.
+
+2. Confirm expected length where known.
+
+3. Confirm required stage durability.
+
+4. Persist STAGE_READY.
+
+5. Reserve an owned destination.
+
+6. Persist destination reference.
+
+7. Copy incrementally with bounded memory.
+
+8. Validate successful copy.
+
+9. Perform required integrity verification.
+
+10. Close or synchronize destination appropriately.
+
+11. Persist READY_TO_PUBLISH.
+
+12. Perform external publication operation.
+
+13. Reconcile actual provider publication state.
+
+14. Persist PUBLISH_COMMITTED.
+
+15. Persist task completion.
+
+16. Remove obsolete private stage safely.
+
+17. Record successful cleanup.
+
+If destination publication fails:
+
+Preserve a valid stage.
+
+Provide retry publication without network redownload.
+
+If publication succeeds but database completion fails:
+
+Recover by inspecting the owned destination and
+
+publication journal.
+
+Do not create a duplicate destination automatically.
+
+========================================================
+
+07. PUBLICATION CRASH WINDOWS
+
+========================================================
+
+Explicitly account for termination:
+
+Before destination creation.
+
+After destination creation but before URI persistence.
+
+During copy.
+
+After copy but before verification.
+
+After verification but before publication.
+
+After external publication but before database commit.
+
+After database completion but before stage cleanup.
+
+Use unique operation identity and owned-resource
+
+reconciliation.
+
+Orphan detection must operate only on application-owned
+
+resources.
+
+Never assume an arbitrary matching filename identifies
+
+the application's destination.
+
+Never delete unrelated MediaStore entries.
+
+========================================================
+
+08. STORAGE SPACE MODEL
+
+========================================================
+
+Estimate additional required storage.
+
+Definitions:
+
+S = Expected final file length.
+
+D = Already allocated reusable storage where known.
+
+E = Additional export space needed.
+
+M = Configured safety margin.
+
+For private staging plus separate export:
+
+ApproximateAdditional =
+
+RemainingStageRequirement + E + M
+
+For proven direct pending destination:
+
+ApproximateAdditional =
+
+RemainingDestinationRequirement + M
+
+When staging and destination are on different volumes:
+
+Evaluate each volume independently.
+
+Do not assume shared available capacity.
+
+Do not subtract preallocated logical file length as
+
+physical allocation without evidence.
+
+Do not trust a space preflight as a guarantee.
+
+Another application may consume space during transfer.
+
+Handle actual ENOSPC and provider failures safely.
+
+Unknown-length resources require continuous safeguards.
+
+========================================================
+
+09. REFERENCE OVERFLOW-SAFE SPACE POLICY
+
+========================================================
+
+package com.flux.engine
+
+enum class FluxSpaceDecision {
+
+    SUFFICIENT,
+
+    INSUFFICIENT,
+
+    UNKNOWN
+
+}
+
+object FluxSpacePolicy {
+
+    fun assess(
+
+        availableBytes: Long?,
+
+        remainingStageBytes: Long?,
+
+        additionalExportBytes: Long?,
+
+        safetyMarginBytes: Long
+
+    ): FluxSpaceDecision {
+
+        require(safetyMarginBytes >= 0L)
+
+        if (
+
+            availableBytes == null ||
+
+            remainingStageBytes == null ||
+
+            additionalExportBytes == null
+
+        ) {
+
+            return FluxSpaceDecision.UNKNOWN
+
+        }
+
+        require(availableBytes >= 0L)
+
+        require(remainingStageBytes >= 0L)
+
+        require(additionalExportBytes >= 0L)
+
+
+
+        if (availableBytes < safetyMarginBytes) {
+
+            return FluxSpaceDecision.INSUFFICIENT
+
+        }
+
+
+
+        val usable =
+
+            availableBytes - safetyMarginBytes
+
+
+
+        if (remainingStageBytes > usable) {
+
+            return FluxSpaceDecision.INSUFFICIENT
+
+        }
+
+
+
+        val afterStage =
+
+            usable - remainingStageBytes
+
+
+
+        return if (additionalExportBytes <= afterStage) {
+
+            FluxSpaceDecision.SUFFICIENT
+
+        } else {
+
+            FluxSpaceDecision.INSUFFICIENT
+
+        }
+
+    }
+
+}
+
+Use this only for requirements sharing the same
+
+reasonably established physical capacity.
+
+If different volumes are involved, assess separately.
+
+UNKNOWN must trigger an explicit safe policy, not
+
+automatic unconditional acceptance.
+
+========================================================
+
+10. FILENAME ENGINEERING
+
+========================================================
+
+Filename candidate sources:
+
+Valid Content-Disposition filename.
+
+Valid extended encoded filename.
+
+Final effective URL path.
+
+Original URL path.
+
+MIME-guided fallback.
+
+Safe generated filename.
+
+Treat server-provided filenames as untrusted data.
+
+Remove unsupported control characters.
+
+Prevent path traversal.
+
+Protect extensions during truncation.
+
+Avoid exposing sensitive URL query parameters as names.
+
+Handle Unicode safely.
+
+Evaluate filesystem and provider-specific length limits
+
+using appropriate encoded byte lengths.
+
+Do not use a naive character limit that removes the
+
+entire extension.
+
+Preserve meaningful compound extensions where practical:
+
+.tar.gz
+
+.mkv.zip
+
+.tar.xz
+
+Handle collisions without overwriting unrelated files.
+
+========================================================
+
+11. REFERENCE FILENAME TRUNCATION POLICY
+
+========================================================
+
+package com.flux.engine
+
+import java.nio.charset.StandardCharsets
+
+object FluxSafeName {
+
+    private val unsafe =
+
+        Regex("""[\p{Cc}/\\:*?"<>|]""")
+
+    private val bidi =
+
+        Regex("[\u202A-\u202E\u2066-\u2069]")
+
+    private val compound = listOf(
+
+        ".tar.gz",
+
+        ".tar.xz",
+
+        ".tar.bz2",
+
+        ".mkv.zip"
+
+    )
+
+    private fun bytes(value: String): Int {
+
+        return value.toByteArray(
+
+            StandardCharsets.UTF_8
+
+        ).size
+
+    }
+
+    private fun prefixWithin(
+
+        value: String,
+
+        budget: Int
+
+    ): String {
+
+        if (budget <= 0) return ""
+
+        val result = StringBuilder()
+
+        var index = 0
+
+        var used = 0
+
+        while (index < value.length) {
+
+            val codePoint = value.codePointAt(index)
+
+            val text = String(
+
+                Character.toChars(codePoint)
+
+            )
+
+            val required = bytes(text)
+
+            if (required > budget - used) break
+
+            result.append(text)
+
+            used += required
+
+            index += Character.charCount(codePoint)
+
+        }
+
+        return result.toString()
+
+    }
+
+    fun sanitize(
+
+        proposed: String,
+
+        maximumUtf8Bytes: Int = 180
+
+    ): String {
+
+        require(maximumUtf8Bytes >= 32)
+
+        val cleaned = bidi.replace(
+
+            unsafe.replace(proposed, "_"),
+
+            ""
+
+        ).trim().trim('.')
+
+        val candidate = cleaned.ifBlank {
+
+            "FLUX-download.bin"
+
+        }
+
+        if (bytes(candidate) <= maximumUtf8Bytes) {
+
+            return candidate
+
+        }
+
+        val compoundSuffix = compound.firstOrNull {
+
+            candidate.endsWith(
+
+                it,
+
+                ignoreCase = true
+
+            )
+
+        }
+
+        val separator = candidate.lastIndexOf('.')
+
+        val possibleSuffix = when {
+
+            compoundSuffix != null ->
+
+                candidate.takeLast(compoundSuffix.length)
+
+            separator > 0 ->
+
+                candidate.substring(separator)
+
+            else -> ""
+
+        }
+
+        val suffix =
+
+            if (bytes(possibleSuffix) <= 24) {
+
+                possibleSuffix
+
+            } else {
+
+                ""
+
+            }
+
+        val stem = candidate.dropLast(suffix.length)
+
+        val budget =
+
+            maximumUtf8Bytes - bytes(suffix)
+
+        val shortened =
+
+            prefixWithin(stem, budget).trimEnd(' ', '.')
+
+        return shortened.ifBlank {
+
+            "download"
+
+        } + suffix
+
+    }
+
+}
+
+This is a filename component sanitizer, not a complete
+
+Content-Disposition parser.
+
+Validate additional provider constraints independently.
+
+Test malformed Unicode and unusually large untrusted
+
+metadata with appropriate input bounds.
+
+Reapply sanitization and length budgets after adding
+
+collision suffixes.
+
+========================================================
+
+12. INTEGRITY VERIFICATION MODEL
+
+========================================================
+
+Separate these concepts:
+
+HTTP response validation.
+
+Exact resource identity.
+
+Complete range coverage.
+
+Successful storage writes.
+
+Filesystem durability.
+
+Expected size verification.
+
+Computed checksum.
+
+Trusted expected checksum comparison.
+
+Published destination readback.
+
+A generated SHA-256 alone demonstrates neither
+
+authenticity nor correctness relative to a known
+
+reference.
+
+A checksum generated while copying a private stage
+
+verifies the bytes read from that stage.
+
+It does not independently prove readback of the
+
+published destination.
+
+Choose verification depth according to actual evidence,
+
+provider reliability and user requirements.
+
+Never weaken controlled benchmark integrity checks.
+
+For controlled successful downloads require:
+
+Known expected contents.
+
+Expected trusted checksum.
+
+Actual matching output.
+
+========================================================
+
+13. PARALLEL HASHING WARNING
+
+========================================================
+
+Do not calculate independent SHA-256 values for
+
+out-of-order segments and concatenate their hashes
+
+as though that produced the standard file SHA-256.
+
+Standard sequential file digest verification requires
+
+correct ordered content processing.
+
+Evaluate:
+
+A. Sequential final file read.
+
+B. Ordered hashing during export.
+
+C. Carefully coordinated contiguous-prefix hashing.
+
+D. Trusted independent chunk hashes when actually
+
+provided by a legitimate source format.
+
+Avoid unbounded out-of-order hashing buffers.
+
+Do not introduce a complicated parallel verification
+
+system without demonstrated benefit.
+
+========================================================
+
+14. RECOVERABLE EXPORT
+
+========================================================
+
+When export fails after partial destination writes:
+
+Preserve the valid private stage.
+
+If destination supports trustworthy resumable export:
+
+Reconcile copied boundary.
+
+Validate destination identity.
+
+Validate existing copied data where required.
+
+Continue safely.
+
+Otherwise:
+
+Discard or replace only the owned incomplete destination.
+
+Restart export from the valid private stage.
+
+Do not redownload network data merely because the
+
+destination cannot resume a partial copy.
+
+Handle:
+
+Storage full.
+
+Permission revocation.
+
+Missing provider.
+
+Destination disappearance.
+
+Filename conflict.
+
+Application termination.
+
+User cancellation.
+
+========================================================
+
+15. SAF DESTINATIONS
+
+========================================================
+
+For custom destination folders:
+
+Use appropriate Storage Access Framework APIs.
+
+Persist URI permissions only when legitimately granted.
+
+Verify actual access before reuse.
+
+Do not assume a document URI corresponds to a raw
+
+filesystem path.
+
+Do not use broad storage access as a shortcut.
+
+Some providers do not support invisible pending files,
+
+atomic rename or reliable random access.
+
+For unsupported destinations:
+
+Use staging and an explicitly recoverable export policy.
+
+If atomic final visibility cannot be provided, do not
+
+label a partially written document as a completed file.
+
+Document provider limitations.
+
+========================================================
+
+16. STORAGE TEST MATRIX
+
+========================================================
+
+Test:
+
+Empty file.
+
+Single byte.
+
+Small files.
+
+Large file above 4 GiB.
+
+Unknown-length resource.
+
+Preallocated incomplete file.
+
+Missing temporary stage.
+
+Truncated temporary stage.
+
+Storage full during write.
+
+Storage full during export.
+
+Permission revoked during export.
+
+Destination already exists.
+
+Repeated filename collisions.
+
+Unicode filenames.
+
+Compound extensions.
+
+Encoded Content-Disposition.
+
+Directory traversal strings.
+
+Very long filenames.
+
+MediaStore pending item recovery.
+
+SAF provider without seeking.
+
+Unexpected destination length.
+
+Trusted checksum mismatch.
+
+Application death during publication.
+
+Publication success with failed database update.
+
+Cleanup failure after successful completion.
+
+Assert:
+
+No published partial files.
+
+No premature task completion.
+
+No loss of valid completed staged transfer.
+
+No deletion of unrelated user data.
+
+No unnecessary network redownload.
+
+No stale generation publication.
+
+========================================================
+
+17. STORAGE PERFORMANCE COMPARISON
+
+========================================================
+
+Compare:
+
+Current private stage plus copy.
+
+Optimized private stage plus copy.
+
+Direct pending MediaStore where safe.
+
+Different reusable buffer sizes.
+
+Different checkpoint intervals.
+
+Different verification strategies with equivalent
+
+required integrity guarantees.
+
+Measure:
+
+Transfer duration.
+
+Storage wait.
+
+Verification duration.
+
+Publication duration.
+
+Total usable completion.
+
+Peak additional storage.
+
+Peak application memory.
+
+CPU consumption.
+
+Recovery correctness.
+
+Cancellation latency.
+
+Do not remove mandatory verification merely to win a
+
+throughput benchmark.
+
+A faster publication strategy must retain appropriate
+
+integrity and recoverability guarantees.
+
+================= END FLUX PACKAGE 15 =================

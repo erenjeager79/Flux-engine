@@ -57,16 +57,52 @@ object FluxBuffers {
 
     private const val SIZE = 131072
 
+    // F3.1 (P08): strictly bounded. All 20 buffers are allocated
+    // up front; acquire() never allocates on exhaustion (the old
+    // poll-or-allocate fallback could grow memory without bound
+    // under contention). Engine holders are at most 16 workers
+    // plus the sequential probe, so exhaustion means a bug:
+    // fail closed with IOException instead of allocating.
+    private const val CAPACITY = 20
+
     private val available =
-        ArrayBlockingQueue<ByteArray>(20)
+        ArrayBlockingQueue<ByteArray>(CAPACITY)
+
+    // Identity set (arrays use reference equality) guarding
+    // against double-release duplicating a slot.
+    private val checkedOut = mutableSetOf<ByteArray>()
+
+    init {
+        repeat(CAPACITY) {
+            available.add(ByteArray(SIZE))
+        }
+    }
 
     fun acquire(): ByteArray {
-        return available.poll() ?: ByteArray(SIZE)
+
+        synchronized(checkedOut) {
+
+            val buffer = available.poll()
+                ?: throw IOException(
+                    "Buffer pool exhausted"
+                )
+
+            checkedOut.add(buffer)
+
+            return buffer
+        }
     }
 
     fun release(buffer: ByteArray) {
-        if (buffer.size == SIZE) {
-            available.offer(buffer)
+
+        synchronized(checkedOut) {
+
+            if (
+                checkedOut.remove(buffer) &&
+                buffer.size == SIZE
+            ) {
+                available.offer(buffer)
+            }
         }
     }
 }
@@ -76,6 +112,10 @@ object FluxRetry {
     fun delay(
         value: String?,
         attempt: Int,
+        // F1.4: wall clock BY DESIGN here only — an HTTP-date
+        // Retry-After is an absolute epoch instant, so the delay
+        // is derived against wall time. No durations are measured
+        // with this clock anywhere else.
         now: Long = System.currentTimeMillis()
     ): Long {
 
@@ -136,8 +176,9 @@ object FluxRetry {
 
 class FluxHttpException(
     val status: Int,
-    val retryAfter: String?
-) : IOException("HTTP $status")
+    val retryAfter: String?,
+    detail: String? = null
+) : IOException(detail ?: "HTTP $status")
 
 class FluxStorageException(
     cause: IOException
@@ -226,6 +267,12 @@ class FluxLease(
     var lastTime = System.nanoTime()
     var sampledBytes = 0L
 
+    // F3.4 Range V2: assignment instant (scheduler clock) and
+    // whether body progress has started; together they measure
+    // assignment turnaround (P05 SS04).
+    var assignedNs = 0L
+    var bodyStarted = false
+
     val remaining: Long
         get() = end - cursor
 }
@@ -238,10 +285,24 @@ class FluxScheduler(
     private val adaptive: Boolean,
     private val nanoTime: () -> Long = {
         System.nanoTime()
-    }
+    },
+    private val adaptiveV2: Boolean = false,
+    private val rangeV2: Boolean = false,
+    // F3.5 tail planner mode: 0 = legacy midpoint split,
+    // 1 = observe-only (plan evaluated + logged, legacy
+    // boundary executed), 2 = active single-helper split.
+    private val tailPlanMode: Int = 0,
+    // F3.6 (P08 SS07): storage-pressure gate. When on,
+    // sustained positional-write latency throttles NEW
+    // assignments (active leases are never revoked).
+    private val storageGate: Boolean = false
 ) {
 
     private val gate = Object()
+
+    // F4.11 durable pause/resume: range start retained for
+    // coverage snapshots (constructor param otherwise).
+    private val rangeStart: Long = start
 
     private val active =
         mutableMapOf<Int, FluxLease>()
@@ -267,6 +328,42 @@ class FluxScheduler(
     private var baseline = 0.0
 
     private var trialWorkers = 0
+
+    // F3.3 Adaptive V2 (P04): trial start instant, recent
+    // window rates for robust noise estimation, and the
+    // multiphase controller phase. Inert unless adaptiveV2.
+    private var trialStartNs = 0L
+
+    private val windowRates = mutableListOf<Double>()
+
+    private var phase = FluxPhase.BOOT
+
+    // F3.4 Range V2 (P05): EMA of uncovered assignment
+    // turnaround seconds (negative = no sample yet) and the
+    // recorded grant sizes for request-count/tail metrics.
+    private var turnaroundEmaSeconds = -1.0
+
+    private val grantSizes = mutableListOf<Long>()
+
+    // F3.5 predictive tail counters (P06 SS14). Inert in
+    // legacy mode 0; predictiveSplits caps active splits at
+    // one outstanding helper for this transfer (SS11).
+    private var tailProposals = 0
+
+    private var tailAccepted = 0
+
+    private var tailRejected = 0
+
+    private var predictiveSplits = 0
+
+    private var tailPredictedSavingsSeconds = 0.0
+
+    // F3.6 storage-pressure latch + recent write-latency ring
+    // (P08 SS07). Ring keeps the last 32 positional-write
+    // latencies; pressure is sustained-median based.
+    private val storageLatenciesNs = ArrayDeque<Long>()
+
+    private var storagePressureLatched = false
 
     private var cooldownUntil = 0L
 
@@ -329,8 +426,172 @@ class FluxScheduler(
     fun workerTarget(): Int =
         synchronized(gate) { target }
 
+    /** F3.3 V2 controller phase (P04 SS02); BOOT unless
+     *  adaptive transitions have occurred. */
+    fun controllerPhase(): FluxPhase =
+        synchronized(gate) { phase }
+
+    /** F3.4 Range V2 metrics (P05 SS13): dynamic grants issued. */
+    fun rangeGrantCount(): Int =
+        synchronized(gate) { grantSizes.size }
+
+    fun rangeGrantedBytes(): Long =
+        synchronized(gate) { grantSizes.sum() }
+
+    fun medianGrantBytes(): Long =
+        synchronized(gate) {
+
+            if (grantSizes.isEmpty()) {
+                0L
+            } else {
+                val sorted = grantSizes.sorted()
+                val mid = sorted.size / 2
+                if (sorted.size % 2 == 1) {
+                    sorted[mid]
+                } else {
+                    (sorted[mid - 1] + sorted[mid]) / 2L
+                }
+            }
+        }
+
+    /** F3.5 predictive-tail decision counters (P06 SS14). */
+    fun tailProposals(): Int =
+        synchronized(gate) { tailProposals }
+
+    fun tailAccepted(): Int =
+        synchronized(gate) { tailAccepted }
+
+    fun tailRejected(): Int =
+        synchronized(gate) { tailRejected }
+
+    fun tailPredictedSavingsSeconds(): Double =
+        synchronized(gate) { tailPredictedSavingsSeconds }
+
+    fun p95GrantBytes(): Long =
+        synchronized(gate) {
+
+            if (grantSizes.isEmpty()) {
+                0L
+            } else {
+                val sorted = grantSizes.sorted()
+                val rank = kotlin.math.ceil(
+                    0.95 * sorted.size
+                ).toInt().coerceIn(1, sorted.size)
+                sorted[rank - 1]
+            }
+        }
+
+    /**
+     * F3.6 (P08 SS07): record one positional-write latency
+     * sample. Sustained median latency above 50 ms (at least
+     * 8 samples in the 32-sample ring) latches storage
+     * pressure: phase enters PRESSURE and new assignments
+     * throttle in acquire(); clearing returns to RECOVER and
+     * wakes waiters. No-op when the gate is off. Caller must
+     * not hold the gate.
+     */
+    fun storageWriteSample(latencyNs: Long, bytes: Int) {
+
+        if (!storageGate) return
+        if (latencyNs < 0L || bytes <= 0) return
+
+        synchronized(gate) {
+
+            storageLatenciesNs.addLast(latencyNs)
+
+            while (storageLatenciesNs.size > 32) {
+                storageLatenciesNs.removeFirst()
+            }
+
+            val wasPressured = storagePressureLatched
+
+            storagePressureLatched =
+                computeStoragePressureLocked()
+
+            if (storagePressureLatched) {
+
+                if (phase != FluxPhase.FINISH) {
+                    phase = FluxPhase.PRESSURE
+                }
+
+            } else if (
+                wasPressured &&
+                phase == FluxPhase.PRESSURE
+            ) {
+
+                phase = FluxPhase.RECOVER
+                gate.notifyAll()
+            }
+        }
+    }
+
+    private fun computeStoragePressureLocked(): Boolean {
+
+        if (storageLatenciesNs.size < 8) {
+            return false
+        }
+
+        return medianOf(storageLatenciesNs) >
+            50_000_000L
+    }
+
+    private fun medianOf(values: Collection<Long>): Long {
+
+        if (values.isEmpty()) return 0L
+
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) / 2L
+        }
+    }
+
+    /** F3.6 observable storage signals (P08 SS07). */
+    fun storagePressureActive(): Boolean =
+        synchronized(gate) { storagePressureLatched }
+
+    fun storageSampleCount(): Int =
+        synchronized(gate) { storageLatenciesNs.size }
+
+    fun storageMedianLatencyNs(): Long =
+        synchronized(gate) { medianOf(storageLatenciesNs) }
+
+    fun storageP95LatencyNs(): Long =
+        synchronized(gate) {
+
+            if (storageLatenciesNs.isEmpty()) {
+                0L
+            } else {
+                val sorted = storageLatenciesNs.sorted()
+                val rank = kotlin.math.ceil(
+                    0.95 * sorted.size
+                ).toInt().coerceIn(1, sorted.size)
+                sorted[rank - 1]
+            }
+        }
+
     fun peakTarget(): Int =
         synchronized(gate) { peak }
+
+    /** F3.8 diagnostics: leases currently owned by workers. */
+    fun activeWorkerCount(): Int =
+        synchronized(gate) { active.size }
+
+    /** F3.8 diagnostics: active leases with measured rate. */
+    fun productiveWorkerCount(): Int =
+        synchronized(gate) {
+            active.values.count { it.rate > 0.0 }
+        }
+
+    /** F3.8 diagnostics: ms until server backoff expires. */
+    fun backoffRemainingMs(): Long =
+        synchronized(gate) {
+            (retryUntil - nanoTime())
+                .coerceAtLeast(0L) / 1_000_000L
+        }
 
     fun rollbacks(): Int =
         synchronized(gate) { rollbackCount }
@@ -401,7 +662,13 @@ class FluxScheduler(
 
             // Exclude mandatory retry delay from adaptive sampling
             lastTune = retryUntil
-            
+
+            // F3.3 V2: backoff enters PRESSURE; the obsolete
+            // trial above is invalidated, never restored.
+            if (adaptiveV2) {
+                phase = FluxPhase.PRESSURE
+            }
+
             gate.notifyAll()
         }
     }
@@ -461,6 +728,22 @@ class FluxScheduler(
                     continue
                 }
 
+                // F3.6 (P08 SS07): sustained storage pressure
+                // throttles NEW assignments only. Active
+                // leases keep flowing (their writes are the
+                // pressure-clearing evidence); with nobody
+                // active there is nothing to throttle against,
+                // so grants proceed and cannot deadlock.
+                if (
+                    storageGate &&
+                    storagePressureLatched &&
+                    active.isNotEmpty()
+                ) {
+
+                    gate.wait(250L)
+                    continue
+                }
+
                 val queued = pending.pollFirst()
 
                 if (queued != null) {
@@ -474,16 +757,51 @@ class FluxScheduler(
                     )
 
                     lease.lastTime = nanoTime()
+                    lease.assignedNs = lease.lastTime
                     active[worker] = lease
                     return lease
                 }
 
                 if (cursor < endExclusive) {
 
-                    val length = minOf(
-                        chunk,
-                        endExclusive - cursor
-                    )
+                    val available = endExclusive - cursor
+
+                    // F3.4 Range V2 (P05 SS11): duration-targeted
+                    // candidate from measured BodyRate plus the
+                    // uncovered-turnaround EMA, fairness-bounded
+                    // so early workers cannot starve later ones.
+                    // Flag off: legacy chunk sizing, unchanged.
+                    val length = if (rangeV2) {
+
+                        val bodyRate = active.values
+                            .map { it.rate }
+                            .filter { it > 0.0 && it.isFinite() }
+                            .takeIf { it.isNotEmpty() }
+                            ?.average()
+
+                        val workersNeeding = (
+                            target - active.size
+                        ).coerceIn(1, 16)
+
+                        minOf(
+                            FluxRangePolicy.chooseBytes(
+                                FluxRangeInput(
+                                    unassignedBytes = available,
+                                    workersNeedingAssignments =
+                                        workersNeeding,
+                                    workerBodyRate = bodyRate,
+                                    uncoveredTurnaroundSeconds =
+                                        turnaroundEmaSeconds
+                                            .takeIf { it >= 0.0 }
+                                )
+                            ),
+                            available
+                        )
+
+                    } else {
+
+                        minOf(chunk, available)
+                    }
 
                     val lease = FluxLease(
                         ++nextId,
@@ -495,7 +813,12 @@ class FluxScheduler(
                     cursor += length
 
                     lease.lastTime = nanoTime()
+                    lease.assignedNs = lease.lastTime
                     active[worker] = lease
+
+                    if (rangeV2) {
+                        grantSizes.add(length)
+                    }
 
                     return lease
                 }
@@ -540,21 +863,69 @@ class FluxScheduler(
                             candidate.cursor +
                             candidate.remaining / 2
 
-                        candidate.end = midpoint
+                        // F3.5 (P06 SS09): the split transaction
+                        // runs under this gate; the boundary is
+                        // at or after candidate.cursor (the
+                        // reservation frontier), so outstanding
+                        // reservations are never intersected.
+                        var splitPoint = midpoint
+                        var doSplit = true
+                        var predictive = false
 
-                        val lease = FluxLease(
-                            ++nextId,
-                            worker,
-                            midpoint,
-                            oldEnd
-                        )
+                        if (tailPlanMode > 0) {
 
-                        lease.lastTime = nanoTime()
-                        active[worker] = lease
+                            tailProposals++
 
-                        splits.incrementAndGet()
+                            val plan = predictivePlan(
+                                candidate
+                            )
 
-                        return lease
+                            if (plan != null) {
+
+                                tailAccepted++
+                                tailPredictedSavingsSeconds +=
+                                    plan.predictedSavingsSeconds
+
+                                if (tailPlanMode == 2) {
+
+                                    splitPoint =
+                                        oldEnd - plan.helperBytes
+                                    predictive = true
+                                }
+
+                            } else {
+
+                                tailRejected++
+
+                                if (tailPlanMode == 2) {
+                                    doSplit = false
+                                }
+                            }
+                        }
+
+                        if (doSplit) {
+
+                            candidate.end = splitPoint
+
+                            val lease = FluxLease(
+                                ++nextId,
+                                worker,
+                                splitPoint,
+                                oldEnd
+                            )
+
+                            lease.lastTime = nanoTime()
+                            lease.assignedNs = lease.lastTime
+                            active[worker] = lease
+
+                            if (predictive) {
+                                predictiveSplits++
+                            }
+
+                            splits.incrementAndGet()
+
+                            return lease
+                        }
                     }
                 }
 
@@ -562,6 +933,181 @@ class FluxScheduler(
             }
 
             return null
+        }
+    }
+
+    /**
+     * F3.5: conservative predictive split proposal for the
+     * straggler candidate (P06 SS05/SS07). Rates are derated
+     * (original keeps 85% after the helper starts; helper rate
+     * is the peer mean), startup uses the measured uncovered
+     * turnaround EMA with a 0.5s conservative fallback, and a
+     * fixed 0.25s execution-cost allowance is charged. Active
+     * mode allows one predictive split per transfer (SS11).
+     * Caller must hold the gate.
+     */
+    private fun predictivePlan(
+        candidate: FluxLease
+    ): FluxTailPlan? {
+
+        if (tailPlanMode == 2 && predictiveSplits >= 1) {
+            return null
+        }
+
+        val a0 = candidate.rate
+
+        if (!a0.isFinite() || a0 <= 0.0) {
+            return null
+        }
+
+        val peers = active.values
+            .filter { it !== candidate }
+            .map { it.rate }
+            .filter { it > 0.0 && it.isFinite() }
+
+        val helperRate = if (peers.isNotEmpty()) {
+            peers.average()
+        } else {
+            a0
+        }
+
+        val startup = turnaroundEmaSeconds
+            .takeIf { it >= 0.0 } ?: 0.5
+
+        return FluxTailPlanner.plan(
+            FluxTailInput(
+                transferableBytes = candidate.remaining,
+                originalRateBefore = a0,
+                originalRateAfter = a0 * 0.85,
+                helperRate = helperRate,
+                helperStartupSeconds = startup,
+                additionalCostSeconds = 0.25
+            )
+        )
+    }
+
+    companion object {
+
+        // One in-flight engine buffer (128 KiB) per active
+        // lease, doubled for margin: coverage snapshots
+        // discount active leases by this much so reserved-
+        // but-unwritten bytes are never claimed as durable.
+        private const val RESERVE_SLACK_BYTES = 256L * 1024L
+    }
+
+    /**
+     * F4.11 durable pause/resume: conservative completed-
+     * coverage snapshot. Covered = [rangeStart, endExclusive)
+     * minus remaining work (active lease remainders, pending
+     * leases, uncreated tail). Active leases are discounted
+     * by a reserve slack: reserve() advances the cursor
+     * before the write lands, so up to one in-flight buffer
+     * per active lease may not be durable yet — the snapshot
+     * must never overclaim coverage. Completed leases are
+     * absent from `active` and count as fully covered.
+     */
+    fun coverageSnapshot(): List<FluxCoverageInterval> {
+
+        synchronized(gate) {
+
+            val remaining = mutableListOf<FluxCoverageInterval>()
+
+            for (lease in active.values) {
+
+                val from = maxOf(
+                    rangeStart,
+                    lease.cursor - RESERVE_SLACK_BYTES
+                )
+
+                if (from < lease.end) {
+
+                    remaining.add(
+                        FluxCoverageInterval(from, lease.end)
+                    )
+                }
+            }
+
+            for (lease in pending) {
+
+                if (lease.cursor < lease.end) {
+
+                    remaining.add(
+                        FluxCoverageInterval(
+                            lease.cursor,
+                            lease.end
+                        )
+                    )
+                }
+            }
+
+            if (cursor < endExclusive) {
+
+                remaining.add(
+                    FluxCoverageInterval(cursor, endExclusive)
+                )
+            }
+
+            val merged = FluxCoverage.normalize(remaining)
+            val covered = mutableListOf<FluxCoverageInterval>()
+            var current = rangeStart
+
+            for (interval in merged) {
+
+                if (interval.start > current) {
+
+                    covered.add(
+                        FluxCoverageInterval(
+                            current,
+                            minOf(interval.start, endExclusive)
+                        )
+                    )
+                }
+
+                current = maxOf(current, interval.endExclusive)
+
+                if (current >= endExclusive) break
+            }
+
+            if (current < endExclusive) {
+
+                covered.add(
+                    FluxCoverageInterval(current, endExclusive)
+                )
+            }
+
+            return covered.filter {
+                it.start < it.endExclusive
+            }
+        }
+    }
+
+    /**
+     * F4.11 durable pause/resume: replace the pending queue
+     * with exactly the missing intervals of a previous
+     * generation and move the creation cursor to the end.
+     * Workers then acquire only the gaps; covered ranges are
+     * never re-requested. Must be called before workers
+     * start (engine-owned lifecycle).
+     */
+    fun seedPendingGaps(gaps: List<FluxCoverageInterval>) {
+
+        synchronized(gate) {
+
+            pending.clear()
+
+            for (gap in gaps) {
+
+                pending.addLast(
+                    FluxLease(
+                        ++nextId,
+                        -1,
+                        gap.start,
+                        gap.endExclusive
+                    )
+                )
+            }
+
+            cursor = endExclusive
         }
     }
 
@@ -621,9 +1167,38 @@ class FluxScheduler(
 
             if (stopped) return
 
+            // F1.11: negative amounts can only come from a caller
+            // defect; never let them deflate sampling windows.
+            if (amount < 0) return
+
             lease.sampledBytes += amount
 
             val now = nanoTime()
+
+            // F3.4 Range V2: first body progress ends the
+            // uncovered assignment-turnaround measurement
+            // (P05 SS04); retained as a conservative EMA.
+            if (
+                (rangeV2 || tailPlanMode > 0) &&
+                amount > 0 && !lease.bodyStarted
+            ) {
+
+                lease.bodyStarted = true
+
+                val sample = (now - lease.assignedNs)
+                    .coerceAtLeast(0L) / 1_000_000_000.0
+
+                if (sample.isFinite()) {
+
+                    turnaroundEmaSeconds =
+                        if (turnaroundEmaSeconds < 0.0) {
+                            sample
+                        } else {
+                            turnaroundEmaSeconds * 0.7 +
+                                sample * 0.3
+                        }
+                }
+            }
 
             val interval = now - lease.lastTime
 
@@ -676,10 +1251,54 @@ class FluxScheduler(
                 smoothed * 0.65 + rate * 0.35
             }
 
+            // F3.3 V2: retain recent window rates for the
+            // robust relative-noise estimate (P04 SS05).
+            windowRates.add(rate)
+
+            if (windowRates.size > 12) {
+                windowRates.removeAt(0)
+            }
+
+            if (
+                adaptiveV2 &&
+                phase == FluxPhase.PRESSURE &&
+                now >= retryUntil
+            ) {
+                // Pressure cleared: re-derive concurrency from
+                // fresh evidence; never restore the obsolete
+                // pre-backoff trial (P04 SS02 RECOVER).
+                phase = FluxPhase.RECOVER
+            }
+
+            // F1.11: never emit NaN/Inf fractions from degenerate
+            // interval bounds into policy comparisons.
+            if (endExclusive <= 0L) return
+
             val fraction =
                 totalBytes.toDouble() / endExclusive
 
-            if (fraction >= 0.80) {
+            // F3.3 V2 FINISH: stop exploration when the
+            // estimated remaining time is too short for a
+            // trial to repay its startup cost (P04 SS02/SS08),
+            // not only at a fixed fraction.
+            val remainingBytes =
+                (endExclusive - totalBytes).coerceAtLeast(0L)
+
+            val etaSeconds =
+                if (smoothed > 0.0) {
+                    remainingBytes.toDouble() / smoothed
+                } else {
+                    Double.MAX_VALUE
+                }
+
+            if (
+                fraction >= 0.80 ||
+                (adaptiveV2 && etaSeconds < 12.0)
+            ) {
+
+                if (adaptiveV2) {
+                    phase = FluxPhase.FINISH
+                }
 
                 chunk = 2L * 1024 * 1024
 
@@ -719,7 +1338,70 @@ class FluxScheduler(
 
             if (trialWorkers > 0) {
 
-                if (rate < baseline * 1.06) {
+                if (adaptiveV2) {
+
+                    // F3.3 V2: noise-aware trial conclusion
+                    // (P04 SS05/SS06). The scheduler remains
+                    // the single concurrency authority; this
+                    // only decides KEEP/ROLLBACK/OBSERVE.
+                    val productive =
+                        active.values.count { it.rate > 0.0 }
+
+                    val decision = FluxTrialPolicy.evaluate(
+                        FluxTrialEvidence(
+                            baselineBytesPerSecond = baseline,
+                            trialBytesPerSecond = rate,
+                            baselineWorkers = trialWorkers,
+                            trialWorkers = target,
+                            productiveWorkers = productive,
+                            elapsedNs = now - trialStartNs,
+                            relativeNoise =
+                                FluxNoise.relativeNoise(
+                                    windowRates
+                                ),
+                            pressure = false,
+                            serverBackoff = false
+                        )
+                    )
+
+                    when (decision) {
+
+                        FluxTrialDecision.KEEP -> {
+
+                            cooldownUntil =
+                                now + 6_000_000_000L
+
+                            trialWorkers = 0
+                            stableWindows = 0
+                            phase = FluxPhase.CRUISE
+                        }
+
+                        FluxTrialDecision.ROLLBACK,
+                        FluxTrialDecision.BACKOFF -> {
+
+                            target = trialWorkers
+
+                            rollbackCount++
+
+                            cooldownUntil =
+                                now + 12_000_000_000L
+
+                            trialWorkers = 0
+                            stableWindows = 0
+                            phase = FluxPhase.CRUISE
+                        }
+
+                        FluxTrialDecision.OBSERVE -> {
+
+                            // SETTLE: newly started workers
+                            // have not had a fair window yet.
+                            // The policy deadline bounds this;
+                            // OBSERVE never extends forever.
+                            phase = FluxPhase.SETTLE
+                        }
+                    }
+
+                } else if (rate < baseline * 1.06) {
 
                     target = trialWorkers
 
@@ -728,14 +1410,17 @@ class FluxScheduler(
                     cooldownUntil =
                         now + 12_000_000_000L
 
+                    trialWorkers = 0
+                    stableWindows = 0
+
                 } else {
 
                     cooldownUntil =
                         now + 6_000_000_000L
-                }
 
-                trialWorkers = 0
-                stableWindows = 0
+                    trialWorkers = 0
+                    stableWindows = 0
+                }
 
             } else if (
                 previousRate > 0.0 &&
@@ -757,15 +1442,46 @@ class FluxScheduler(
                     fraction < 0.60
                 ) {
 
-                    baseline = smoothed
+                    // F3.3 V2: explore only when the expected
+                    // completion benefit repays startup cost
+                    // (P04 SS08). Predicted rate is bounded:
+                    // linear scaling capped at +50%.
+                    val candidate = target + 1
 
-                    trialWorkers = target
+                    val predictedRate = smoothed * minOf(
+                        candidate.toDouble() /
+                            maxOf(1, target).toDouble(),
+                        1.5
+                    )
 
-                    target++
+                    val savings =
+                        FluxExplorationBenefit
+                            .expectedSavingsSeconds(
+                                remainingBytes = remainingBytes,
+                                currentRate = smoothed,
+                                predictedRate = predictedRate,
+                                startupSeconds = 2.0,
+                                additionalCostSeconds = 0.5
+                            )
 
-                    peak = maxOf(peak, target)
+                    if (!adaptiveV2 || savings > 0.0) {
 
-                    stableWindows = 0
+                        baseline = smoothed
+
+                        trialWorkers = target
+
+                        target++
+
+                        peak = maxOf(peak, target)
+
+                        stableWindows = 0
+
+                        trialStartNs = now
+
+                        if (adaptiveV2) {
+                            phase = FluxPhase.SETTLE
+                        }
+                    }
 
                 } else if (
                     ratio < 0.60 &&

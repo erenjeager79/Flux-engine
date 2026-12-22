@@ -1,0 +1,644 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P06  title: FLUX FINISH — PREDICTIVE SLOW-TAIL REDISTRIBUTION (T06)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 06 ================
+
+FLUX FINISH
+PREDICTIVE SLOW-TAIL REDISTRIBUTION
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T06
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Minimize time between the point where available workers become idle and final useful transfer completion.
+
+Avoid unnecessary:
+- Tail requests.
+- Duplicate payload.
+- Discarded data.
+- Connection setup.
+- Cancellation.
+- Retry amplification.
+- Ownership fragmentation.
+
+Preserve exact range coverage and file integrity.
+
+========================================================
+02. EXISTING BEHAVIOR TO INSPECT
+========================================================
+
+Previously observed scheduler behavior:
+
+When unassigned work becomes exhausted, an idle worker may split an active lease.
+
+Candidates were selected using remaining work and estimated worker rates.
+
+Splitting used approximate midpoint division with minimum remaining-size thresholds.
+
+Investigate current source.
+
+Potential limitations:
+- Equal splitting assumes similar worker rates.
+- Helper startup cost may exceed possible benefit.
+- Existing original HTTP response may continue sending bytes after its logical lease becomes shorter.
+- New requests may consume the same shared capacity.
+- Excessive splits may increase turnaround overhead.
+- Late redistribution may create unnecessary fragments.
+- Scheduler candidate evaluation may duplicate aggregate calculations under the scheduler lock.
+
+Preserve the existing legalLiveSplitHasNoOverlap regression behavior or provide intentional equivalent coverage for an improved policy.
+
+========================================================
+03. TWO-WORKER COMPLETION MODEL
+========================================================
+
+Definitions:
+
+R = Remaining unreserved transferable bytes.
+A = Existing worker productive bytes per second.
+B = Helper predicted productive bytes per second.
+L = Helper startup delay in seconds.
+X = Bytes assigned to the helper.
+
+Without redistribution:
+
+T_original = R / A
+
+After redistribution:
+
+T_existing = (R - X) / A
+
+T_helper = L + X / B
+
+Completion occurs at:
+
+T_split = max(T_existing, T_helper)
+
+To approximately synchronize completion:
+
+(R - X) / A = L + X / B
+
+Solving:
+
+X = B * (R - A * L) / (A + B)
+
+Only profitable in the idealized model if:
+
+R > A * L
+
+If the original worker would finish before the helper becomes productive, do not split.
+
+The model assumes independent stable productive rates.
+
+Actual shared congestion and server limits may invalidate that assumption.
+
+========================================================
+04. NUMERICAL EXAMPLE
+========================================================
+
+R = 40,000,000 bytes.
+A = 2,000,000 bytes/second.
+B = 8,000,000 bytes/second.
+L = 0.5 seconds.
+
+Original completion:
+40,000,000 / 2,000,000 = 20 seconds.
+
+Optimal ideal helper assignment:
+8,000,000 * (40,000,000 - 1,000,000) divided by 10,000,000
+= 31,200,000 bytes.
+
+Original worker retains:
+8,800,000 bytes.
+
+Original completion:
+8,800,000 / 2,000,000 = 4.4 seconds.
+
+Helper completion:
+0.5 + 31,200,000 / 8,000,000 = 4.4 seconds.
+
+Idealized saving:
+15.6 seconds.
+
+This is theoretical, not a measured FLUX improvement.
+
+========================================================
+05. GENERALIZED SHARED CAPACITY MODEL
+========================================================
+
+A0 = Original rate before splitting.
+A1 = Predicted original rate after helper activation.
+B = Predicted helper rate after activation.
+
+During startup the original worker may continue at A0.
+
+RemainingAfterStartup = max(0, R - A0 * L)
+
+IdealHelperAssignment = RemainingAfterStartup * B / (A1 + B)
+
+PredictedCompletion = L + RemainingAfterStartup / (A1 + B)
+
+Use this generalized model when shared capacity or connection competition is expected.
+
+If total combined productive rate A1 + B does not meaningfully exceed A0, redistribution is unlikely to justify its cost.
+
+========================================================
+06. REFERENCE KOTLIN PREDICTIVE PLANNER
+========================================================
+
+package com.flux.engine
+
+import kotlin.math.floor
+
+data class FluxTailInput(
+    val transferableBytes: Long,
+    val originalRateBefore: Double,
+    val originalRateAfter: Double,
+    val helperRate: Double,
+    val helperStartupSeconds: Double,
+    val additionalCostSeconds: Double = 0.0
+)
+
+data class FluxTailConfig(
+    val minimumRetainedBytes: Long = 262_144L,
+    val minimumHelperBytes: Long = 262_144L,
+    val minimumSavingsSeconds: Double = 0.25,
+    val alignmentBytes: Long = 65_536L
+) {
+    init {
+        require(minimumRetainedBytes > 0L)
+        require(minimumHelperBytes > 0L)
+        require(alignmentBytes > 0L)
+        require(minimumSavingsSeconds.isFinite())
+        require(minimumSavingsSeconds >= 0.0)
+    }
+}
+
+data class FluxTailPlan(
+    val originalRemainingBytes: Long,
+    val helperBytes: Long,
+    val originalCompletionSeconds: Double,
+    val predictedCompletionSeconds: Double,
+    val predictedSavingsSeconds: Double
+)
+
+object FluxTailPlanner {
+
+    fun plan(
+        input: FluxTailInput,
+        config: FluxTailConfig = FluxTailConfig()
+    ): FluxTailPlan? {
+
+        val r = input.transferableBytes
+        val a0 = input.originalRateBefore
+        val a1 = input.originalRateAfter
+        val b = input.helperRate
+        val latency = input.helperStartupSeconds
+        val cost = input.additionalCostSeconds
+
+        if (r <= config.minimumRetainedBytes) {
+            return null
+        }
+
+        if (r - config.minimumRetainedBytes < config.minimumHelperBytes) {
+            return null
+        }
+
+        if (
+            !a0.isFinite() || a0 <= 0.0 ||
+            !a1.isFinite() || a1 <= 0.0 ||
+            !b.isFinite() || b <= 0.0 ||
+            !latency.isFinite() || latency < 0.0 ||
+            !cost.isFinite() || cost < 0.0
+        ) {
+            return null
+        }
+
+        val originalTime = r.toDouble() / a0
+
+        if (!originalTime.isFinite()) {
+            return null
+        }
+
+        if (latency >= originalTime) {
+            return null
+        }
+
+        val combinedRate = a1 + b
+
+        if (!combinedRate.isFinite() || combinedRate <= a0) {
+            return null
+        }
+
+        val afterStartup = r.toDouble() - a0 * latency
+
+        if (!afterStartup.isFinite() || afterStartup <= 0.0) {
+            return null
+        }
+
+        val idealHelper = afterStartup * (b / combinedRate)
+
+        if (!idealHelper.isFinite()) {
+            return null
+        }
+
+        val maximumHelper = r - config.minimumRetainedBytes
+
+        val boundedHelper = minOf(floor(idealHelper).toLong(), maximumHelper)
+
+        val helper = boundedHelper - boundedHelper % config.alignmentBytes
+
+        if (helper < config.minimumHelperBytes) {
+            return null
+        }
+
+        val retained = r - helper
+
+        val existingAtStartup = maxOf(0.0, retained.toDouble() - a0 * latency)
+
+        val existingCompletion = if (existingAtStartup == 0.0) {
+            retained.toDouble() / a0
+        } else {
+            latency + existingAtStartup / a1
+        }
+
+        val helperCompletion = latency + helper.toDouble() / b
+
+        val predicted = maxOf(existingCompletion, helperCompletion) + cost
+
+        if (!predicted.isFinite()) {
+            return null
+        }
+
+        val savings = originalTime - predicted
+
+        if (!savings.isFinite() || savings <= 0.0 || savings < config.minimumSavingsSeconds) {
+            return null
+        }
+
+        return FluxTailPlan(
+            originalRemainingBytes = retained,
+            helperBytes = helper,
+            originalCompletionSeconds = originalTime,
+            predictedCompletionSeconds = predicted,
+            predictedSavingsSeconds = savings
+        )
+    }
+}
+
+This planner proposes a size only.
+
+It does not transfer ownership.
+
+Its rate estimates must be conservative and validated against actual observed behavior.
+
+========================================================
+07. COST AND UNCERTAINTY
+========================================================
+
+AdditionalCostSeconds may include estimated:
+- Request scheduling delay not included in startup.
+- Additional processing.
+- Expected discarded-payload cost.
+- Retry risk.
+- Server pressure.
+- Connection disruption.
+- Measurement uncertainty allowance.
+
+Do not double-count startup delay.
+
+Do not assume spare workers imply spare bandwidth.
+
+Do not assume recently fast workers retain their previous throughput after network conditions change.
+
+Evaluate profitability against conservative rate estimates and relevant uncertainty.
+
+Reject speculative splitting when expected savings are insignificant.
+
+========================================================
+08. EXCLUSIVE OWNERSHIP TRANSFER
+========================================================
+
+This section is mandatory.
+
+An active range may contain:
+Already committed bytes.
+Reserved but not yet successfully written bytes.
+Unreserved remaining bytes.
+
+Only the unreserved suffix may be considered for immediate transfer.
+
+Conceptually:
+
+Original lease:
+[start, committed)           Successfully written.
+[committed, reservedEnd)     Outstanding reservations or writes.
+[reservedEnd, oldEnd)        Unreserved suffix.
+
+A legal split boundary must satisfy:
+
+reservedEnd <= splitPoint < oldEnd
+
+After coordinated transfer:
+
+Original lease becomes:
+[start, splitPoint)
+
+Helper lease becomes:
+[splitPoint, oldEnd)
+
+Never use an optimistic committed marker as proof that an in-flight positional write no longer exists.
+
+If multiple outstanding reservations are permitted, use the full reservation ledger rather than assuming a single contiguous reservation boundary.
+
+========================================================
+09. ATOMIC SPLIT TRANSACTION
+========================================================
+
+Under the authoritative scheduler coordination:
+
+1. Revalidate transfer generation.
+2. Revalidate original lease identity.
+3. Verify original worker remains active.
+4. Verify helper permit remains available.
+5. Verify server backoff has not occurred.
+6. Verify resource identity remains unchanged.
+7. Read current unreserved boundaries.
+8. Recalculate or revalidate split profitability.
+9. Ensure boundary does not intersect reservations.
+10. Allocate unique helper lease identity.
+11. Shorten original ownership.
+12. Register helper ownership.
+13. Update scheduler state.
+14. Notify eligible workers immediately.
+15. Release coordination before network operations.
+
+Never perform HTTP execution or blocking disk writes while holding scheduler ownership locks.
+
+Ensure exception-safe ownership registration.
+
+If helper scheduling fails, return helper ownership to pending work without losing any interval.
+
+Do not leave shortened original ownership with an unregistered suffix.
+
+========================================================
+10. EXISTING RESPONSE BODY PROBLEM
+========================================================
+
+HTTP does not generally allow changing an already issued Range response's server-side end boundary.
+
+Shortening local ownership does not automatically shorten the server response.
+
+The original server may still transmit bytes belonging to the newly assigned helper.
+
+Required precautions:
+- Recheck current lease ownership before reservation.
+- Recheck allowed write length after each blocking read.
+- Never write bytes beyond the shortened boundary.
+- Count excess payload as discarded, not useful.
+- Close the original response when its owned boundary has been reached.
+- Measure connection reuse consequences.
+- Distinguish HTTP/1.1 and HTTP/2 behavior.
+- Do not assume early close preserves the connection.
+- Do not assume early cancellation is inexpensive.
+
+Compare:
+A. Cooperative live splitting.
+B. Waiting for bounded existing ranges to finish.
+C. Early allocation of smaller terminal ranges.
+D. Selective splitting only for severe predicted tails.
+
+The best implementation may combine these techniques.
+
+========================================================
+11. MULTIPLE HELPER EXTENSION
+========================================================
+
+Do not initially implement unrestricted recursive splits.
+
+For an idealized active worker A and helper workers with estimated rates Bi and startup delays Li:
+
+Completion time T approximately satisfies:
+
+R = A*T + sum(Bi * max(0, T - Li))
+
+This equation assumes stable independent capacities.
+
+A candidate T can be solved through bounded monotonic binary search where the model applies.
+
+Each useful helper would receive approximately:
+
+Xi = Bi * max(0, T - Li)
+
+Apply minimum work, uncertainty and concurrency limits.
+
+This is a later controlled experiment.
+
+Begin with a single helper.
+
+Do not permit recursive redistribution storms.
+
+Limit outstanding helper operations.
+
+Measure actual cost before extending the algorithm.
+
+========================================================
+12. REFERENCE UNIT TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FluxTailPlannerTest {
+
+    private val idealConfig = FluxTailConfig(
+        minimumRetainedBytes = 1L,
+        minimumHelperBytes = 1L,
+        minimumSavingsSeconds = 0.0,
+        alignmentBytes = 1L
+    )
+
+    @Test
+    fun weightedSplitMatchesIdealExample() {
+        val plan = FluxTailPlanner.plan(
+            FluxTailInput(
+                transferableBytes = 40_000_000L,
+                originalRateBefore = 2_000_000.0,
+                originalRateAfter = 2_000_000.0,
+                helperRate = 8_000_000.0,
+                helperStartupSeconds = 0.5
+            ),
+            idealConfig
+        )
+
+        assertNotNull(plan)
+        val p = requireNotNull(plan)
+
+        assertEquals(31_200_000L, p.helperBytes)
+        assertEquals(8_800_000L, p.originalRemainingBytes)
+        assertEquals(4.4, p.predictedCompletionSeconds, 0.000001)
+        assertEquals(15.6, p.predictedSavingsSeconds, 0.000001)
+    }
+
+    @Test
+    fun rejectsHelperThatArrivesTooLate() {
+        val plan = FluxTailPlanner.plan(
+            FluxTailInput(1_000_000L, 10_000_000.0, 10_000_000.0, 20_000_000.0, 1.0),
+            idealConfig
+        )
+        assertNull(plan)
+    }
+
+    @Test
+    fun sharedCapacityWithoutGainRejectsSplit() {
+        val plan = FluxTailPlanner.plan(
+            FluxTailInput(40_000_000L, 10_000_000.0, 5_000_000.0, 5_000_000.0, 0.1),
+            idealConfig
+        )
+        assertNull(plan)
+    }
+
+    @Test
+    fun excessiveExtraCostRejectsSplit() {
+        val plan = FluxTailPlanner.plan(
+            FluxTailInput(40_000_000L, 2_000_000.0, 2_000_000.0, 8_000_000.0, 0.5, 20.0),
+            idealConfig
+        )
+        assertNull(plan)
+    }
+
+    @Test
+    fun successfulPlanConservesBytes() {
+        val total = 123_456_789L
+
+        val plan = requireNotNull(
+            FluxTailPlanner.plan(
+                FluxTailInput(total, 3_000_000.0, 3_000_000.0, 9_000_000.0, 0.2)
+            )
+        )
+
+        assertEquals(total, plan.originalRemainingBytes + plan.helperBytes)
+        assertTrue(plan.originalRemainingBytes > 0L)
+        assertTrue(plan.helperBytes > 0L)
+    }
+
+    @Test
+    fun malformedRateRejectsSplit() {
+        val plan = FluxTailPlanner.plan(
+            FluxTailInput(40_000_000L, Double.NaN, 2_000_000.0, 8_000_000.0, 0.5)
+        )
+        assertNull(plan)
+    }
+}
+
+========================================================
+13. INTEGRATION AND CONCURRENCY TESTS
+========================================================
+
+Test actual ownership rather than planner arithmetic alone.
+
+Mandatory scenarios:
+- Split while original worker is blocked in read.
+- Split while original worker has reserved write bytes.
+- Split immediately before original worker completion.
+- Original worker fails after helper assignment.
+- Helper fails before first useful byte.
+- Both workers fail.
+- Task pauses during redistribution.
+- Task cancels during redistribution.
+- Resource identity changes after split.
+- HTTP 200 received by helper instead of 206.
+- Retry-After during helper activation.
+- Storage failure affecting either worker.
+- Repeated simultaneous helper requests.
+- Partial positional write during split.
+- Helper assignment rejected after permit withdrawal.
+- Stale generation callback following restart.
+- Network change during split.
+- Server sends bytes beyond shortened ownership.
+
+Assert:
+No missing range.
+No duplicate useful progress.
+No overlapping writes.
+No stale write acceptance.
+No premature completion.
+No invalid durable checkpoint.
+No uncontrolled cancellation.
+No leaked response bodies.
+
+Verify every successful controlled download using known contents and expected checksum.
+
+========================================================
+14. TAIL PERFORMANCE METRICS
+========================================================
+
+Record:
+Time at 50 percent.
+Time at 80 percent.
+Time at 85 percent.
+Time at 90 percent.
+Time at 95 percent.
+Time at 99 percent.
+Actual transfer completion.
+Final verification.
+Final publication.
+
+Compute:
+
+Final10PercentSeconds = TransferFinished - At90Percent
+Final5PercentSeconds = TransferFinished - At95Percent
+TailFraction = Final10PercentSeconds / TransferDuration
+TailNormalizedSlowdown = TailFraction / 0.10
+
+Example:
+A final 10 percent requiring 30 percent of total transfer duration produces a normalized slowdown of 3.
+
+This indicates a possible tail issue, not proof of its cause.
+
+Also measure:
+Idle worker time near completion.
+Number of split proposals.
+Number of accepted splits.
+Number of rejected splits.
+Predicted split savings.
+Observed post-split completion.
+Discarded payload.
+Additional requests.
+Connection reuse consequences.
+
+Do not claim actual saved seconds from the prediction alone.
+
+Use paired experiments or controlled simulation to estimate genuine improvement.
+
+========================================================
+15. IMPLEMENTATION ORDER
+========================================================
+
+T06.01 Inspect existing live-split implementation.
+T06.02 Establish ownership invariant tests.
+T06.03 Add accurate tail measurement.
+T06.04 Implement pure predictive planner.
+T06.05 Verify numerical and randomized properties.
+T06.06 Run policy in observation-only mode.
+T06.07 Compare proposed and existing split decisions.
+T06.08 Introduce controlled single-helper integration.
+T06.09 Test every relevant cancellation ordering.
+T06.10 Compare real completion performance.
+T06.11 Retain or reject predictive redistribution.
+T06.12 Evaluate multiple helpers only if justified.
+
+Do not remove working ownership safeguards.
+
+================= END FLUX PACKAGE 06 =================

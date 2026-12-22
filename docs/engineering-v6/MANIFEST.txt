@@ -1,0 +1,69 @@
+FLUX ENGINE — V6.0 / V6.1 PACKAGE ARCHIVE MANIFEST
+==================================================
+
+Source of packages ...... delivered conversation messages, 2026-12-20
+Archive form ............ plain-text .txt, one file per package
+Fidelity ................ RECONSTRUCTED from the delivered messages.
+                          These are NOT the original bytes. Wording is
+                          reproduced as delivered, whitespace normalized
+                          (the source was double-spaced; blank lines between
+                          every line were collapsed). No content removed.
+                          The authoritative text remains the original message.
+Duplicates note ......... P03 was delivered with a second embedded copy
+                          starting mid-section 13; P11 was delivered twice
+                          in full. Each archive file holds ONE canonical copy.
+Canonical machine forms . docs/engineering-v6/SPEC-DIGEST.md
+                          docs/engineering-v6/backlog.yaml
+                          docs/engineering-v6/packages.index.yaml
+
+-------------------------------------------------------------------------------
+STATUS
+-------------------------------------------------------------------------------
+P00  MASTER ENGINEERING CONTINUATION DIRECTIVE V6.0 ................. ARCHIVED
+P01  PROJECT MEMORY AND CONTINUATION DOSSIER ........................ ARCHIVED
+P02  MASTER ENGINEERING INTELLIGENCE PROTOCOL V6.0 ................... ARCHIVED
+P03  FLUX BURST — startup critical path (T01) ........................ ARCHIVED
+P04  FLUX ADAPTIVE V2 — discovery and saturation (T02-T04) ........... ARCHIVED
+P05  FLUX RANGE V2 — duration-targeted segmentation (T05) ............ ARCHIVED
+P06  FLUX FINISH — predictive slow-tail redistribution (T06) ......... ARCHIVED
+P07  FLUX TRANSPORT — connection/HTTP/network (T07) .................. ARCHIVED
+P08  FLUX BUFFER — memory, storage, backpressure (T08) ............... ARCHIVED
+P09  FLUX LEARN V2 — local performance intelligence (T09) ............ ARCHIVED
+P10  FLUX BENCH — scientific measurement (T10) ....................... ARCHIVED
+P11  FLUX LAB — simulation and fault injection (T11) ................. ARCHIVED
+P12  FLUX CONTROLLER — lifecycle and concurrency (T12) ............... ARCHIVED
+P13  FLUX RECOVERY — persistence and crash recovery (T13-T14) ........ ARCHIVED
+P14  FLUX BACKGROUND — Android execution (T15) ....................... ARCHIVED
+P15  FLUX STORAGE — recoverable publication (T16) .................... NOT ARCHIVED
+P16  FLUX INTERFACE — professional UX (T17-T18) ...................... NOT ARCHIVED
+P17  FLUX ADVANCED TRANSPORT — Cronet/HTTP-3/native (T19) ............ NOT ARCHIVED
+P18  FLUX ENGINEERING GUARDIAN — verification automation ............. NOT ARCHIVED
+P19  MASTER INTEGRATION / DELIVERY CONTRACT (T20) .................... NOT ARCHIVED
+P20  INTEGRATION AMENDMENT V6.1 — five cross-system corrections ...... ARCHIVED
+
+Why P15-P19 are NOT ARCHIVED: their delivered text is no longer present in the
+working context available to this archiving session. Only their titles, task
+mapping and a one-line description survive. Reproducing them from those
+fragments would fabricate package content, which the evidence contract forbids.
+They remain un-archived until the text is re-delivered.
+
+-------------------------------------------------------------------------------
+PRECEDENCE (from P20)
+-------------------------------------------------------------------------------
+P20 supersedes conflicting reference designs in P12, P13, P14, P15, P16 and P19.
+V5.0 requirements remain mandatory. P20 does not supersede P00-P11 wholesale;
+it corrects the publication, identity and lifecycle designs those packages share.
+
+-------------------------------------------------------------------------------
+INTEGRITY
+-------------------------------------------------------------------------------
+Per-file MD5 is recorded at upload time and re-verified against the local
+workspace copy. A mismatch means the upload or the local file changed; do not
+trust the archived copy until it is explained.
+
+-------------------------------------------------------------------------------
+WHAT THESE FILES ARE NOT
+-------------------------------------------------------------------------------
+They are not evidence of implementation, testing, or delivery. Implementation
+status lives in backlog.yaml and only advances with a CI run id, a named test
+suite, or an owner device report.
