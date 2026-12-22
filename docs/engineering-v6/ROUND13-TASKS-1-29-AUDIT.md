@@ -427,3 +427,28 @@ awaits the 4 minimal asks (prompt Task 33).
 
 Evidence levels: fixes CI-proven at floor 496 (runs pending final tip
 confirmation in this addendum's commit); SS-A instance DEVICE-UNVERIFIED.
+
+## Round-13 addendum 3 — Task-34 wave 1 + coverage gate + Tasks 39–40 readiness
+
+Executed autonomously on owner "Next" (absolute autonomous mode), still
+inside evidence gates: every fix below is code-audit-proven and needs no
+owner artifact to justify; SS-A instance verdict remains Task-33-gated.
+
+- **Wave 1 (`798d651`, CI `51056206728` SUCCESS floor 498; first attempt
+  `51055184465` failed on KSP plugin-resolution infra flake, redispatch
+  green — no code involvement):** share/paste queues behind a pending
+  resume offer (Task 22 cell); reattach branch prefills link from
+  persisted session (Task 6 gap); `SESSION_SAVE_FAILED` +
+  `SETTINGS_READ_FAILED` journal events (Task 9 gaps 1–2); stage status
+  names the direct fallback reason user-visibly (Task 9 gap 3). Tests:
+  share-behind-offer Robolectric, reattach-prefill Robolectric.
+- **Coverage gate (`47ef55e`):** publication requires persisted-resume ∪
+  engine coverage intervals to span the server total
+  (`FluxCoverage.isComplete`, clamped) — holes class closed at ledger
+  level (same-length zero-hole files now rejected with stage preserved,
+  journal `COVERAGE_INCOMPLETE`). Remaining hole risk is ledger-internal
+  (bytes marked written but not) — engine property tests remain the proof.
+- **Tasks 39–40 docs:** `F7.1-BENCHMARK-PROTOCOL.md` (ABBA sheet, integrity
+  void rule, recomputed averages) and `F8.5-RC-READINESS.md` (gate lines
+  with evidence; BLOCKING: F4.11/F7.1/F7.2 device evidence + owner signing
+  identity/version decision). Statuses unchanged: readiness ≠ execution.
