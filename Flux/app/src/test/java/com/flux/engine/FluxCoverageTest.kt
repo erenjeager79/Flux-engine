@@ -46,6 +46,36 @@ class FluxCoverageTest {
     }
 
     @Test
+    fun resumeUnionCompletesAcrossPersistedAndNew() {
+
+        // Round 13 (Task 32): publication unions the
+        // persisted resume coverage with the engine's
+        // fresh intervals. Shuffled/overlapping union
+        // spanning the total is complete; the same union
+        // with a middle hole is not.
+        val persisted = listOf(
+            FluxCoverageInterval(0L, 400L)
+        )
+        val fresh = listOf(
+            FluxCoverageInterval(600L, 1000L),
+            FluxCoverageInterval(400L, 650L)
+        )
+
+        assertTrue(
+            FluxCoverage.isComplete(
+                1000L, persisted + fresh
+            )
+        )
+        assertFalse(
+            FluxCoverage.isComplete(
+                1000L,
+                persisted +
+                    listOf(FluxCoverageInterval(700L, 1000L))
+            )
+        )
+    }
+
+    @Test
     fun legitimateEmptyResourceHasCompleteCoverage() {
         assertTrue(FluxCoverage.isComplete(0L, emptyList()))
     }

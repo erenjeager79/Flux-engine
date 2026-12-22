@@ -3242,6 +3242,54 @@ class MainActivity : Activity() {
 
                 preserveStage = true
 
+                // Round 13 (Task 32 holes class): the
+                // server-total expectation catches
+                // truncation, but a same-length file with
+                // zero-filled holes would pass every size
+                // check. Require the union of persisted
+                // resume coverage and the engine's own
+                // coverage intervals to span the full
+                // server total before verifying/publishing
+                // anything. Failure preserves the stage
+                // (preserveStage above) for resume/repair.
+                if (stageSize > 0L) {
+
+                    val unionCoverage =
+                        (resume?.coverage.orEmpty() +
+                            task.snapshotCoverage())
+                            .filter {
+                                it.start < stageSize
+                            }
+                            .map {
+                                FluxCoverageInterval(
+                                    it.start,
+                                    minOf(
+                                        it.endExclusive,
+                                        stageSize
+                                    )
+                                )
+                            }
+
+                    if (!FluxCoverage.isComplete(
+                            stageSize, unionCoverage
+                        )
+                    ) {
+
+                        journal(
+                            "COVERAGE_INCOMPLETE",
+                            "total=$stageSize " +
+                                "covered=" +
+                                FluxCoverage.coveredBytes(
+                                    unionCoverage
+                                )
+                        )
+
+                        error(
+                            "Incomplete transfer coverage"
+                        )
+                    }
+                }
+
                 val integrity = if (directMode) {
 
                     // Direct destination holds the bytes:
