@@ -14,6 +14,16 @@
 #
 # Rule: no task is COMPLETED while any dep is unfinished, and no L3 claim may be
 # derived from CI/L1/L2 evidence (SPEC-DIGEST §6).
+#
+# COMPLETE-claim gate (round-13, NEXT-SESSION-PROMPT Task 29): a task may be
+# marked COMPLETE only with ALL of: (1) a real entry point (manifest/UI/caller),
+# (2) the decision path actually reads the feature (grep-verified, not modeled),
+# (3) integrated-path tests, (4) green CI on the exact tip SHA, (5) L3 device
+# evidence where the task requires it. Each claim must cite its evidence ids
+# (run id / test file / device report section). Model-class + unit test alone
+# is NOT completion -> mark COMPLETE* with a `note:` field listing the residual
+# (precedents: F5.3 ceiling-only wiring, F5.6 unwired limiter, F4.8 unwired
+# network monitor — see ROUND13-TASKS-1-29-AUDIT.md).
 
 schema: flux.engineering.backlog
 version: 1
@@ -403,6 +413,7 @@ tasks:
     evidence: [CI, L3]
     gate: [N-07, N-08]
     status: COMPLETE
+    note: "Round-13 audit (Tasks 3/21): FluxNetworkMonitor is never instantiated in production; FluxBootReceiver uses snapshotOf and passes wifiOnly=false literal; engine-path enforcement currently comes from round-12 network-loss parking, not this policy. COMPLETE* per round-13 gate." 
 
   - id: F4.9
     phase: 4
