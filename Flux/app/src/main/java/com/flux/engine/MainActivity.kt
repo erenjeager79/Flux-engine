@@ -318,6 +318,18 @@ class MainActivity : Activity() {
                 )
 
             } catch (_: Exception) {
+
+                // Round 13 (Task 9): a failed checkpoint
+                // save was previously invisible (empty
+                // catch) — BUG-R5's suspect link #1. The
+                // journal is the only store of truth here,
+                // so record the failure; journal() itself
+                // never throws.
+                journal(
+                    "SESSION_SAVE_FAILED",
+                    "source=$source " +
+                        "host=${journalHost(url)}"
+                )
             }
         }
     }
@@ -368,10 +380,16 @@ class MainActivity : Activity() {
 
             input.setText(parsed.valid.first())
 
-            if (engine == null && queueItems.isEmpty()) {
+            if (engine == null && queueItems.isEmpty() &&
+                pendingResume == null
+            ) {
 
                 // Idle: first link starts now, the
-                // rest wait FIFO behind it.
+                // rest wait FIFO behind it. A pending
+                // resume offer also blocks the slot
+                // (round-13 Task 22): shared/pasted links
+                // queue behind it instead of silently
+                // starting fresh over the offered resume.
                 val rest = parsed.valid.drop(1)
 
                 queueItems.addAll(
@@ -949,6 +967,33 @@ class MainActivity : Activity() {
 
         // Phase 9: show the reattached transfer + waiting
         // queue (and prefill the link field — round-5 bundle).
+        //
+        // Round 13 (Task 6 gap): the reattach branch never
+        // actually prefilled (activeSessionUrl is null on a
+        // fresh Activity instance). The persisted session
+        // carries the final URL from transfer start, so
+        // prefill from there exactly like the offer branch.
+        val persistedSession = try {
+
+            FluxTransferSessionStore.load(
+                sessionDir()
+            )
+
+        } catch (_: Exception) {
+
+            null
+        }
+
+        if (persistedSession != null) {
+
+            activeSessionUrl = persistedSession.url
+
+            if (input.text.isEmpty()) {
+
+                input.setText(persistedSession.url)
+            }
+        }
+
         activeSessionUrl?.let { activeQueueName =
             queueDisplayName(it) }
         refreshQueueUi()
@@ -1051,6 +1096,15 @@ class MainActivity : Activity() {
                         .maximumAutoWorkers
 
             } catch (_: Exception) {
+
+                // Round 13 (Task 9/P-4): falling back to
+                // the default ceiling silently hid
+                // DataStore failures. Record it; the
+                // default still applies.
+                journal(
+                    "SETTINGS_READ_FAILED",
+                    "ceiling=default16"
+                )
             }
         }
 
@@ -2910,7 +2964,14 @@ class MainActivity : Activity() {
 
                                 } else {
 
-                                    "Downloading to private stage"
+                                    // Round 13 (Task 9/17):
+                                    // name the fallback so
+                                    // the owner never again
+                                    // has to guess why a
+                                    // transfer is staging.
+                                    "Downloading to private " +
+                                        "stage (direct " +
+                                        "destination unavailable)"
                                 }
 
                             diagnostics.text =

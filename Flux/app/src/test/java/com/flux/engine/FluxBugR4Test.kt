@@ -213,4 +213,52 @@ class FluxBugR4Test {
             controller.close()
         }
     }
+    @Test
+    fun reattachPrefillsLinkFromPersistedSession() {
+
+        // Round 13 (Task 6 gap): when the process survived
+        // (running engine reattach branch), the link field
+        // must be prefilled from the persisted session —
+        // the offer branch always did this, the reattach
+        // branch never did.
+        val session = seedSession()
+
+        val engine = FluxTaskRegistry.controller.start(
+            FluxTaskConfig(
+                client = okhttp3.OkHttpClient()
+            )
+        )
+
+        var controller:
+            org.robolectric.android.controller.ActivityController<MainActivity>? =
+            null
+
+        try {
+
+            controller = Robolectric
+                .buildActivity(MainActivity::class.java)
+                .create()
+
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
+            val input = findUrlInput(
+                controller.get().window.decorView
+            )
+
+            assertNotNull("url input expected", input)
+
+            assertEquals(
+                session.url,
+                input!!.text.toString()
+            )
+
+        } finally {
+
+            controller?.close()
+
+            engine.cancel()
+            FluxTaskRegistry.controller.finish(engine)
+        }
+    }
 }

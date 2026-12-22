@@ -46,6 +46,17 @@ class FluxShareIntentTest {
         FluxTransferQueueStore.clear(dir)
         FluxDownloadHistoryStore.clear(dir)
         FluxTransferSessionStore.clear(dir)
+
+        // Round 13: also remove any seeded stage file so
+        // a resume offer can never leak into the
+        // blank-share test below.
+        val app = RuntimeEnvironment.getApplication()
+        java.io.File(
+            java.io.File(
+                app.noBackupFilesDir, "transfer-stage"
+            ),
+            FluxTransferSessionStore.STAGE_FILE_NAME
+        ).delete()
     }
 
     private fun hasTextContaining(
@@ -139,5 +150,84 @@ class FluxShareIntentTest {
         } finally {
             controller.close()
         }
+    }
+
+    @Test
+    fun sharedLinkQueuesBehindPendingResumeOffer() {
+
+        // Round 13 (Task 22): a share arriving while a
+        // durable resume is merely OFFERED must queue
+        // behind the offer, not start fresh over it.
+        // The offer survives (Resume button), the shared
+        // link persists in the FIFO queue.
+        val app = RuntimeEnvironment.getApplication()
+        val dir = storeDir()
+
+       seedOfferSession(dir, app)
+
+        val controller = Robolectric
+            .buildActivity(
+                MainActivity::class.java,
+                shareIntent(
+                    "https://example.com/shared2.bin"
+                )
+            )
+            .create()
+
+        try {
+
+            org.robolectric.shadows.ShadowLooper
+                .idleMainLooper()
+
+            val queued = FluxTransferQueueStore
+                .load(dir)
+                .map { it.url }
+
+            assertTrue(
+                "shared link must persist in queue; " +
+                    "was: $queued",
+                queued.contains(
+                    "https://example.com/shared2.bin"
+                )
+            )
+
+            assertTrue(
+                "resume offer must survive the share",
+                hasTextContaining(
+                    controller.get()
+                        .window.decorView,
+                    "Resume Download"
+                )
+            )
+
+        } finally {
+            controller.close()
+        }
+    }
+
+    private fun seedOfferSession(dir: File, app: android.app.Application) {
+
+        val stageDir = java.io.File(
+            app.noBackupFilesDir, "transfer-stage"
+        )
+        stageDir.mkdirs()
+        java.io.File(
+            stageDir,
+            FluxTransferSessionStore.STAGE_FILE_NAME
+        ).writeBytes(ByteArray(400))
+
+        FluxTransferSessionStore.save(
+            dir,
+            FluxTransferSession(
+                url = "https://example.com/resume.bin",
+                etag = "\"fixture-v1\"",
+                totalBytes = 1000L,
+                stageFileName =
+                    FluxTransferSessionStore.STAGE_FILE_NAME,
+                coverage = listOf(
+                    FluxCoverageInterval(0L, 400L)
+                )
+            )
+        )
     }
 }
