@@ -65,6 +65,55 @@ object FluxContentSniffer {
         return "$stem.${type.extension}" to type
     }
 
+    /**
+     * Round 13 (SS-A Dark file): confident offset-0 magic
+     * contradicting a container extension, limited to the
+     * archive/video families where the mislabel breaks the
+     * file outright:
+     *  - EBML/ISO-BMFF bytes named ".zip" -> video extension
+     *    (a zip-named MKV can neither play nor extract)
+     *  - ZIP bytes named ".mkv"/".webm"/".mp4"/".mov" -> ".zip"
+     * Genuine containers never match: PK magic keeps ".zip",
+     * EBML keeps ".mkv"/".webm", APK (zip family) untouched.
+     * Only offset-0 signatures count, so media payload bytes
+     * later in the file can never trigger this.
+     */
+    fun contradictionCorrection(
+        currentName: String,
+        prefix: ByteArray
+    ): Pair<String, SniffedType>? {
+
+        val dot = currentName.lastIndexOf('.')
+        if (dot <= 0) return null
+
+        val ext = currentName
+            .substring(dot + 1).lowercase()
+        val stem = currentName.substring(0, dot)
+
+        if (stem.isBlank()) return null
+
+        val type = sniff(prefix) ?: return null
+
+        val videoExtensions = setOf(
+            "mkv", "webm", "mp4", "mov"
+        )
+
+        val mislabeled = when {
+
+            ext == "zip" &&
+                type.extension in videoExtensions -> true
+
+            ext in videoExtensions &&
+                type.extension == "zip" -> true
+
+            else -> false
+        }
+
+        if (!mislabeled) return null
+
+        return "$stem.${type.extension}" to type
+    }
+
     fun sniff(prefix: ByteArray): SniffedType? {
 
         if (prefix.size < 4) return null

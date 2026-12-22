@@ -2265,6 +2265,16 @@ class MainActivity : Activity() {
                 }
             }
 
+            fun needsSniff(
+                extension: String?
+            ): Boolean =
+                extension == null ||
+                    extension == "bin" ||
+                    extension in setOf(
+                        "zip", "mkv", "webm",
+                        "mp4", "mov", "m4v"
+                    )
+
             fun sniffCorrectedName(
                 current: String,
                 prefix: ByteArray?
@@ -2276,10 +2286,18 @@ class MainActivity : Activity() {
                     return null
                 }
 
+                // Round 13 (SS-A): generic names take the
+                // plain correction; container names whose
+                // extension confidently contradicts the
+                // offset-0 magic (zip-named MKV, video-named
+                // zip) take the contradiction correction.
                 val corrected =
                     FluxContentSniffer.correctedName(
                         current, prefix
-                    ) ?: return null
+                    ) ?: FluxContentSniffer
+                        .contradictionCorrection(
+                            current, prefix
+                        ) ?: return null
 
                 return FluxSafeName.sanitize(
                     corrected.first
@@ -2385,9 +2403,7 @@ class MainActivity : Activity() {
                     val provisionalExt =
                         extensionOf(provisional)
 
-                    if (provisionalExt == null ||
-                        provisionalExt == "bin"
-                    ) {
+                    if (needsSniff(provisionalExt)) {
 
                         val corrected =
                             sniffCorrectedName(
@@ -2542,9 +2558,7 @@ class MainActivity : Activity() {
                 // hosts; sniff the payload magic instead.
                 val resolvedExt = extensionOf(name)
 
-                if (resolvedExt == null ||
-                    resolvedExt == "bin"
-                ) {
+                if (needsSniff(resolvedExt)) {
 
                     val corrected = sniffCorrectedName(
                         name, peekPrefix(response)
@@ -3002,9 +3016,7 @@ class MainActivity : Activity() {
                     // with the sniffed payload magic.
                     val renameExt = extensionOf(name)
 
-                    if (renameExt == null ||
-                        renameExt == "bin"
-                    ) {
+                    if (needsSniff(renameExt)) {
 
                         val corrected =
                             sniffCorrectedName(
@@ -3080,9 +3092,7 @@ class MainActivity : Activity() {
                 // only: any failure keeps the old name.
                 val storedExt = extensionOf(actualName)
 
-                if (storedExt == null ||
-                    storedExt == "bin"
-                ) {
+                if (needsSniff(storedExt)) {
 
                     try {
 

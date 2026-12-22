@@ -266,4 +266,95 @@ class FluxContentSnifferTest {
             )?.first
         )
     }
+
+    @Test
+    fun zipNamedVideoMagicIsCorrected() {
+
+        // SS-A shape: MKV payload under a .zip name can
+        // neither play nor extract — magic must win.
+        val ebml = raw(0x1A, 0x45, 0xDF, 0xA3) +
+            ascii("....matroska....")
+
+        val corrected =
+            FluxContentSniffer.contradictionCorrection(
+                "Dark S01E01 x265.zip", ebml
+            )
+
+        assertEquals(
+            "Dark S01E01 x265.mkv", corrected?.first
+        )
+        assertEquals(
+            "video/x-matroska",
+            corrected?.second?.mimeType
+        )
+
+        val webm = raw(0x1A, 0x45, 0xDF, 0xA3) +
+            ascii("....webm....")
+
+        assertEquals(
+            "clip.webm",
+            FluxContentSniffer.contradictionCorrection(
+                "clip.zip", webm
+            )?.first
+        )
+
+        assertEquals(
+            "clip.mp4",
+            FluxContentSniffer.contradictionCorrection(
+                "clip.zip", mp4()
+            )?.first
+        )
+    }
+
+    @Test
+    fun videoNamedZipMagicCorrectedGenuinePreserved() {
+
+        // Genuine zip container named as video -> .zip.
+        assertEquals(
+            "bundle.zip",
+            FluxContentSniffer.contradictionCorrection(
+                "bundle.mkv",
+                zipWithFirstEntry("hello.txt")
+            )?.first
+        )
+
+        // Genuine containers are never "corrected" away.
+        assertNull(
+            FluxContentSniffer.contradictionCorrection(
+                "archive.zip",
+                zipWithFirstEntry("hello.txt")
+            )
+        )
+        assertNull(
+            FluxContentSniffer.contradictionCorrection(
+                "movie.mkv",
+                raw(0x1A, 0x45, 0xDF, 0xA3) +
+                    ascii("....matroska....")
+            )
+        )
+        assertNull(
+            FluxContentSniffer.contradictionCorrection(
+                "movie.mp4", mp4()
+            )
+        )
+
+        // APK (zip family) naming is untouched.
+        assertNull(
+            FluxContentSniffer.contradictionCorrection(
+                "app.zip",
+                zipWithFirstEntry("AndroidManifest.xml")
+            )
+        )
+
+        // Plain correction path still refuses real exts,
+        // including a contradictory .zip (that is the
+        // contradiction path's job, tested above).
+        assertNull(
+            FluxContentSniffer.correctedName(
+                "Dark.zip",
+                raw(0x1A, 0x45, 0xDF, 0xA3) +
+                    ascii("....matroska....")
+            )
+        )
+    }
 }
