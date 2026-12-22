@@ -271,17 +271,46 @@ class FluxQueueUiTest {
 
             // AlertController.ButtonHandler posts the
             // click as a Handler message; it only runs
-            // when the looper idles AFTER the click
+            // when the looper drains AFTER the click
             // (CI evidence: listeners present, but the
             // removal handler never fired without this).
-            org.robolectric.shadows.ShadowLooper
-                .idleMainLooper()
+            //
+            // Round-13 flake fix (CI 51008097202 and
+            // 51011595987: same assertion failed twice on
+            // identical code that passed at 600e8c4): the
+            // removal handler sets the status text when
+            // its posted message runs, but the background
+            // download (real network thread against
+            // example.com) posts failure UI that
+            // overwrites it. One full idle lets both
+            // tasks run before the assertion can observe
+            // the handler's write. Drain posted tasks ONE
+            // at a time and check between tasks, capturing
+            // the handler's own window deterministically.
+            // The persisted-store asserts remain the
+            // durable proof and are unchanged.
+            var sawRemovedStatus = false
+            var drainAttempts = 0
+
+            while (!sawRemovedStatus &&
+                drainAttempts < 50
+            ) {
+
+                org.robolectric.shadows.ShadowLooper
+                    .runMainLooperOneTask()
+
+                drainAttempts++
+
+                sawRemovedStatus =
+                    hasTextContaining(
+                        activity.window.decorView,
+                        "Removed from queue"
+                    )
+            }
 
             // Evidence first: the handler persists the
             // queue synchronously, so an empty store right
-            // now proves the confirm handler ran (the
-            // status text below can be overwritten by the
-            // background failure UI at any idle).
+            // now proves the confirm handler ran.
             val persistedNow = FluxTransferQueueStore
                 .load(storeDir())
 
@@ -292,15 +321,12 @@ class FluxQueueUiTest {
                 persistedNow.isEmpty()
             )
 
-            // Assert the confirmation status NOW: the
-            // handler sets it synchronously, but idling
-            // the looper afterwards lets the background
-            // thread's failure UI overwrite it (race).
             assertTrue(
-                hasTextContaining(
-                    activity.window.decorView,
-                    "Removed from queue"
-                )
+                "status must show the removal confirmation " +
+                    "(drainAttempts=$drainAttempts); " +
+                    "visible: " +
+                    allTexts(activity.window.decorView),
+                sawRemovedStatus
             )
 
             org.robolectric.shadows.ShadowLooper

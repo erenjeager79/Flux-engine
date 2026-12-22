@@ -350,3 +350,18 @@ consistent with Tasks 3/21 this round.
 
 *Tasks 30–32 remain gated on Task-33 owner artifacts. Absolute autonomy was
 exercised within Tasks 1–29 scope; evidence gates were not overridden.*
+
+## Addendum — CI flake found while proving this audit (test-only fix)
+
+Runs `51008097202` and `51011595987` @ `207967a` both FAILED at
+`FluxQueueUiTest.removeButtonDropsWaitingItem` (line 299, "Removed from
+queue" status assert) on code identical to the twice-green `600e8c4` /
+`b2d9a45`. Root cause (code-traced, test's own comments anticipated it): the
+status assert ran after a full `idleMainLooper()`, letting the background
+download thread's failure UI overwrite the removal handler's status text
+first — a race whose winner depends on runner timing. Fix (test-only, in
+`FluxQueueUiTest`): drain posted main-looper tasks one at a time
+(`runMainLooperOneTask`) and check for the confirmation text between tasks,
+capturing the handler's own write deterministically. The durable
+persisted-store assertions are unchanged; no production code touched.
+Classification: pre-existing flaky test, not a round-13 regression.
