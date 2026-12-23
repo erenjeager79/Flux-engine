@@ -210,7 +210,11 @@ class FluxEngine(
     // From this size on, a file without a reliable version is also
     // downloaded over several connections. Smaller ones are not worth
     // the comparison.
-    private val unprovenFrom: Long = VALUABLE_BYTES
+    private val unprovenFrom: Long = VALUABLE_BYTES,
+    // Connections over a second network, once one is given to
+    // [useSecondNetwork].
+    private val secondConnections: Int = 0,
+    private val secondFrom: Long = VALUABLE_BYTES
 ) {
     init {
         // The journal cannot describe a prefix that is still
@@ -402,6 +406,12 @@ class FluxEngine(
         // must equal those that another connection has received.
         private const val OVERLAP = 8192
 
+        private const val SECOND_BUFFER = 131072
+
+        // The second network is given up after this many refusals of
+        // one connection.
+        private const val SECOND_ATTEMPTS = 6
+
         // Answers of servers that cannot send a part of a file.
         private val NO_RANGES = setOf(200, 400, 405, 416, 501)
 
@@ -575,7 +585,7 @@ class FluxEngine(
     }
 
     /** Time without any data while a connection was wanted. */
-    fun idleMillis(): Long = scheduler?.idleMillis() ?: 0L
+    fun idleMillis(): Long = scheduler?.quietMillis() ?: 0L
 
     /** Closes connections. The cause is known, so none of them counts
      * as a failure of the server. */
@@ -585,11 +595,45 @@ class FluxEngine(
         drops.incrementAndGet()
         wakes.incrementAndGet()
 
-        val current = synchronized(lock) { calls.toList() }
+        val current = synchronized(lock) { calls - secondCalls }
 
         current.forEach { it.cancel() }
 
         client.connectionPool.evictAll()
+    }
+
+    // A client whose connections use another network than the phone's
+    // normal one. Null while there is none.
+    @Volatile
+    private var second: OkHttpClient? = null
+
+    private val secondCalls = mutableSetOf<Call>()
+
+    /** What the second network has delivered. */
+    val secondBytes: Long
+        get() = lastSchedule?.extraBytes() ?: 0L
+
+    // Why the second network is no longer used for this file.
+    @Volatile
+    var secondProblem: String? = null
+        private set
+
+    /** Also downloads over [client], or stops doing so if it is null. */
+    fun useSecondNetwork(client: OkHttpClient?) {
+
+        val before = second
+
+        if (before === client) return
+
+        second = client
+
+        val current = synchronized(lock) { secondCalls.toList() }
+
+        current.forEach { it.cancel() }
+
+        before?.connectionPool?.evictAll()
+
+        scheduler?.wake()
     }
 
     private val drops = AtomicInteger(0)
@@ -709,12 +753,13 @@ class FluxEngine(
 
     private fun <T> execute(
         request: Request,
+        over: OkHttpClient = client,
         block: (Response) -> T
     ): T {
 
         checkRunning()
 
-        val call = client.newCall(request)
+        val call = over.newCall(request)
 
         synchronized(lock) {
             checkRunning()
@@ -724,6 +769,8 @@ class FluxEngine(
             }
 
             calls.add(call)
+
+            if (over !== client) secondCalls.add(call)
         }
 
         val active = activeWorkers.incrementAndGet()
@@ -780,6 +827,7 @@ class FluxEngine(
 
             synchronized(lock) {
                 calls.remove(call)
+                secondCalls.remove(call)
             }
         }
     }
@@ -1419,7 +1467,8 @@ class FluxEngine(
         validator: String,
         channel: FileChannel,
         schedule: FluxScheduler,
-        buffer: ByteArray
+        buffer: ByteArray,
+        over: OkHttpClient = client
     ) {
 
         checkRunning()
@@ -1463,7 +1512,7 @@ class FluxEngine(
             }
             .build()
 
-        execute(rangeRequest) { response ->
+        execute(rangeRequest, over) { response ->
 
             when (response.code) {
 
@@ -1998,7 +2047,7 @@ class FluxEngine(
                 attempts < MAX_CHUNK_RETRIES ||
                     (
                         FluxNetworkLoss.isNetworkLoss(e) &&
-                            schedule.idleMillis() < outageLimitMs
+                            schedule.quietMillis() < outageLimitMs
                         )
                 )
         }
@@ -2020,7 +2069,7 @@ class FluxEngine(
                     .none {
                         it is java.security.cert
                             .CertificateException
-                    } && schedule.idleMillis() < patientOutageMs
+                    } && schedule.quietMillis() < patientOutageMs
 
             !retryable(e) -> false
 
@@ -2029,7 +2078,7 @@ class FluxEngine(
 
             // Keep trying while any worker still progresses, and
             // for a bounded time after the last useful byte.
-            else -> schedule.idleMillis() < patientOutageMs
+            else -> schedule.quietMillis() < patientOutageMs
         }
     }
 
@@ -2079,6 +2128,9 @@ class FluxEngine(
     ): Int {
         val link = Link(original, request.url)
 
+        // Small files are finished before a second network helps.
+        val extra = if (size >= secondFrom) secondConnections else 0
+
         adaptiveRun = adaptive
 
         val schedule = FluxScheduler(
@@ -2093,7 +2145,8 @@ class FluxEngine(
             storageGate = storageGate,
             ranges = ranges,
             fastStart = adaptive,
-            automatic = automatic
+            automatic = automatic,
+            extra = extra
         )
         parallelStart = firstLength
         proof = if (validator.startsWith(WEAK)) {
@@ -2118,7 +2171,7 @@ class FluxEngine(
             )
 
         val pool = Executors.newFixedThreadPool(
-            maxWorkers
+            maxWorkers + extra
         )
 
         val futures =
@@ -2370,6 +2423,14 @@ class FluxEngine(
                                     if (outage) {
                                         interrupted = true
                                         outageWaits = true
+
+                                        // The second network can load
+                                        // this range in the meantime.
+                                        if (schedule.extraDelivers()) {
+                                            schedule.release(lease)
+                                            waitRetry(delay)
+                                            break
+                                        }
                                     }
 
                                     mode = if (outage) {
@@ -2439,6 +2500,25 @@ class FluxEngine(
                 })
 
                 futures.add(future)
+            }
+
+            val secondLink = Link(original, original)
+
+            for (worker in 0 until extra) {
+
+                futures.add(pool.submit(Callable<Unit> {
+                    try {
+                        secondWorker(
+                            maxWorkers + worker, request, secondLink,
+                            size, validator, channel, schedule
+                        ) { failure.get() != null }
+                    } catch (t: Throwable) {
+                        if (failure.compareAndSet(null, t)) {
+                            schedule.stop()
+                            stopGroup()
+                        }
+                    }
+                }))
             }
 
             futures.forEach { it.get() }
@@ -2517,6 +2597,112 @@ class FluxEngine(
                 throw CancellationException(
                     "Interrupted"
                 )
+            }
+        }
+    }
+
+    /**
+     * A connection over the second network. It is only a help: its
+     * failures give the range back and never end the download.
+     */
+    private fun secondWorker(
+        worker: Int,
+        request: Request,
+        link: Link,
+        size: Long,
+        validator: String,
+        channel: FileChannel,
+        schedule: FluxScheduler,
+        failed: () -> Boolean
+    ) {
+        val buffer = ByteArray(SECOND_BUFFER)
+        var failures = 0
+
+        while (true) {
+
+            checkRunning()
+
+            if (pauseRequested) awaitResume()
+
+            if (failed()) return
+
+            val over = second
+
+            if (over == null || secondProblem != null) {
+                if (!schedule.rest(1_000L)) return
+                continue
+            }
+
+            val lease = schedule.acquire(worker) ?: return
+
+            // It may have waited long for work.
+            if (over !== second || pauseRequested) {
+                schedule.release(lease)
+                continue
+            }
+
+            val address = link.current
+
+            schedule.requested(lease)
+
+            try {
+
+                transferLease(
+                    request, link, address, lease, size, validator,
+                    channel, schedule, buffer, over
+                )
+
+                schedule.complete(lease)
+
+                proof?.settle()
+
+                failures = 0
+
+            } catch (_: PausedSignal) {
+
+                schedule.release(lease)
+
+            } catch (e: IOException) {
+
+                checkRunning()
+
+                if (failed()) return
+
+                if (e is FluxStorageException || e is MixedContent) {
+                    throw e
+                }
+
+                val received = lease.delivered > 0L
+
+                schedule.release(lease)
+
+                // The network was taken away.
+                if (over !== second) continue
+
+                failures = if (received) 1 else failures + 1
+
+                if (e is FluxHttpException && e.status in EXPIRED_LINK) {
+                    link.expire(address)
+                }
+
+                if (
+                    failures >= SECOND_ATTEMPTS &&
+                    (e is RangeRejected || e is FluxHttpException)
+                ) {
+                    secondProblem = if (e is FluxHttpException) {
+                        "HTTP ${e.status}"
+                    } else {
+                        "another file"
+                    }
+                }
+
+                if (
+                    !schedule.rest(
+                        FluxRetry.recoveryDelay(
+                            failures, NETWORK_BACKOFF_LIMIT
+                        )
+                    )
+                ) return
             }
         }
     }

@@ -51,6 +51,10 @@ data class FluxSettings(
     // Compares 8 and 16 workers once in each large download.
     val compareWorkers: Boolean = false,
 
+    // Downloads over Wi-Fi and mobile data at the same time. Costs
+    // mobile data, so only the user turns it on.
+    val mobileDataToo: Boolean = false,
+
     val learningEnabled: Boolean = true,
 
     val retryEnabled: Boolean = true,
@@ -118,6 +122,8 @@ object FluxSettingsCodec {
 
     private val KEY_COMPARE_WORKERS =
         booleanPreferencesKey("compare_workers")
+    private val KEY_MOBILE_DATA_TOO =
+        booleanPreferencesKey("mobile_data_too")
     private val KEY_LEARNING_ENABLED =
         booleanPreferencesKey("learning_enabled")
     private val KEY_RETRY_ENABLED =
@@ -175,6 +181,10 @@ object FluxSettingsCodec {
                 prefs[KEY_COMPARE_WORKERS]
                     ?: defaults.compareWorkers,
 
+            mobileDataToo =
+                prefs[KEY_MOBILE_DATA_TOO]
+                    ?: defaults.mobileDataToo,
+
             learningEnabled =
                 prefs[KEY_LEARNING_ENABLED]
                     ?: defaults.learningEnabled,
@@ -214,6 +224,7 @@ object FluxSettingsCodec {
             settings.simultaneousDownloads
         prefs[KEY_WIFI_ONLY] = settings.wifiOnly
         prefs[KEY_COMPARE_WORKERS] = settings.compareWorkers
+        prefs[KEY_MOBILE_DATA_TOO] = settings.mobileDataToo
         prefs[KEY_LEARNING_ENABLED] =
             settings.learningEnabled
         prefs[KEY_RETRY_ENABLED] = settings.retryEnabled

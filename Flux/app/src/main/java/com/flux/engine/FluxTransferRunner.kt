@@ -50,6 +50,9 @@ class FluxTransferRunner private constructor(
         // An outage of one night must not end a large download.
         private const val PATIENCE_MS = 24L * 60 * 60 * 1000
         private const val LOG_SECONDS = 5L
+
+        // Mobile connections beside those over Wi-Fi.
+        private const val SECOND_CONNECTIONS = 4
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -137,6 +140,9 @@ class FluxTransferRunner private constructor(
         var discard = false
 
         @Volatile
+        var ended = false
+
+        @Volatile
         var status = "Connecting..."
 
         val log = FluxSpeedLog()
@@ -146,6 +152,10 @@ class FluxTransferRunner private constructor(
         var kind: List<Boolean>? = null
         var validated = false
         var offline = false
+
+        // Mobile data beside Wi-Fi, if the user allows it.
+        @Volatile
+        var second: FluxSecondNetwork? = null
 
         // Attempts of a phone that was asleep.
         @Volatile
@@ -200,6 +210,11 @@ class FluxTransferRunner private constructor(
     var compareWorkers = false
         private set
 
+    /** Downloads over Wi-Fi and mobile data at the same time. */
+    @Volatile
+    var mobileDataToo = false
+        private set
+
     // Read once, before the first request.
     private val switches = lazy {
         try {
@@ -208,6 +223,7 @@ class FluxTransferRunner private constructor(
             }.let {
                 maximumAutoWorkers = it.maximumAutoWorkers
                 compareWorkers = it.compareWorkers
+                mobileDataToo = it.mobileDataToo
             }
         } catch (_: Exception) {
             journal("SETTINGS_READ_FAILED", "defaults used")
@@ -299,21 +315,32 @@ class FluxTransferRunner private constructor(
 
     // ---- Commands ----
 
-    /** Changes the speed test switch and remembers it. */
-    fun changeSettings(compareWorkers: Boolean) {
+    /** Changes the switches and remembers them. */
+    fun changeSettings(
+        compareWorkers: Boolean = this.compareWorkers,
+        mobileDataToo: Boolean = this.mobileDataToo
+    ) {
 
         // Otherwise the stored values could replace the new ones.
         switches.value
 
         this.compareWorkers = compareWorkers
+        this.mobileDataToo = mobileDataToo
 
         CoroutineScope(Dispatchers.IO).launch {
+
+            // Works in the running download too. Not on the main
+            // thread, because closing a connection uses the network.
+            job?.let { updateSecond(it) }
+
             try {
                 // The newest value, even if writes overtake each other.
                 settings.update {
                     it.copy(
                         compareWorkers =
-                            this@FluxTransferRunner.compareWorkers
+                            this@FluxTransferRunner.compareWorkers,
+                        mobileDataToo =
+                            this@FluxTransferRunner.mobileDataToo
                     )
                 }
             } catch (_: Exception) {
@@ -329,6 +356,50 @@ class FluxTransferRunner private constructor(
             main.post(action)
         }
     }
+
+    /** Turns mobile data on or off for [job], as the user wants it. */
+    @Synchronized
+    private fun updateSecond(job: Job) {
+
+        val wanted = mobileDataToo && !job.ended
+
+        if (wanted == (job.second != null)) return
+
+        if (!wanted) {
+            job.second?.stop()
+            job.second = null
+            return
+        }
+
+        val request = FluxSecondNetwork(app) { network ->
+
+            journal("SECOND_NETWORK", "usable=${network != null}")
+
+            job.task.useSecondNetwork(network?.let { over(it, job) })
+        }
+
+        job.second = request
+
+        if (!request.start()) journal("SECOND_NETWORK_REFUSED")
+    }
+
+    /** A client that only uses [network]. */
+    private fun over(
+        network: android.net.Network,
+        job: Job
+    ): OkHttpClient = (
+        if (job.decision.transport == 1) h1Client else client
+        ).newBuilder()
+        .socketFactory(network.socketFactory)
+        .dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) =
+                network.getAllByName(hostname).toList()
+        })
+        .connectionPool(
+            ConnectionPool(SECOND_CONNECTIONS, 1, TimeUnit.MINUTES)
+        )
+        .build()
+
     /** Starts or continues [order]. Returns a reason if it cannot. */
     fun start(order: FluxOrder): String? {
 
@@ -375,6 +446,7 @@ class FluxTransferRunner private constructor(
                 patientOutageMs = PATIENCE_MS,
                 compareWorkers = compareWorkers,
                 adjustableFrom = ADJUSTABLE,
+                secondConnections = SECOND_CONNECTIONS,
                 recovery = object : FluxRecovery {
 
                     override val relinked = order.relinked
@@ -556,6 +628,8 @@ class FluxTransferRunner private constructor(
 
         job.offline = network == null
 
+        job.second?.defaultChanged(network)
+
         if (network != null) {
 
             val kind = listOf(
@@ -631,7 +705,9 @@ class FluxTransferRunner private constructor(
             task.comparison,
             task.retryReasons,
             job.wakes,
-            task.choice
+            task.choice,
+            task.secondBytes,
+            task.secondProblem
         )
     }
 
@@ -677,6 +753,8 @@ class FluxTransferRunner private constructor(
 
             monitor.start()
 
+            updateSecond(job)
+
             val request = Request.Builder()
                 .url(job.url)
                 .header("Accept-Encoding", "identity")
@@ -701,6 +779,9 @@ class FluxTransferRunner private constructor(
         } finally {
 
             monitor.stop()
+
+            job.ended = true
+            updateSecond(job)
 
             recorder.shutdownNow()
             job.hash?.stop()
@@ -1139,7 +1220,7 @@ class FluxTransferRunner private constructor(
         // user changed the number.
         if (
             task.resumedBytes == 0L && !task.interrupted &&
-            !task.changedByHand
+            !task.changedByHand && task.secondBytes == 0L
         ) {
             runCatching {
                 learning.record(
@@ -1174,7 +1255,12 @@ class FluxTransferRunner private constructor(
             } else {
                 "Completed • Size checked"
             },
-            details = "Downloads/Flux/$name",
+            details = "Downloads/Flux/$name" +
+                if (task.secondBytes > 0L) {
+                    "\nMobile data used: ${size(task.secondBytes)}"
+                } else {
+                    ""
+                },
             name = name,
             report = common(job) +
                 "\nTransfer average: " +
@@ -1216,6 +1302,8 @@ class FluxTransferRunner private constructor(
             "\nReceived bytes: ${task.downloaded.get()}" +
             "\nContinued from: ${task.resumedBytes}" +
             "\nInterrupted: ${task.interrupted}" +
+            "\nOver mobile data beside Wi-Fi: ${size(task.secondBytes)}" +
+            (task.secondProblem?.let { " (ended: $it)" } ?: "") +
             "\nDirect saving: ${job.destination != null}" +
             "\nServer addresses: ${job.stats.addresses()}" +
             "\nRequests: ${task.metrics.rangeRequests.get()}" +

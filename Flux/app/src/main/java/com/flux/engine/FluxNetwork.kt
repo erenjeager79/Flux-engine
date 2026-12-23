@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 
 /**
  * F4.8 network observation + policy (P14 SS08–SS10).
@@ -262,5 +263,111 @@ class FluxNetworkMonitor(
                 networkGeneration = 0L
             )
         }
+    }
+}
+
+/**
+ * Asks Android for mobile data beside Wi-Fi. [onChange] gets the
+ * mobile network while both can be used, and otherwise null:
+ *
+ * - without Wi-Fi the normal connections already use mobile data,
+ * - a VPN is never bypassed,
+ * - roaming is excluded, and Android must have confirmed the internet.
+ *
+ * Mobile data stays on until [stop].
+ */
+class FluxSecondNetwork(
+    context: Context,
+    private val onChange: (Network?) -> Unit
+) {
+    private val connectivity =
+        context.getSystemService(ConnectivityManager::class.java)
+
+    private var mobile: Network? = null
+    private var isWifi = false
+    private var told: Network? = null
+    private var running = false
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            capabilities: NetworkCapabilities
+        ) = change {
+            mobile = network.takeIf {
+                capabilities.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                )
+            }
+        }
+
+        override fun onLost(network: Network) = change {
+            if (mobile == network) mobile = null
+        }
+    }
+
+    /** False if Android refuses. */
+    fun start(): Boolean {
+
+        defaultChanged(connectivity?.activeNetwork)
+
+        running = true
+
+        return try {
+            checkNotNull(connectivity).requestNetwork(
+                NetworkRequest.Builder()
+                    .addTransportType(
+                        NetworkCapabilities.TRANSPORT_CELLULAR
+                    )
+                    .addCapability(
+                        NetworkCapabilities.NET_CAPABILITY_INTERNET
+                    )
+                    .addCapability(
+                        NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING
+                    )
+                    .build(),
+                callback
+            )
+            true
+        } catch (_: RuntimeException) {
+            // Not permitted, or too many requests of this app.
+            running = false
+            false
+        }
+    }
+
+    fun stop() {
+
+        if (!running) return
+
+        running = false
+
+        runCatching { connectivity?.unregisterNetworkCallback(callback) }
+
+        change { mobile = null }
+    }
+
+    /** The phone's normal network is now [network]. */
+    fun defaultChanged(network: Network?) = change {
+
+        val now = network
+            ?.let { connectivity?.getNetworkCapabilities(it) }
+
+        isWifi = now != null &&
+            !now.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            !now.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+    }
+
+    @Synchronized
+    private fun change(update: () -> Unit) {
+
+        update()
+
+        val usable = mobile.takeIf { isWifi }
+
+        if (usable == told) return
+
+        told = usable
+        onChange(usable)
     }
 }

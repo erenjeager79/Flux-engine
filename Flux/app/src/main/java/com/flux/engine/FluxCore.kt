@@ -348,7 +348,10 @@ class FluxScheduler(
     ranges: List<Segment>? = null,
     private val fastStart: Boolean = false,
     // Most workers that Auto uses. The user may choose up to maximum.
-    automatic: Int = maximum
+    automatic: Int = maximum,
+    // Workers of a second network, numbered from maximum on. They share
+    // the ranges, but Auto neither counts nor measures them.
+    private val extra: Int = 0
 ) {
     private companion object {
 
@@ -730,6 +733,13 @@ class FluxScheduler(
             (nanoTime() - lastCommit) / 1_000_000L
         }
 
+    /** Time since any network has delivered data. */
+    fun quietMillis(): Long =
+        synchronized(gate) {
+            (nanoTime() - maxOf(lastCommit, lastExtra ?: lastCommit)) /
+                1_000_000L
+        }
+
     /**
      * A pause or outage says nothing about speed. Restart the
      * measurement and the idle clock when data may flow again.
@@ -740,6 +750,63 @@ class FluxScheduler(
             restartMeasurement(nanoTime())
             lastCommit = nanoTime()
             gate.notifyAll()
+        }
+    }
+
+    private fun isExtra(lease: FluxLease) = lease.owner >= maximum
+
+    /** Busy workers of the normal network. */
+    private fun ordinary(): List<FluxLease> =
+        if (extra == 0) {
+            active.values.toList()
+        } else {
+            active.values.filter { !isExtra(it) }
+        }
+
+    // Last data of the second network. Null before the first.
+    private var lastExtra: Long? = null
+
+    /** True while the second network delivers data. */
+    fun extraDelivers(): Boolean = synchronized(gate) {
+        lastExtra?.let { nanoTime() - it < 5L * SECOND } == true
+    }
+
+    /** What the second network has delivered. */
+    fun extraBytes(): Long = synchronized(gate) {
+        (maximum until maximum + extra).sumOf { workerBytes[it] }
+    }
+
+    /** Lets any other worker continue the range of [lease]. */
+    fun release(lease: FluxLease) {
+        synchronized(gate) {
+            giveBack(lease)
+            gate.notifyAll()
+        }
+    }
+
+    /**
+     * Waits up to [millis], or until something changes. False once
+     * nothing is left to do.
+     */
+    fun rest(millis: Long): Boolean {
+
+        val deadline = System.nanoTime() + millis * 1_000_000L
+
+        synchronized(gate) {
+
+            while (true) {
+
+                if (
+                    stopped || pending.isEmpty() &&
+                    cursor >= endExclusive && active.isEmpty()
+                ) return false
+
+                val left = (deadline - System.nanoTime()) / 1_000_000L
+
+                if (left <= 0L) return true
+
+                gate.wait(left)
+            }
         }
     }
 
@@ -850,7 +917,7 @@ class FluxScheduler(
             follow()
 
             // The extra connections stop here, not after their range.
-            repeat(active.size - target) { endOne() }
+            repeat(ordinary().size - target) { endOne() }
 
             return true
         }
@@ -923,7 +990,9 @@ class FluxScheduler(
      */
     private fun othersReceiving(lease: FluxLease): Int {
 
-        val others = active.values.filter { it !== lease && it.asked }
+        val others = active.values.filter {
+            it !== lease && it.asked && isExtra(it) == isExtra(lease)
+        }
 
         return if (
             others.any { it.flowing } ||
@@ -1154,9 +1223,10 @@ class FluxScheduler(
                     return null
                 }
 
+                val isExtra = worker >= maximum
                 val wait = retryUntil - nanoTime()
 
-                if (wait > 0L) {
+                if (wait > 0L && !isExtra) {
 
                     gate.wait(
                         (wait / 1_000_000L)
@@ -1169,8 +1239,9 @@ class FluxScheduler(
                 // After a reduction, any worker may be the one that
                 // the server still serves.
                 if (
+                    !isExtra &&
                     if (search != null) {
-                        active.size >= target
+                        ordinary().size >= target
                     } else {
                         worker >= target
                     }
@@ -1520,6 +1591,10 @@ class FluxScheduler(
             lease.flowing = true
             lease.asked = true
 
+            val isExtra = isExtra(lease)
+
+            if (isExtra) lastExtra = nanoTime()
+
             if (lease.recovered >= RECOVERED_BYTES) {
                 lease.attempts = 0
             }
@@ -1528,14 +1603,13 @@ class FluxScheduler(
 
             // An outage says nothing about worker efficiency.
             if (
-                fastStart &&
+                fastStart && !isExtra &&
                 now - lastCommit >= 5L * SECOND
             ) {
                 restartMeasurement(now)
             }
 
-            lastCommit = now
-
+            if (!isExtra) lastCommit = now
 
             // F3.4 Range V2: first body progress ends the
             // uncovered assignment-turnaround measurement
@@ -1577,17 +1651,19 @@ class FluxScheduler(
                     measured * 0.35
                 }
 
-                workerRate = if (workerRate == 0.0) {
-                    measured
-                } else {
-                    workerRate * 0.9 + measured * 0.1
+                if (!isExtra) {
+                    workerRate = if (workerRate == 0.0) {
+                        measured
+                    } else {
+                        workerRate * 0.9 + measured * 0.1
+                    }
                 }
 
                 lease.lastTime = now
                 lease.sampledBytes = 0L
             }
 
-                        if (!adaptive) return
+            if (!adaptive || isExtra) return
 
             // FLUX C.05: ignore in-flight adaptive samples
             // during mandatory server backoff.
@@ -1960,8 +2036,8 @@ class FluxScheduler(
             from,
             now,
             rate,
-            active.values.count { it.flowing },
-            active.values.count { !it.flowing },
+            ordinary().count { it.flowing },
+            ordinary().count { !it.flowing },
             // A trial is judged within seconds, so it can still pay
             // off when a little more work than that is left.
             cursor < endExclusive &&
@@ -1992,7 +2068,7 @@ class FluxScheduler(
 
         if (chosen == before) return chosen != null
 
-        repeat(active.size - (chosen ?: active.size)) { endOne() }
+        chosen?.let { repeat(ordinary().size - it) { endOne() } }
 
         // The search continues where it was before.
         if (chosen == null) search?.restart(now)
@@ -2008,7 +2084,7 @@ class FluxScheduler(
      */
     private fun endOne() {
 
-        val lease = active.values.maxByOrNull { it.remaining } ?: return
+        val lease = ordinary().maxByOrNull { it.remaining } ?: return
 
         if (lease.remaining < FluxRangePolicy.MINIMUM) return
 
@@ -2019,7 +2095,7 @@ class FluxScheduler(
         lease.end = lease.cursor
     }
 
-    private val workerBytes = LongArray(maximum)
+    private val workerBytes = LongArray(maximum + extra)
 
     /** What every busy worker has written and still has to do. */
     fun workers(): List<FluxSlowConnections.Sample> =
@@ -2029,7 +2105,7 @@ class FluxScheduler(
             val later = unassigned() /
                 active.size.coerceAtLeast(1)
 
-            active.values.map {
+            ordinary().map {
                 FluxSlowConnections.Sample(
                     it.owner,
                     workerBytes[it.owner],

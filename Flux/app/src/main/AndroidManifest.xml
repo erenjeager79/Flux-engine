@@ -2,6 +2,8 @@
 
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- Only for the switch "Also use mobile data". -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
 
     <!-- F4.7 (P14): foreground-service execution host. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>

@@ -147,4 +147,20 @@ class FluxSettingsTest {
             decoded
         )
     }
+
+    @Test
+    fun mobileDataIsOnlyUsedAfterTheUserAllowedIt() {
+
+        assertFalse(FluxSettings().mobileDataToo)
+        assertFalse(
+            FluxSettingsCodec.fromPreferences(emptyPreferences())
+                .mobileDataToo
+        )
+
+        val stored = emptyPreferences().toMutablePreferences()
+
+        stored.writeSettings(FluxSettings(mobileDataToo = true))
+
+        assertTrue(FluxSettingsCodec.fromPreferences(stored).mobileDataToo)
+    }
 }

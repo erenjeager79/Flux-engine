@@ -73,7 +73,10 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val reasons: Map<String, Int> = emptyMap(),
         val wakes: Int = 0,
         // The number that the user chose, or 0 in Auto.
-        val chosen: Int = 0
+        val chosen: Int = 0,
+        // Over mobile data, while the others used Wi-Fi.
+        val secondBytes: Long = 0L,
+        val secondProblem: String? = null
     )
 
     private val lines = ArrayList<Line>()
@@ -274,6 +277,16 @@ class FluxSpeedLog(private val capacity: Int = 360) {
 
         if (facts.chosen > 0) {
             appendLine("Connections chosen by hand: ${facts.chosen}")
+        }
+
+        if (facts.secondBytes > 0L || facts.secondProblem != null) {
+            appendLine(
+                "Mobile data beside Wi-Fi: " + String.format(
+                    Locale.US, "%.1f MB", facts.secondBytes / 1e6
+                ) + (
+                    facts.secondProblem?.let { " (ended: $it)" } ?: ""
+                    )
+            )
         }
 
         facts.comparison?.let { appendLine("Speed test: $it") }

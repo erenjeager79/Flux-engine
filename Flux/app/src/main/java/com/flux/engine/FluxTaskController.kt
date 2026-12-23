@@ -31,6 +31,9 @@ data class FluxTaskConfig(
 
     // Files of this size or more can change their number of workers.
     val adjustableFrom: Long = Long.MAX_VALUE,
+
+    // Connections over a second network, if there is one.
+    val secondConnections: Int = 0,
     // Experiments without a measured gain. The app never sets them.
     val headerGatedActivation: Boolean = false,
     val adaptiveV2: Boolean = false,
@@ -49,6 +52,7 @@ class FluxTaskController(
             patientOutageMs = config.patientOutageMs,
             compareWorkers = config.compareWorkers,
             adjustableFrom = config.adjustableFrom,
+            secondConnections = config.secondConnections,
             headerGatedActivation = config.headerGatedActivation,
             adaptiveV2 = config.adaptiveV2,
             rangeV2 = config.rangeV2,

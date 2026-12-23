@@ -1092,6 +1092,15 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
 
         root.addView(compareSwitch, -1, -2)
 
+        val mobileSwitch = CheckBox(this).apply {
+            text = "Use mobile data together with Wi-Fi " +
+                "(faster on slow Wi-Fi, but uses your data plan)"
+            setTextColor(Color.parseColor("#F1F5F9"))
+            isEnabled = false
+        }
+
+        root.addView(mobileSwitch, -1, -2)
+
         // The saved choice is shown first, and only then can it change.
         runner.whenSettingsAreKnown {
 
@@ -1102,7 +1111,16 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
             }
 
             compareSwitch.isEnabled = true
+
+            mobileSwitch.isChecked = runner.mobileDataToo
+
+            mobileSwitch.setOnCheckedChangeListener { _, on ->
+                runner.changeSettings(mobileDataToo = on)
+            }
+
+            mobileSwitch.isEnabled = true
         }
+
         paste = button(
             "Paste & Download",
             "#2563EB"
