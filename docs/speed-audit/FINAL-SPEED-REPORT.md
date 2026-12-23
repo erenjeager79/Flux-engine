@@ -155,3 +155,47 @@ All in `FluxEngine.kt`.
 **Tests:** 484 passed locally, 0 failed. The project has 644; the others run only in the GitHub build. Of the 10 new ones in `FluxOneConnectionTest`, 9 fail on 0.8.1. One original assertion changed, in `FluxJournalResumeTest.uncertainValidatorsStayOnOneConnection`: a file without tag and date is now saved.
 
 Not measured on a phone yet. These files still use one connection, so this version is safer, not faster.
+
+## Version 0.9.0
+
+Six methods from `docs/prompts/FLUX-SIX-FEATURES-PROMPT.md`.
+
+| # | Method | Limits | File |
+|---|---|---|---|
+| 1 | Several connections for files without a version tag. Each range starts 8 KiB early, and these bytes must equal what another connection delivered | From 64 MiB, with saved progress | `FluxEngine.kt` |
+| 2 | Wi-Fi and mobile data together | **Off** until the user switches it on. Not with a VPN or roaming. From 64 MiB | `FluxNetwork.kt`, `FluxTransferRunner.kt` |
+| 3 | Remembers the best start for each server for 30 days | Only from Auto, at most 16 | `FluxBestStart.kt`, `FluxLearning.kt` |
+| 4 | Requests a slow last piece twice; the first to finish wins | 4 MiB each, 3 at once, 8 per download, not HTTP/2 | `FluxCore.kt`, `FluxEngine.kt` |
+| 5 | Keeps receiving while the phone saves | At most 24 MiB and 1/8 of the memory | `FluxWriteBehind.kt` |
+| 6 | Tries IPv4 and IPv6, keeps the faster one | Only if one is 1.5 times faster. Remembered for 7 days | `FluxAddressChoice.kt` |
+
+Also: the speed log no longer counts the final check as 0 MB/s.
+
+**Measured, real engine, local server, 1 GB, every byte compared:**
+
+| Case | 0.8.2 | 0.9.0 | Runs each |
+|---|---|---|---|
+| #1 File without a tag, 12 MB/s per connection, line 60 MB/s | 83.5 s | 17.9 s | 2 |
+| #4 The last piece gets only 0.3 MB/s, start with 4 | 20.1 s | 18.4 s | 2 |
+| #3 Start with 8 instead of 4 | 17.2–17.3 s | 16.9–17.0 s | 3 |
+| #5 Each save blocks for about 0.5 s | 17.2–17.3 s | 17.3–17.4 s | 3 |
+| #5 Each save blocks for about 2.5 s, 1.5 GB | 30.7 s | 30.4 s | 3 |
+| 6 GB, a break every 150 MB, #1 not needed | 77.4 s | 76.7 s | 1 |
+| 6 GB without a tag, a break every 150 MB | not run | 75.3 s | 1 |
+
+In the #3 and #5 rows, 0.9.0 ran on both sides and only that method was switched.
+
+- **#1 is the large gain**, and only for files without a tag where the server limits each connection.
+- **#5 gives almost nothing here.** The connections wait less than half as long for the storage, but the buffers of the system already cover most of a pause. The goal "measurably faster" was reached only with extremely slow storage.
+- **#3 and #4 save seconds**, not a share of the download. They matter less the larger the file is.
+- **#2 and #6 have no speed measurement.** Tests show that two routes build one correct file, that losing one loses no data, and that a slow or dead kind of address is left.
+
+**Limits**
+
+- #1: a server that changes a file but keeps its size and every compared place would not be noticed. Only a published checksum excludes that.
+- #1: some servers refuse several connections. Then Flux goes down to the number that works.
+- #6: a connection of the slower kind stays until its range ends.
+
+**Tests:** 586 passed locally with #5 always on, and 2 more after the last correction. 5 fail locally on 0.8.2 too, because the local test runner cannot start them. The project has 701, 57 of them new; the others run only in the GitHub build. Without the wait that protects the order of saving, 2 tests of `FluxWriteBehindTest` fail, as they should. One original expectation changed: `FluxSecurityPostureTest` expects eight permissions instead of seven, because #2 needs `CHANGE_NETWORK_STATE`.
+
+Not measured on a phone yet.

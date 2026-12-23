@@ -7,7 +7,7 @@ One page, about downloads you already want. **Nothing here needs the same file t
 1. Finish or note your unfinished Flux downloads. **Removing Flux deletes the private ones.**
 2. On the GitHub build page, download `FLUX-APK`, unzip it and open the APK.
 3. If Android says the app was not installed or conflicts with another package, the signature differs. Remove the old Flux, then install. To avoid this in future, follow `SIGNING.md` once.
-4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.8.2**. Allow notifications when Flux asks.
+4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.9.0**. Allow notifications when Flux asks.
 
 ## 2. Normal use
 
@@ -26,6 +26,15 @@ Choose one large file you want to keep, and leave the connection settings on Aut
 | Pause for 1 minute, then resume | It continues from the same size |
 | Swipe Flux away from recents | The notification stays and the download continues |
 | When it finishes, open the file | It opens. For a video, also jump near the end. For an archive, use the archive app's test function |
+
+**New in 0.9.0:**
+
+| Do this | Expected |
+|---|---|
+| Download a large file whose speed log says "no strong ETag" | It now uses several connections. If a message says the server sent different data, send me the speed log |
+| Download from the same server again, on Auto | It starts with more connections than the first time |
+| **Uses your data plan:** with Wi-Fi and mobile data on, tick "Use mobile data together with Wi-Fi" during a file over 64 MB | The speed log shows how much came over mobile data |
+| Turn Wi-Fi off during that | The download continues |
 
 If the link expires, open the site again, copy the new link and choose **New link** on the unfinished download. Flux continues only if it is the same file.
 
