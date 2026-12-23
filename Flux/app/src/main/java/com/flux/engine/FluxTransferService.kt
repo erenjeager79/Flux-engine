@@ -35,8 +35,8 @@ class FluxTransferService : Service() {
     private val runner by lazy { FluxTransferRunner.get(this) }
     private val locks by lazy { FluxAwakeLocks(this) }
 
+    @Volatile
     private var policy = FluxHostPolicy()
-
     // Written on the main thread, read by the poller.
     @Volatile
     private var token: FluxExecutionToken? = null
@@ -55,7 +55,13 @@ class FluxTransferService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        runner.onActivity = { startPoller() }
+        runner.onActivity = {
+
+            // Something changed, so the phone may stay awake for a new
+            // attempt even after a long outage.
+            policy = FluxHostPolicy()
+            startPoller()
+        }
     }
 
     override fun onStartCommand(

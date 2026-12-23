@@ -1,0 +1,197 @@
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Auto's choice of connections, with a fake clock. */
+class FluxWorkerSearchTest {
+
+    private val second = 1_000_000_000L
+    private var now = 0L
+
+    private fun FluxWorkerSearch.run(
+        seconds: Int,
+        speed: (Int) -> Double
+    ) = repeat(seconds) {
+        val from = now
+        now += second
+        window(from, now, speed(target), target, 0, true)
+    }
+
+    private fun perConnection(count: Int) = count * 3e6
+
+    @Test
+    fun growsToTheMaximumWithinSeconds() {
+        val search = FluxWorkerSearch(4, 16)
+        search.run(12, ::perConnection)
+        assertEquals(16, search.target)
+        assertEquals(0, search.rollbacks)
+    }
+
+    @Test
+    fun newConnectionsAreNotJudgedBeforeTheyDeliver() {
+        val search = FluxWorkerSearch(8, 16)
+        search.run(4) { 24e6 }
+        assertEquals(16, search.target)
+
+        // Five seconds of setup without any gain.
+        repeat(5) {
+            val from = now
+            now += second
+            search.window(from, now, 24e6, 8, 8, true)
+        }
+        assertEquals(16, search.target)
+
+        search.run(6, ::perConnection)
+        assertEquals(16, search.target)
+        assertEquals(0, search.rollbacks)
+    }
+
+    @Test
+    fun aSlowerNetworkDuringATrialDoesNotRejectIt() {
+        val search = FluxWorkerSearch(8, 16)
+        search.run(4, ::perConnection)
+        assertEquals(16, search.target)
+
+        // The network loses more than half of its speed for good.
+        search.run(40) { perConnection(it) * 0.45 }
+        assertEquals(16, search.target)
+    }
+
+    @Test
+    fun aSlowerNetworkAloneNeverRemovesConnections() {
+        val search = FluxWorkerSearch(16, 16)
+        search.run(20, ::perConnection)
+        search.run(30) { perConnection(it) * 0.2 }
+        assertEquals(16, search.target)
+    }
+
+    @Test
+    fun harmfulConnectionsAreRemoved() {
+        val search = FluxWorkerSearch(8, 16)
+        search.run(300) { if (it <= 8) 40e6 else 25e6 }
+
+        val average = search.measured()
+            .sumOf { it.bytesPerSecond * it.seconds } /
+            search.measured().sumOf { it.seconds }
+
+        assertTrue("average $average", average > 38e6)
+    }
+
+    @Test
+    fun severalRefusalsAtOnceAreOneEvent() {
+        val search = FluxWorkerSearch(8, 16)
+        search.run(4, ::perConnection)
+        assertEquals(16, search.target)
+
+        // Eight new connections, and all are refused.
+        for (others in listOf(15, 14, 13, 12, 11, 10, 9, 8)) {
+            search.refused(now, others)
+        }
+        assertEquals(8, search.target)
+        assertEquals(1, search.refusals)
+    }
+
+    @Test
+    fun recoversWithinSecondsWhenTheServerAllowsMoreAgain() {
+        val search = FluxWorkerSearch(8, 16)
+        search.run(4, ::perConnection)
+        search.refused(now, 8)
+        assertEquals(8, search.target)
+
+        search.run(30, ::perConnection)
+        assertEquals(16, search.target)
+    }
+
+    @Test
+    fun aPermanentLimitIsTestedLessAndLessOften() {
+        val search = FluxWorkerSearch(8, 16)
+
+        repeat(1_200) {
+            val from = now
+            now += second
+            search.window(from, now, 24e6, 8, 0, true)
+            if (search.target > 8) search.refused(now, 8)
+        }
+
+        assertEquals(8, search.target)
+        assertTrue("${search.refusals}", search.refusals in 3..12)
+    }
+
+    @Test
+    fun anotherNetworkForgetsTheOldLimit() {
+        val search = FluxWorkerSearch(8, 16)
+        search.run(4, ::perConnection)
+        repeat(4) {
+            search.refused(now, 8)
+            now += 5 * second
+        }
+        search.networkChanged(now)
+        search.run(14, ::perConnection)
+        assertEquals(16, search.target)
+        assertTrue(search.measured().isNotEmpty())
+    }
+
+    // ---- A-B-B-A comparison ----
+
+    @Test
+    fun comparisonUsesTheSameFileForBothCounts() {
+
+        val test = FluxWorkerComparison(8, 16, 60L)
+        val seen = mutableListOf<Int?>()
+
+        // The network becomes slower all the time.
+        repeat(400) {
+            val from = now
+            now += second
+            val speed = (test.target ?: 4) * 1e6 * (1.0 - it / 1_000.0)
+            test.window(from, now, speed, 5_000.0)
+            if (seen.lastOrNull() != test.target) seen.add(test.target)
+        }
+
+        assertEquals(listOf(8, 16, 8, null), seen)
+
+        val numbers = Regex("""\d+\.\d""")
+            .findAll(assertNotNullText(test.result))
+            .map { it.value.toDouble() }.toList()
+
+        // Equal weight at both ends, so the factor stays two.
+        assertEquals(
+            2.0,
+            (numbers[2] + numbers[3]) / (numbers[0] + numbers[1]),
+            0.05
+        )
+    }
+
+    private fun assertNotNullText(text: String?): String {
+        assertNotNull(text)
+        return text!!
+    }
+
+    @Test
+    fun comparisonNeedsEnoughWorkAndStopsAfterARefusal() {
+
+        val short = FluxWorkerComparison(8, 16, 60L)
+        repeat(100) {
+            now += second
+            short.window(now - second, now, 1e6, 100.0)
+        }
+        assertNull(short.target)
+        assertNull(short.result)
+
+        val test = FluxWorkerComparison(8, 16, 60L)
+        repeat(100) {
+            now += second
+            test.window(now - second, now, 1e6, 5_000.0)
+        }
+        assertEquals(16, test.target)
+        test.abort("the server refused a connection")
+        assertNull(test.target)
+        assertTrue(test.result!!.startsWith("stopped"))
+        assertFalse(test.result!!.contains("MB/s"))
+    }
+}

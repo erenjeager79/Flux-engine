@@ -1074,6 +1074,26 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
 
         root.addView(transport, -1, dp(52))
 
+        val compareSwitch = CheckBox(this).apply {
+            text = "Speed test in large downloads " +
+                "(compares 8 and 16 connections, about 4 minutes)"
+            setTextColor(Color.parseColor("#F1F5F9"))
+            isEnabled = false
+        }
+
+        root.addView(compareSwitch, -1, -2)
+
+        // The saved choice is shown first, and only then can it change.
+        runner.whenSettingsAreKnown {
+
+            compareSwitch.isChecked = runner.compareWorkers
+
+            compareSwitch.setOnCheckedChangeListener { _, on ->
+                runner.changeSettings(compareWorkers = on)
+            }
+
+            compareSwitch.isEnabled = true
+        }
         paste = button(
             "Paste & Download",
             "#2563EB"
@@ -1258,6 +1278,40 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
                     "\n\nLifecycle journal:\n" +
                         tail.joinToString("\n")
                 }
+        }
+
+        button(
+            "Copy speed log",
+            "#24395B"
+        ).setOnClickListener {
+
+            val log = runner.speedLog()
+
+            if (log != null) {
+
+                val clipboard = getSystemService(
+                    Context.CLIPBOARD_SERVICE
+                ) as ClipboardManager
+
+                clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText(
+                        "Flux speed log",
+                        log
+                    )
+                )
+
+                diagnostics.text = log
+            }
+
+            Toast.makeText(
+                this,
+                if (log != null) {
+                    "Speed log copied"
+                } else {
+                    "No speed log yet. Start a download first."
+                },
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         // P16 hosting step: open the Compose downloads

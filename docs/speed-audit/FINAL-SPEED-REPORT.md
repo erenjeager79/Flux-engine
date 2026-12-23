@@ -1,0 +1,102 @@
+# Flux 0.8.0: speed of 15–55 GB downloads
+
+**State:** see the checks of PR #5 for the GitHub build. **No phone and no real server was used.** All verdicts are in `DEBATE.md`.
+
+## What held the speed back
+
+Seconds lost by the old version on 15 / 30 / 55 GB (simulation, 10 runs, new version as reference):
+
+1. **At most 16 connections.** Where a server gives each connection 1 MB/s: 497 / 988 / 1,809 s. At 3 MB/s: 90 / 170 / 305 s.
+2. **Broken connections removed workers.** One break per GB: 116 / 234 / 420 s. Five: 486 / 938 / 1,550 s.
+3. **Several refusals at once collapsed Auto.** 253 / 331 / 470 s after one burst. Where a server allows 8: 381 / 743 / 1,327 s.
+4. **Slow and hasty trials.** Without any limit per connection: 95 / 97 / 94 s.
+5. **The final check read the whole file again.** ARITHMETIC: up to 30 / 60 / 110 s at 500 MB/s.
+
+If none of these happens, the gain is small: 0–5%.
+
+## What was built
+
+| Change | File |
+|---|---|
+| New search for the number of connections | `FluxWorkerSearch.kt`, `FluxCore.kt` |
+| Up to 32 connections in Auto, for files over 1 GB without HTTP/2. Above 16 only for a gain of 5% | `FluxWorkerSearch.kt`, `FluxEngine.kt` |
+| HTTP 403 as a connection limit no longer ends the download | `FluxEngine.kt` |
+| The checksum is calculated during the download | `FluxEarlyHash.kt`, `FluxGuard.kt` |
+| Continues by itself for up to 24 h without internet. All connections together try about every 2 s, not each one every 5 s | `FluxEngine.kt`, `FluxTransferRunner.kt` |
+| Dead connections close after a network change | `FluxEngine.kt`, `FluxNetwork.kt` |
+| **Copy speed log** button with the likely limit | `FluxSpeedLog.kt` |
+| **Speed test** switch (8, 16, 16, 8 connections), off at first | `FluxWorkerComparison.kt` |
+
+## Old against new
+
+Simulation with the real scheduler, 10 runs, same random values for both. Median seconds, [worst run]:
+
+| Case | 15 GB old → new | 30 GB old → new [worst] | 55 GB old → new | Change at 30 GB (95%) |
+|---|---|---|---|---|
+| A 3 MB/s per connection | 400 → 310 | 781 [793] → 611 [614] | 1,417 → 1,112 | -21.8% (-22.6 to -21.3) |
+| B 6 MB/s per connection | 316 → 301 | 621 [632] → 602 [611] | 1,132 → 1,094 | -3.0% (-3.8 to -2.6) |
+| C No limit per connection | 396 → 301 | 698 [746] → 601 [620] | 1,196 → 1,102 | -13.9% (-16.7 to -11.2) |
+| D Unsteady 5G | 402 → 265 | 785 [795] → 521 [561] | 1,434 → 941 | -33.7% (-35.1 to -32.3) |
+| E Wi-Fi with dips | 397 → 339 | 761 [874] → 691 [730] | 1,402 → 1,248 | -9.2% (-15.1 to -5.6) |
+| F Lossy, long distance | 1,895 → 634 | 3,371 [3,422] → 1,355 [1,372] | 5,861 → 2,547 | -59.8% (-60.2 to -59.1) |
+| G Server allows 8 (429) | 1,024 → 643 | 2,029 [2,112] → 1,286 [1,307] | 3,682 → 2,355 | -36.6% (-37.3 to -34.8) |
+| H Server allows 4 (Retry-After) | 1,370 → 1,167 | 2,763 [2,831] → 2,336 [2,392] | 5,036 → 4,285 | -15.4% (-16.6 to -13.0) |
+| I Three refusals at once | 560 → 307 | 938 [969] → 607 [610] | 1,574 → 1,104 | -35.3% (-37.0 to -32.8) |
+| J One break per GB | 428 → 312 | 844 [959] → 610 [621] | 1,531 → 1,111 | -27.8% (-34.0 to -25.6) |
+| K Five breaks per GB | 796 → 310 | 1,545 [1,852] → 607 [617] | 2,657 → 1,107 | -60.7% (-63.4 to -53.6) |
+| L Network change at 200 s | 563 → 422 | 917 [1,088] → 668 [673] | 1,492 → 1,084 | -27.2% (-30.5 to -23.3) |
+| M Over 8 connections do harm | 427 → 432 | 838 [966] → 833 [844] | 1,541 → 1,499 | -0.6% (-3.6 to +0.8) |
+| N Line full with 3 | 432 → 432 | 862 [920] → 863 [871] | 1,576 → 1,577 | +0.1% (-3.6 to +0.8) |
+| O 20% slow servers | 406 → 261 | 797 [860] → 511 [512] | 1,450 → 928 | -35.9% (-37.8 to -34.4) |
+| P Server allows 8 (403) | 678 → 642 | 1,327 [1,340] → 1,288 [1,307] | 2,403 → 2,365 | -3.0% (-4.0 to -1.6) |
+| Q 300 ms delay | 469 → 316 | 904 [1,369] → 617 [626] | 1,624 → 1,114 | -31.8% (-38.5 to -31.1) |
+| R Limit of 8 ends at 300 s | 716 → 611 | 1,109 [1,153] → 909 [942] | 1,746 → 1,407 | -18.0% (-19.5 to -12.6) |
+| S Line full with 9 | 566 → 556 | 1,117 [1,130] → 1,112 [1,116] | 2,042 → 2,030 | -0.5% (-1.1 to +0.1) |
+| T Slows after 200 MB per request | 323 → 306 | 631 [638] → 607 [616] | 1,148 → 1,105 | -3.7% (-5.2 to -2.7) |
+| U 1 MB/s per connection | 1,002 → 505 | 1,985 [1,993] → 997 [1,000] | 3,625 → 1,816 | -49.8% (-49.9 to -49.7) |
+| V 1 MB/s, server allows 16 | 1,002 → 992 | 1,985 [1,993] → 1,975 [1,978] | 3,625 → 3,614 | -0.5% (-0.7 to -0.4) |
+| W 2 MB/s per connection | 542 → 311 | 1,065 [1,071] → 610 [614] | 1,935 → 1,110 | -42.7% (-42.9 to -42.5) |
+
+- **Worst change:** M +1.1% on 15 GB, inside the 3% rule.
+- **Auto against the best fixed count (4 to 32), 30 GB, 3–5 runs:** within 10% in all 23 cases. Largest gaps: E 8.2%, D 5.2%, M 3.9%. Speed there changes during a trial, so Auto sometimes uses fewer for a while.
+- **Requests** rise by up to about 90%, because more connections each fetch ranges. Refusals fall, for example from 90 to 23 in G. In V, with a limit of exactly 16, they rise from 0 to 42.
+- **The network model is the author's own.** Real servers can differ.
+
+## Real engine on a local server
+
+1.5 GB, 3 runs each:
+
+| Case | Old | New |
+|---|---|---|
+| 5 MB/s per connection | 26.8–26.9 s | 24.8–25.0 s |
+| Server allows 8 | 77.1–77.2 s | 40.1–40.2 s |
+| Three refusals at once | 71.4 s | 24.9 s |
+| A break every 80 MB | 106.6–111.5 s | 25.3–25.4 s |
+
+- These new runs used at most 16. With 1.5 MB/s per connection, 16 took 68.9–69.0 s (3 runs) and 32 took 42.0–42.1 s (2 runs).
+- For the same file, 32 connections needed no more processor time than 16 (9.8–11.3 s against 10.1–12.4 s). Heap 24–40 MB. Flushing 1–3% of the time.
+- **Internet gone for 690 s:** continued within one second, correct file. 570 attempts, against 3,754 before the retries were shared.
+- **6 GB file, up to 32 connections, 8 forced breaks:** 42 s, correct file, early checksum equal to a full reading.
+
+## Tests
+
+- **Local: 493 passed, 0 failed**, with a small JUnit replacement. The project now has 619 tests. The others need Android or Compose parts and run only in the GitHub build.
+- `FluxServerLimitTest` on the old version: 5 of the 7 tests that compile there fail. On the new version all 11 pass.
+- No test was removed. **Changed assertions**, both in `FluxLargeFileTest.uselessWorkersAreRemovedAndRetestedLessOften`:
+  - later trials: `target in 4..5` → `target in 4..8`
+  - longest pause: at least 192 s → at least 60 s
+  - Reason: trials double again instead of adding one, and an unnecessary trial costs almost nothing.
+- Some app files (`FluxSettings.kt`, Compose screens) cannot be compiled here.
+
+## File safety
+
+- Every real-engine run above was compared byte by byte: no wrong byte.
+- Unchanged: missing ranges, size, flush and checksum are checked before a file appears in Downloads.
+- The early checksum gives the same result as reading everything (`FluxEarlyHashTest`). It reads only data that is completely written.
+- **Not proven:** the cause of the earlier damaged archive and video, and behavior on a real phone's storage.
+
+## Not done
+
+- **One connection for files without a safe identity** (N5). The 26.9 GB phone download was such a file. None of the connection changes help there.
+- `FluxHttpTransport.kt` and `FluxBoundedBuffers.kt` are unused, but original tests cover them, so they stay.
+- Data from a phone, a real server or 1DM+.

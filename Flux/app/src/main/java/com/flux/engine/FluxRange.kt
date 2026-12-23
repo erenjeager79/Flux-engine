@@ -84,7 +84,9 @@ object FluxRangePolicy {
     ): Long {
 
         require(input.unassignedBytes >= 0L)
-        require(input.workersNeedingAssignments in 1..16)
+        require(
+            input.workersNeedingAssignments in 1..FluxWorkerSearch.MOST
+        )
 
         val remaining = input.unassignedBytes
 

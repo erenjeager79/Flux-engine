@@ -48,6 +48,9 @@ data class FluxSettings(
 
     val wifiOnly: Boolean = false,
 
+    // Compares 8 and 16 workers once in each large download.
+    val compareWorkers: Boolean = false,
+
     val learningEnabled: Boolean = true,
 
     val retryEnabled: Boolean = true,
@@ -112,6 +115,9 @@ object FluxSettingsCodec {
         intPreferencesKey("simultaneous_downloads")
     private val KEY_WIFI_ONLY =
         booleanPreferencesKey("wifi_only")
+
+    private val KEY_COMPARE_WORKERS =
+        booleanPreferencesKey("compare_workers")
     private val KEY_LEARNING_ENABLED =
         booleanPreferencesKey("learning_enabled")
     private val KEY_RETRY_ENABLED =
@@ -165,6 +171,10 @@ object FluxSettingsCodec {
             wifiOnly =
                 prefs[KEY_WIFI_ONLY] ?: defaults.wifiOnly,
 
+            compareWorkers =
+                prefs[KEY_COMPARE_WORKERS]
+                    ?: defaults.compareWorkers,
+
             learningEnabled =
                 prefs[KEY_LEARNING_ENABLED]
                     ?: defaults.learningEnabled,
@@ -203,6 +213,7 @@ object FluxSettingsCodec {
         prefs[KEY_SIMULTANEOUS] =
             settings.simultaneousDownloads
         prefs[KEY_WIFI_ONLY] = settings.wifiOnly
+        prefs[KEY_COMPARE_WORKERS] = settings.compareWorkers
         prefs[KEY_LEARNING_ENABLED] =
             settings.learningEnabled
         prefs[KEY_RETRY_ENABLED] = settings.retryEnabled

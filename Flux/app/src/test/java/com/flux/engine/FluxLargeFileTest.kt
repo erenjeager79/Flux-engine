@@ -319,8 +319,9 @@ class FluxLargeFileTest {
         f.window(8)
         assertEquals(8, f.scheduler.workerTarget())
 
-        // Doubling did not help: return to four, then try only one
-        // extra worker, with growing pauses in between.
+        // Doubling did not help: return to four, then try again, with
+        // growing pauses in between. An unnecessary trial is almost
+        // free, so the pauses end at one minute.
         val trials = mutableListOf<Long>()
 
         var previous = 8
@@ -331,7 +332,7 @@ class FluxLargeFileTest {
 
             val target = f.scheduler.workerTarget()
 
-            assertTrue(target in 4..5)
+            assertTrue(target in 4..8)
 
             if (target > previous) trials.add(f.clock.get())
 
@@ -342,7 +343,7 @@ class FluxLargeFileTest {
             .zipWithNext { a, b -> (b - a) / SECOND }
 
         assertTrue(pauses.toString(), pauses.first() < 40L)
-        assertTrue(pauses.toString(), pauses.last() >= 192L)
+        assertTrue(pauses.toString(), pauses.last() >= 60L)
         assertEquals(pauses.sorted(), pauses)
     }
 

@@ -18,7 +18,7 @@ class FluxRejectedException(message: String) :
 object FluxGuard {
 
     private const val BUFFER = 262144
-    private const val HEADER = 4096
+    const val HEADER = 4096
 
     private val hex =
         "0123456789abcdef".toCharArray()
@@ -175,17 +175,22 @@ object FluxGuard {
         expectedSize: Long,
         expectedHash: String,
         output: java.io.OutputStream? = null,
+
+        // The beginning that was read before. [input] continues there.
+        early: FluxEarlyHash.Part? = null,
         cancelled: () -> Boolean
     ): IntegrityResult {
 
-        val digest =
-            MessageDigest.getInstance("SHA-256")
+        val digest = early?.digest
+            ?: MessageDigest.getInstance("SHA-256")
 
         val buffer = ByteArray(BUFFER)
         val header = ByteArray(HEADER)
 
-        var bytes = 0L
-        var headerSize = 0
+        var bytes = early?.bytes ?: 0L
+        var headerSize = early?.header?.size ?: 0
+
+        early?.header?.copyInto(header)
 
         while (true) {
 

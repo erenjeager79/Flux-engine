@@ -24,6 +24,10 @@ data class FluxTaskConfig(
     // Null means the download cannot be continued later.
     val recovery: FluxRecovery? = null,
     val maximumAutoWorkers: Int = 16,
+
+    // How long a download with progress outlives an outage.
+    val patientOutageMs: Long = FluxNetworkLoss.MAX_NETWORK_WAIT_MS,
+    val compareWorkers: Boolean = false,
     // Experiments without a measured gain. The app never sets them.
     val headerGatedActivation: Boolean = false,
     val adaptiveV2: Boolean = false,
@@ -39,6 +43,8 @@ class FluxTaskController(
             config.learnedWorkers,
             recovery = config.recovery,
             maximumAuto = config.maximumAutoWorkers,
+            patientOutageMs = config.patientOutageMs,
+            compareWorkers = config.compareWorkers,
             headerGatedActivation = config.headerGatedActivation,
             adaptiveV2 = config.adaptiveV2,
             rangeV2 = config.rangeV2,

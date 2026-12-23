@@ -1,0 +1,119 @@
+package com.flux.engine
+import java.util.Random
+import kotlin.math.*
+
+class Sc(
+  val name:String, val rtt:Double=0.1, val ttfb:Double=0.1,
+  val cap:(Double)->Double, val perConn:(Double)->Double,
+  val noise:Double=0.05, val noiseTau:Double=2.0,
+  val limit:(Double)->Int={99}, val limitKind:Int=429, val retryAfter:Double?=null,
+  val lossPerGB:Double=2.0, val resetPerGB:Double=0.0,
+  val slowShare:Double=0.0, val slowFactor:Double=0.4,
+  val penalty:(Int)->Double={1.0}, val netChange:Double=-1.0,
+  val glitch429:List<Pair<Double,Int>> = emptyList(),
+  val throttleAfterReq:Double=1e18, val throttleRate:Double=1e18,
+  val dips:Double=0.0
+)
+class Res(val sec:Double,val req:Long,val refused:Int,val avgWorkers:Double,val endTarget:Int,val steps:String)
+
+class Conn { var lease:FluxLease?=null; var phase=0; var until=0.0; var connected=false; var rate=0.0; var ss=true; var peak=0.0; var lossAt=-1e9; var slow=1.0; var refuseNext=0; var got=0.0; var reqBytes=0.0; var carry=0.0; var delay=0.4 }
+
+fun simulate(s:Sc, sizeGB:Double, fixed:Int?, seed:Long, trace:Boolean=false, learned:Int=START):Res {
+  val r=Random(seed); val size=(sizeGB*1e9).toLong(); var t=0.0; val dt=0.1
+  val clock=longArrayOf(1L)
+  val sch= if(fixed!=null) FluxScheduler(262144L,size,fixed,fixed,false,{clock[0]}) else mk(size,learned){clock[0]}
+  val n= fixed?:32
+  val c=Array(n){Conn()}; var done=262144L; var nz=0.0; var dipUntil=-1.0; var dipF=1.0
+  val slowDet=FluxSlowConnections(); val dummy=okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url("https://a.b/").build())
+  var refused=0; var sumW=0.0; var steps=0; val glitch=s.glitch429.toMutableList(); var changed=false
+  val sb=StringBuilder(); var lastT=-1; val d=DoubleArray(n); val a=DoubleArray(n)
+  var blocked=false
+  fun canAcquire(w:Int):Boolean {
+    if(sch.backoffRemainingMs()>0){ blocked=true; return false }
+    if(blocked){ blocked=false; return false }
+    if(if(fixed!=null) w>=sch.workerTarget() else !mayRun(sch,w)) return false
+    if(sch.unassigned()>0) return true
+    return c.any{ it.lease!=null && it.lease!!.remaining>=2L*1024*1024 && it.lease!!.attempts==0 }
+  }
+  fun request(x:Conn){
+    val serverActive=c.count{ it!==x && (it.phase==2|| (it.phase==1&&it.refuseNext==0)) }
+    var g=0; if(glitch.isNotEmpty()&&t>=glitch[0].first){ g=1; val p=glitch[0]; if(p.second<=1) glitch.removeAt(0) else glitch[0]=p.first to p.second-1 }
+    x.refuseNext= if(serverActive>=s.limit(t)||g==1) s.limitKind else 0
+    x.phase=1; x.until=t+(if(x.connected)1.0 else 3.0)*s.rtt+(if(x.refuseNext!=0)0.0 else s.ttfb*(0.5+r.nextDouble()))
+    if(!x.connected){ x.rate=14600/s.rtt; x.ss=true; x.slow= if(r.nextDouble()<s.slowShare) s.slowFactor*(0.7+0.6*r.nextDouble()) else 1.0 }
+    x.connected=true; x.reqBytes=0.0; x.got=0.0
+  }
+  while(done<size && t<12000){
+    t+=dt; clock[0]=Math.round(t*1000)*1000000L+1
+    nz+= -nz*dt/s.noiseTau + s.noise*sqrt(2*dt/s.noiseTau)*r.nextGaussian()
+    if(s.dips>0&&t>dipUntil&&r.nextDouble()<dt*s.dips){ dipUntil=t+3+r.nextDouble()*12; dipF=0.2+0.4*r.nextDouble() }
+    if(s.netChange>0&&!changed&&t>=s.netChange){ changed=true; netChanged(sch); for(x in c){ x.connected=false; if(x.phase!=0&&x.lease!=null){x.phase=3;x.until=t+0.3} } }
+    var act=0
+    for(w in 0 until n){ val x=c[w]
+      if(x.lease==null && canAcquire(w)){ x.lease=sch.acquire(w); x.lease!!.call=dummy; x.delay=0.4; request(x) }
+      if(x.phase==3&&t>=x.until){ if(sch.backoffRemainingMs()<=0 && !blocked) request(x) }
+      if(x.phase==1&&t>=x.until){
+        if(x.refuseNext!=0){ refused++; if(x.refuseNext!=429) x.connected=false
+          val l=x.lease!!
+          val delay= s.retryAfter ?: (0.4*2.0.pow(min(l.attempts,6))+r.nextDouble()*0.2)
+          if(refusedHook(sch,l,(delay*1000).toLong(),x.refuseNext)) { x.lease=null; x.phase=0 } else { x.phase=3; x.until=t+delay }
+        } else x.phase=2 }
+      d[w]=0.0
+      if(x.phase==2){ act++
+        var p=s.perConn(t)*x.slow; if(x.reqBytes>s.throttleAfterReq) p=min(p,s.throttleRate)
+        if(x.ss){ x.rate*=2.0.pow(dt/s.rtt); if(x.rate>=p){x.rate=p;x.ss=false} } else { val K=1.4*cbrt(max(4.0,x.peak*s.rtt/1460)*0.75); x.rate=min(1e12,x.peak*(0.7+0.3*((t-x.lossAt)/K)));  if(t-x.lossAt>K) x.rate=max(x.rate,x.peak*(1+0.5*((t-x.lossAt)/K-1))) }
+        d[w]=min(p,x.rate)*dt } }
+    // max-min
+    var capB=max(0.02,exp(nz)*(if(t<dipUntil)dipF else 1.0))*s.cap(t)*s.penalty(act)*dt
+    var left=capB; val open=(0 until n).filter{d[it]>0}.sortedBy{d[it]}; var k=open.size
+    for(w in open){ val sh=left/k; a[w]=min(d[w],sh); left-=a[w]; k-- }
+    for(w in open){ val x=c[w]; val l=x.lease!!; if(l.remaining<=0){ x.connected=false; sch.complete(l); x.lease=null; x.phase=0; continue }; x.carry+=a[w]; var b=x.carry.toLong(); if(b<=0) continue; x.carry-=b
+      while(b>0){ val res=sch.reserve(l,min(b,1L shl 30).toInt()); if(res.second<=0) break; b-=res.second; done+=res.second; x.reqBytes+=res.second; sch.committed(l,res.second,done); x.got+=res.second }
+      if(l.remaining<=0L){ sch.complete(l); if(b>0) {x.connected=x.connected}; x.lease=null; x.phase=0; continue }
+      val gb=a[w]/1e9
+      if(!x.ss&&r.nextDouble()<gb*s.lossPerGB*20){ if(x.lossAt<t-s.rtt){ x.peak=max(a[w]/dt,x.rate.coerceAtMost(s.perConn(t))); x.lossAt=t } } else if(!x.ss&&x.peak==0.0){x.peak=x.rate;x.lossAt=t}
+      if(r.nextDouble()<gb*s.resetPerGB){ x.connected=false; val dl=0.4+r.nextDouble()*0.2; resetHook(sch,l); x.phase=3; x.until=t+dl }
+    }
+    if(((t/dt).toInt())%5==0){ val sl=slowDet.inspect((t*1000).toLong(),sch.workers(),sch.recentlyLimited()); if(sl!=null&&c[sl].lease!=null){ c[sl].connected=false; request(c[sl]) } }
+    sumW+=act; steps++
+    val tg=sch.workerTarget(); if(tg!=lastT&&sb.length<400){ sb.append("${t.roundToInt()}s:$tg "); lastT=tg }
+  }
+  return Res(t,sch.issued(),refused,sumW/steps,sch.workerTarget(),sb.toString())
+}
+val MB=1e6
+val scenarios=listOf(
+  Sc("A per-conn 3MB/s, line 50",cap={50*MB},perConn={3*MB}),
+  Sc("B per-conn 6, line 50, noise .15",cap={50*MB},perConn={6*MB},noise=0.15),
+  Sc("C no per-conn limit, line 50",cap={50*MB},perConn={100*MB},noise=0.1),
+  Sc("D 5G noise .3 per-conn 3",cap={60*MB},perConn={3*MB},noise=0.3,noiseTau=3.0),
+  Sc("E WiFi dips, per-conn 4",cap={50*MB},perConn={4*MB},noise=0.15,dips=1/40.0),
+  Sc("F lossy path, rtt 200",rtt=0.2,ttfb=0.2,cap={50*MB},perConn={50*MB},lossPerGB=15.0),
+  Sc("G server allows 8, 429",cap={50*MB},perConn={4*MB},limit={8},noise=0.1),
+  Sc("H server allows 4, 429 Retry-After 2",cap={50*MB},perConn={5*MB},limit={4},retryAfter=2.0),
+  Sc("I three 429 at once at 60 s",cap={50*MB},perConn={3*MB},glitch429=listOf(60.0 to 3),noise=0.1),
+  Sc("J one reset per GB",cap={50*MB},perConn={3*MB},resetPerGB=1.0,noise=0.1),
+  Sc("K five resets per GB",cap={50*MB},perConn={3*MB},resetPerGB=5.0,noise=0.1),
+  Sc("L network 10 then 60 at 200 s",cap={t->if(t<200)10*MB else 60*MB},perConn={3.5*MB},netChange=200.0,noise=0.1),
+  Sc("M over 8 costs 4% each",cap={45*MB},perConn={7*MB},penalty={n->1.0-0.04*max(0,n-8)},noise=0.08),
+  Sc("N per-conn 12, line 35",cap={35*MB},perConn={12*MB},noise=0.1),
+  Sc("O 20% slow backends",cap={60*MB},perConn={3.5*MB},slowShare=0.2,slowFactor=0.35,noise=0.08),
+  Sc("P allows 8, over limit = 403",cap={50*MB},perConn={4*MB},limit={8},limitKind=403,noise=0.1),
+  Sc("Q rtt 300, ttfb .5",rtt=0.3,ttfb=0.5,cap={50*MB},perConn={3*MB},noise=0.1),
+  Sc("R limit 8 then none after 300 s",cap={50*MB},perConn={3*MB},limit={t->if(t<300)8 else 99},noise=0.1),
+  Sc("S per-conn 3, mild gain 8->16",cap={27*MB},perConn={3*MB},noise=0.12),
+  Sc("U per-conn 1 MB/s",cap={50*MB},perConn={1*MB}),
+  Sc("V per-conn 1, server allows 16",cap={50*MB},perConn={1*MB},limit={16}),
+  Sc("W per-conn 2, line 50",cap={50*MB},perConn={2*MB}),
+  Sc("T throttled after 200MB/request",cap={50*MB},perConn={5*MB},throttleAfterReq=200e6,throttleRate=1*MB,noise=0.1)
+)
+fun med(v:List<Double>)=v.sorted().let{ if(it.size%2==1) it[it.size/2] else (it[it.size/2-1]+it[it.size/2])/2 }
+fun main(a:Array<String>){
+  val gb=(a.getOrNull(0)?:"30").toDouble(); val seeds=(a.getOrNull(1)?:"10").toInt(); val f=a.getOrNull(2); val fixedToo=a.getOrNull(3)=="fixed"
+  println("size $gb GB, $seeds seeds; seconds median [worst]")
+  for(s in scenarios){ if(f!=null&&f!="all"&&f.none{it==s.name[0]}) continue
+    val rs=(1..seeds).map{ simulate(s,gb,null,it.toLong()) }
+    var best=""; if(fixedToo){ val fx=listOf(2,4,6,8,12,16).map{ k-> k to med((1..min(3,seeds)).map{ simulate(s,gb,k,it.toLong()).sec }) }; val b=fx.minByOrNull{it.second}!!; best=" best fixed ${b.first}: %.0f".format(b.second) }
+    println("%-36s %6.0f [%6.0f] req %4d refus %3d avgW %4.1f%s  %s".format(s.name,med(rs.map{it.sec}),rs.maxOf{it.sec},rs[0].req,rs[0].refused,rs.map{it.avgWorkers}.average(),best,rs.maxByOrNull{it.sec}!!.steps.take(a.getOrNull(4)?.toInt()?:90)))
+    println("RAW "+s.name.first()+" "+rs.map{ "%.1f".format(it.sec) }.joinToString(" ")+" | "+rs.map{it.req}.average().toInt()+" "+rs.map{it.refused}.average().toInt()+" "+"%.1f".format(rs.map{it.avgWorkers}.average()))
+  }
+}

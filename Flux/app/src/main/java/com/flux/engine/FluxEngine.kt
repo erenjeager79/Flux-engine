@@ -187,7 +187,13 @@ class FluxEngine(
     private val recovery: FluxRecovery? = null,
     private val outageLimitMs: Long = FluxNetworkLoss.MAX_NETWORK_WAIT_MS,
     private val checkpointMs: Long = 10_000L,
-    private val maximumAuto: Int = 16
+    private val maximumAuto: Int = 16,
+
+    // How long a download with progress outlives an outage.
+    private val patientOutageMs: Long = outageLimitMs,
+
+    // Optional: compares 8 and 16 workers once in a large download.
+    private val compareWorkers: Boolean = false
 ) {
 
     init {
@@ -232,6 +238,28 @@ class FluxEngine(
     var finalChunk = 0L
         private set
 
+    /** Time that all workers together spent writing. */
+    val writeNanos = AtomicLong(0)
+
+    /** Speeds that Auto has measured with different counts. */
+    val measured: List<FluxWorkerSearch.Measured>
+        get() = lastSchedule?.measuredWorkers().orEmpty()
+
+    val refusals: Int
+        get() = lastSchedule?.refusals() ?: 0
+
+    val comparison: String?
+        get() = lastSchedule?.comparisonResult()
+
+    /**
+     * Length of the beginning that parallel workers have completely
+     * written. It is never written again.
+     */
+    fun finishedPrefix(): Long {
+        val missing = lastSchedule?.missing() ?: return 0L
+        return missing.firstOrNull()?.start ?: total.coerceAtLeast(0L)
+    }
+
     val tailSplits = AtomicInteger(0)
 
     @Volatile
@@ -259,6 +287,12 @@ class FluxEngine(
         private const val MAX_SERVER_RETRIES = 10
         private const val SERVER_BACKOFF_LIMIT = 30_000L
         private const val NETWORK_BACKOFF_LIMIT = 5_000L
+        private const val LONG_OUTAGE_MS = 600_000L
+        private const val LONG_OUTAGE_BACKOFF = 60_000L
+
+        // In an outage all workers together try about this often.
+        private const val OUTAGE_PROBE_MS = 2_000L
+        private const val SETTLED_OUTAGE_MS = 30_000L
         private const val OUTAGE_MS = 3_000L
 
         // Saved progress worth protecting from an automatic restart.
@@ -274,6 +308,9 @@ class FluxEngine(
         private const val WEAK = "weak "
 
         private val EXPIRED_LINK = setOf(401, 403, 404, 410)
+
+        // Servers use these when there are too many connections.
+        private val LIMITING = setOf(403, 429, 503)
 
         private val RANGE_PATTERN =
             Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
@@ -398,13 +435,62 @@ class FluxEngine(
 
         if (waiting) {
             interrupted = true
+            dropConnections()
             saveSoon?.invoke()
         } else {
+            wakes.incrementAndGet()
             released()
         }
     }
 
     fun isHeld(): Boolean = held
+
+    /** Most connections that may download this file. */
+    val maximumWorkers: Int
+        get() = lastSchedule?.maximumWorkers ?: 1
+    /**
+     * The phone uses another network now. Connections of the old one
+     * would only end after a long timeout, so they are closed, and the
+     * best number of connections is searched again.
+     */
+    fun networkChanged() {
+
+        interrupted = true
+
+        scheduler?.networkChanged()
+
+        dropConnections()
+    }
+
+    /** Ends a wait before the next attempt. */
+    fun retryNow() {
+        wakes.incrementAndGet()
+    }
+
+    /** Time without any data while a connection was wanted. */
+    fun idleMillis(): Long = scheduler?.idleMillis() ?: 0L
+
+    /** Closes connections. The cause is known, so none of them counts
+     * as a failure of the server. */
+    private fun dropConnections() {
+
+        // Before the calls end, so every one of them is recognized.
+        drops.incrementAndGet()
+        wakes.incrementAndGet()
+
+        val current = synchronized(lock) { calls.toList() }
+
+        current.forEach { it.cancel() }
+
+        client.connectionPool.evictAll()
+    }
+
+    private val drops = AtomicInteger(0)
+    private val wakes = AtomicInteger(0)
+
+    // Workers wait for the end of an outage.
+    @Volatile
+    private var outageWaits = false
 
     private fun released() {
 
@@ -1338,10 +1424,11 @@ class FluxEngine(
             throw FluxStorageException(e)
         }
 
-        schedule.storageWriteSample(
-            System.nanoTime() - writeStartNs,
-            amount
-        )
+        val writeNs = System.nanoTime() - writeStartNs
+
+        writeNanos.addAndGet(writeNs)
+
+        schedule.storageWriteSample(writeNs, amount)
 
         val successful =
             downloaded.addAndGet(amount.toLong())
@@ -1349,6 +1436,12 @@ class FluxEngine(
         metrics.progress(successful, size)
 
         schedule.committed(lease, amount, successful)
+
+        // The outage is over, so nobody needs to wait any longer.
+        if (outageWaits) {
+            outageWaits = false
+            wakes.incrementAndGet()
+        }
 
         // F2.4: first parallel bytes committed.
         metrics.markFirstProductive()
@@ -1444,9 +1537,10 @@ class FluxEngine(
         e: IOException,
         attempts: Int,
         schedule: FluxScheduler,
-        redirected: Boolean
+        redirected: Boolean,
+        busy: Boolean = false,
+        lease: FluxLease? = null
     ): Boolean {
-
         // An expired redirect is renewed even before the first
         // block has arrived.
         if (
@@ -1456,8 +1550,18 @@ class FluxEngine(
 
         // Later failures are judged more patiently than a server
         // that has never delivered a usable range.
+        // An early 403 can be a limit on the number of connections.
+        // Then other requests of the same moment do succeed.
         val proven =
-            resumedBytes > 0L || schedule.hasProgress()
+            resumedBytes > 0L || schedule.hasProgress() ||
+                lease != null &&
+                e is FluxHttpException && e.status == 403 &&
+                schedule.awaitProgress(lease)
+        // Only this extra connection is refused. Others download.
+        if (
+            proven && e is FluxHttpException &&
+            e.status in LIMITING && busy
+        ) return true
 
         if (!proven) {
             return retryable(e) && (
@@ -1486,7 +1590,7 @@ class FluxEngine(
                     .none {
                         it is java.security.cert
                             .CertificateException
-                    } && schedule.idleMillis() < outageLimitMs
+                    } && schedule.idleMillis() < patientOutageMs
 
             !retryable(e) -> false
 
@@ -1495,7 +1599,7 @@ class FluxEngine(
 
             // Keep trying while any worker still progresses, and
             // for a bounded time after the last useful byte.
-            else -> schedule.idleMillis() < outageLimitMs
+            else -> schedule.idleMillis() < patientOutageMs
         }
     }
 
@@ -1560,6 +1664,8 @@ class FluxEngine(
         )
 
         parallelStart = firstLength
+
+        if (compareWorkers) schedule.compare(FluxWorkerComparison())
 
         scheduler = schedule
 
@@ -1702,6 +1808,9 @@ class FluxEngine(
                                 schedule.awaitPermission()
 
                                 val address = link.current
+                                val before = drops.get()
+
+                                schedule.requested(lease)
 
                                 try {
 
@@ -1749,6 +1858,12 @@ class FluxEngine(
                                         continue
                                     }
 
+                                    // Closed by Flux itself.
+                                    if (
+                                        drops.get() != before &&
+                                        e !is FluxStorageException
+                                    ) continue
+
                                     schedule.failed()
 
                                     if (
@@ -1756,7 +1871,9 @@ class FluxEngine(
                                             e,
                                             lease.attempts,
                                             schedule,
-                                            address != link.original
+                                            address != link.original,
+                                            schedule.othersReceive(lease),
+                                            lease
                                         )
                                     ) {
                                         throw e
@@ -1772,6 +1889,16 @@ class FluxEngine(
                                         link.expire(address)
                                     }
 
+                                    // The first 403 may only mean that
+                                    // the redirect has expired.
+                                    val refused = http != null && (
+                                        http.status == 429 ||
+                                            http.status == 503 ||
+                                            http.retryAfter != null ||
+                                            http.status == 403 &&
+                                            lease.attempts > 0
+                                        )
+
                                     val delay = if (
                                         http?.retryAfter != null
                                     ) {
@@ -1782,10 +1909,14 @@ class FluxEngine(
                                     } else {
                                         FluxRetry.recoveryDelay(
                                             lease.attempts,
-                                            if (http != null) {
-                                                SERVER_BACKOFF_LIMIT
-                                            } else {
-                                                NETWORK_BACKOFF_LIMIT
+                                            when {
+                                                http != null ->
+                                                    SERVER_BACKOFF_LIMIT
+                                                schedule.idleMillis() >=
+                                                    SETTLED_OUTAGE_MS ->
+                                                    outageDelay()
+                                                else ->
+                                                    NETWORK_BACKOFF_LIMIT
                                             }
                                         )
                                     }
@@ -1799,7 +1930,10 @@ class FluxEngine(
                                         schedule.idleMillis() >=
                                             OUTAGE_MS
 
-                                    if (outage) interrupted = true
+                                    if (outage) {
+                                        interrupted = true
+                                        outageWaits = true
+                                    }
 
                                     mode = if (outage) {
                                         "Waiting for network"
@@ -1807,25 +1941,38 @@ class FluxEngine(
                                         "Recovery: retry ${lease.attempts}"
                                     }
 
-                                    if (
-                                        e is FluxHttpException &&
-                                        (
-                                            e.status == 429 ||
-                                            e.status == 503 ||
-                                            e.retryAfter != null
-                                        )
-                                    ) {
+                                    if (refused) {
 
-                                        schedule.backoff(delay)
+                                        val exact =
+                                            http?.retryAfter != null
 
+                                        if (
+                                            schedule.refused(
+                                                lease, delay, exact
+                                            )
+                                        ) break
+
+                                        // While others download, the file
+                                        // itself is still available. Then
+                                        // only this connection waits.
+                                        if (
+                                            schedule.othersReceive(lease)
+                                        ) {
+                                            lease.attempts = minOf(
+                                                lease.attempts,
+                                                MAX_CHUNK_RETRIES - 1
+                                            )
+
+                                            if (!exact) waitRetry(delay)
+                                        }
                                     } else {
 
                                         // An outage is not evidence
                                         // of too many workers.
-                                        if (!outage) {
-                                            schedule
-                                                .individualFailure()
-                                        }
+                                        if (
+                                            !outage &&
+                                            schedule.broke(lease)
+                                        ) break
 
                                         waitRetry(delay)
                                     }
@@ -1940,12 +2087,24 @@ class FluxEngine(
         maximumAuto.coerceAtLeast(2),
         when {
             http2 || size < 64_000_000L -> 4
-            size >= FluxRangePolicy.LARGE_FILE -> 16
+            size >= FluxRangePolicy.LARGE_FILE -> FluxWorkerSearch.MOST
             else -> 8
         }
     )
 
+    /** Longest wait of one worker, so that all share the probing. */
+    private fun outageDelay(): Long {
+
+        val shared = OUTAGE_PROBE_MS * workerLimit.coerceAtLeast(1)
+
+        return java.util.concurrent.ThreadLocalRandom.current()
+            .nextLong(shared / 2, shared * 3 / 2)
+            .coerceAtLeast(NETWORK_BACKOFF_LIMIT)
+    }
+
     private fun waitRetry(delay: Long) {
+
+        val started = wakes.get()
 
         val deadline =
             System.nanoTime() + delay * 1_000_000L
@@ -1956,17 +2115,24 @@ class FluxEngine(
 
             val left = deadline - System.nanoTime()
 
-            if (left <= 0) return
+            if (left <= 0 || wakes.get() != started) return
 
             Thread.sleep(
                 minOf(
-                    50L,
+                    if (outageWaits) 250L else 50L,
                     (left / 1_000_000L)
                         .coerceAtLeast(1L)
                 )
             )
         }
     }
+
+    /** True unless the error is about storage or the file itself. */
+    private fun isTransport(e: IOException): Boolean =
+        FluxNetworkLoss.isNetworkLoss(e) ||
+            FluxNetworkLoss.isBroken(e) ||
+            e.message == "Canceled" ||
+            e.message == "Socket closed"
 
     /** Same limits as [mayRetry], for requests outside a range. */
     private fun <T> withHttpRetry(
@@ -1984,11 +2150,22 @@ class FluxEngine(
 
             checkRunning()
 
+            // A request must not start on a network that is not allowed.
+            if (pauseRequested) awaitResume()
+
+            val before = drops.get()
+
             try {
                 return operation()
             } catch (e: IOException) {
 
                 checkRunning()
+
+                // Closed by Flux itself.
+                if (drops.get() != before && isTransport(e)) {
+                    interrupted = true
+                    continue
+                }
 
                 if (
                     FluxNetworkLoss.isNetworkLoss(e) ||
@@ -2017,7 +2194,15 @@ class FluxEngine(
                     val waited =
                         (System.nanoTime() - lossStarted) / 1_000_000L
 
-                    if (waited >= outageLimitMs) throw e
+                    val limit = if (
+                        resumedBytes > 0L || downloaded.get() > 0L
+                    ) {
+                        patientOutageMs
+                    } else {
+                        outageLimitMs
+                    }
+
+                    if (waited >= limit) throw e
 
                     interrupted = true
                     mode = "Waiting for network"
@@ -2025,7 +2210,11 @@ class FluxEngine(
                     waitRetry(
                         FluxRetry.recoveryDelay(
                             networkWaits++,
-                            NETWORK_BACKOFF_LIMIT
+                            if (waited >= LONG_OUTAGE_MS) {
+                                LONG_OUTAGE_BACKOFF
+                            } else {
+                                NETWORK_BACKOFF_LIMIT
+                            }
                         )
                     )
 
@@ -2330,7 +2519,7 @@ class FluxEngine(
                 // strong validator (see singleMode above).
                 strongEtag!!,
                 destination,
-                minOf(learnedWorkers.coerceIn(2, 8), maxWorkers),
+                minOf(learnedWorkers.coerceIn(2, 16), maxWorkers),
                 maxWorkers,
                 requestedWorkers == 0,
                 gaps.map { Segment(it.start, it.endExclusive) }
@@ -2969,7 +3158,7 @@ class FluxEngine(
                 ).toInt()
 
                 initialWorkers = minOf(
-                    learnedWorkers.coerceIn(2, 8),
+                    learnedWorkers.coerceIn(2, 16),
                     maxWorkers
                 )
             } else {

@@ -45,6 +45,9 @@ class FluxTransferRunner private constructor(
         // Smaller rejected files are removed without asking.
         private const val VALUABLE = 64L * 1024 * 1024
 
+        // An outage of one night must not end a large download.
+        private const val PATIENCE_MS = 24L * 60 * 60 * 1000
+        private const val LOG_SECONDS = 5L
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -133,6 +136,16 @@ class FluxTransferRunner private constructor(
 
         @Volatile
         var status = "Connecting..."
+
+        val log = FluxSpeedLog()
+
+        // The network that Android described last, and its kind.
+        var connection: android.net.Network? = null
+        var kind: List<Boolean>? = null
+        var validated = false
+        var offline = false
+        @Volatile
+        var hash: FluxEarlyHash? = null
     }
 
     val storage = FluxStorage(app)
@@ -166,10 +179,29 @@ class FluxTransferRunner private constructor(
     var lastOutcome: Outcome? = null
         private set
 
-    // Changed only on the device's settings store.
+    private val settings = FluxSettingsStore.create(app)
+
     @Volatile
     private var maximumAutoWorkers = 16
 
+    /** Compares 8 and 16 connections once in a large download. */
+    @Volatile
+    var compareWorkers = false
+        private set
+
+    // Read once, before the first request.
+    private val switches = lazy {
+        try {
+            kotlinx.coroutines.runBlocking {
+                settings.settings.first()
+            }.let {
+                maximumAutoWorkers = it.maximumAutoWorkers
+                compareWorkers = it.compareWorkers
+            }
+        } catch (_: Exception) {
+            journal("SETTINGS_READ_FAILED", "defaults used")
+        }
+    }
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -198,14 +230,7 @@ class FluxTransferRunner private constructor(
     }
 
     init {
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                maximumAutoWorkers = FluxSettingsStore
-                    .create(app).settings.first().maximumAutoWorkers
-            } catch (_: Exception) {
-                journal("SETTINGS_READ_FAILED", "ceiling=default16")
-            }
-        }
+        CoroutineScope(Dispatchers.IO).launch { switches.value }
     }
 
     // ---- What a screen or the service may show ----
@@ -263,6 +288,36 @@ class FluxTransferRunner private constructor(
 
     // ---- Commands ----
 
+    /** Changes the speed test switch and remembers it. */
+    fun changeSettings(compareWorkers: Boolean) {
+
+        // Otherwise the stored values could replace the new ones.
+        switches.value
+
+        this.compareWorkers = compareWorkers
+
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                // The newest value, even if writes overtake each other.
+                settings.update {
+                    it.copy(
+                        compareWorkers =
+                            this@FluxTransferRunner.compareWorkers
+                    )
+                }
+            } catch (_: Exception) {
+                journal("SETTINGS_WRITE_FAILED")
+            }
+        }
+    }
+
+    /** Runs [action] on the main thread once the switches are known. */
+    fun whenSettingsAreKnown(action: () -> Unit) {
+        CoroutineScope(Dispatchers.IO).launch {
+            switches.value
+            main.post(action)
+        }
+    }
     /** Starts or continues [order]. Returns a reason if it cannot. */
     fun start(order: FluxOrder): String? {
 
@@ -299,7 +354,15 @@ class FluxTransferRunner private constructor(
                     if (decision.transport == 1) h1Client else client
                     ).newBuilder().eventListener(stats).build(),
                 learnedWorkers = decision.workers,
-                maximumAutoWorkers = maximumAutoWorkers,
+                // Sixteen is the highest setting. Then Auto may test
+                // more, and keeps them only for a clear gain.
+                maximumAutoWorkers = if (maximumAutoWorkers >= 16) {
+                    FluxWorkerSearch.MOST
+                } else {
+                    maximumAutoWorkers
+                },
+                patientOutageMs = PATIENCE_MS,
+                compareWorkers = compareWorkers,
                 recovery = object : FluxRecovery {
 
                     override val relinked = order.relinked
@@ -430,6 +493,100 @@ class FluxTransferRunner private constructor(
         )
     }
 
+    /** Called for every change of Android's default network. */
+    private fun networkChanged(
+        job: Job,
+        snapshot: FluxNetworkSnapshot,
+        network: android.net.Network?
+    ) {
+
+        val available = snapshot.available
+
+        if (!available) job.task.holdForNetwork(true)
+
+        val returned = network != null &&
+            (job.offline || job.connection != network)
+
+        job.offline = network == null
+
+        if (network != null) {
+
+            val kind = listOf(
+                snapshot.wifiTransport, snapshot.cellularTransport
+            )
+
+            // A VPN stays the same network when the one below changes.
+            if (
+                job.connection != null &&
+                (
+                    job.connection != network ||
+                        job.kind != kind && job.kind?.contains(true) == true
+                    )
+            ) {
+                journal("NETWORK_CHANGED", "wifi=${kind[0]}")
+                job.task.networkChanged()
+            }
+
+            job.connection = network
+            job.kind = kind
+        }
+
+        val works = available && snapshot.validated && !job.validated
+
+        job.validated = snapshot.validated
+
+        if (available) job.task.holdForNetwork(false)
+
+        // The internet came back, perhaps after a long time.
+        if (works) job.task.retryNow()
+
+        // Not for every small change: this allows the phone to stay
+        // awake for a while.
+        if (available && (works || returned)) onActivity?.invoke()
+    }
+
+    private fun record(job: Job) {
+
+        val task = job.task
+
+        job.log.add(
+            FluxSpeedLog.Reading(
+                SystemClock.elapsedRealtime() - job.started,
+                task.downloaded.get(),
+                task.workerLimit,
+                task.activeWorkers.get(),
+                learning.network(),
+                task.retries.get(),
+                task.writeNanos.get() / 1_000_000L,
+                task.flushMillis,
+                android.os.Process.getElapsedCpuTime(),
+                runCatching {
+                    app.getSystemService(
+                        android.os.PowerManager::class.java
+                    ).currentThermalStatus
+                }.getOrDefault(0),
+                task.isPaused() || task.isHeld()
+            )
+        )
+    }
+
+    private fun facts(task: FluxEngine) = FluxSpeedLog.Facts(
+        Runtime.getRuntime().availableProcessors(),
+        task.measured,
+        task.refusals,
+        task.workerLimit,
+        task.maximumWorkers,
+        task.comparison
+    )
+
+    /** Speed log of the running or the last download, for copying. */
+    fun speedLog(): String? = job
+        ?.let { runCatching { it.log.text(facts(it.task)) }.getOrNull() }
+        ?: lastLog
+
+    @Volatile
+    private var lastLog: String? = null
+
     fun journal(event: String, detail: String = "") {
         FluxLifecycleJournal.append(records, event, detail)
     }
@@ -440,11 +597,20 @@ class FluxTransferRunner private constructor(
 
         maintain()
 
+        switches.value
+
         val monitor = FluxNetworkMonitor(app, FluxNetworkAuthority()) {
-            available ->
-            job.task.holdForNetwork(!available)
-            if (available) onActivity?.invoke()
+            snapshot, network ->
+            networkChanged(job, snapshot, network)
         }
+
+        val recorder = java.util.concurrent.Executors
+            .newSingleThreadScheduledExecutor()
+
+        recorder.scheduleWithFixedDelay(
+            { runCatching { record(job) } },
+            0L, LOG_SECONDS, TimeUnit.SECONDS
+        )
 
         var outcome = Outcome(
             job.order.url, false, false, false,
@@ -479,6 +645,13 @@ class FluxTransferRunner private constructor(
         } finally {
 
             monitor.stop()
+
+            recorder.shutdownNow()
+            job.hash?.stop()
+            lastLog = runCatching {
+                record(job)
+                job.log.text(facts(job.task))
+            }.getOrNull()
 
             job.channel?.let { runCatching { it.close() } }
 
@@ -551,9 +724,11 @@ class FluxTransferRunner private constructor(
         fresh: Boolean
     ): FileChannel {
 
+        job.hash?.stop()
+        job.hash = null
+
         job.channel?.close()
         job.channel = null
-
         job.response = response
         job.size = size
 
@@ -600,6 +775,17 @@ class FluxTransferRunner private constructor(
         }
 
         job.channel = channel
+
+        // Otherwise the end result must be read from storage.
+        if (
+            direct && size >= VALUABLE &&
+            job.order.expectedHash.isEmpty() &&
+            FluxServerChecksum.sha256(response::header) == null
+        ) {
+            job.hash = FluxEarlyHash(channel, {
+                job.task.finishedPrefix()
+            }).start()
+        }
 
         if (size > 0L) {
 
@@ -682,6 +868,17 @@ class FluxTransferRunner private constructor(
                 ?: throw IOException("Cannot read the downloaded file")
         } ?: FileInputStream(partials.dataFile(job.order.url))
 
+    private fun skip(input: InputStream, bytes: Long) {
+
+        var left = bytes
+
+        while (left > 0L) {
+            val count = input.skip(left)
+            if (count <= 0L) throw IOException("Stored file is too short")
+            left -= count
+        }
+    }
+
     private fun checkRunning(job: Job) {
         if (job.task.isCancelled()) throw IOException("Cancelled")
     }
@@ -696,6 +893,8 @@ class FluxTransferRunner private constructor(
 
         val channel = checkNotNull(job.channel)
 
+        val early = job.hash?.stop()
+        job.hash = null
         // A failed flush or close means the data may not be stored.
         channel.force(true)
 
@@ -724,7 +923,7 @@ class FluxTransferRunner private constructor(
         try {
 
             val integrity = if (direct != null) {
-                verify(job, result, null)
+                verify(job, result, null, early)
             } else {
                 storage.openDestination(uri, true).use { copy ->
                     verify(
@@ -767,10 +966,14 @@ class FluxTransferRunner private constructor(
     private fun verify(
         job: Job,
         result: FluxResult,
-        output: java.io.OutputStream?
+        output: java.io.OutputStream?,
+        early: FluxEarlyHash.Part? = null
     ): IntegrityResult {
 
         val integrity = stored(job).use {
+
+            if (early != null) skip(it, early.bytes)
+
             FluxGuard.verify(
                 it,
                 job.named.name,
@@ -778,7 +981,8 @@ class FluxTransferRunner private constructor(
                     job.size, result.bytes
                 ),
                 job.order.expectedHash,
-                output
+                output,
+                early
             ) { job.task.isCancelled() }
         }
 
@@ -953,6 +1157,7 @@ class FluxTransferRunner private constructor(
             "\nContinued from: ${task.resumedBytes}" +
             "\nInterrupted: ${task.interrupted}" +
             "\nDirect saving: ${job.destination != null}" +
+            "\nServer addresses: ${job.stats.addresses()}" +
             "\nRequests: ${task.metrics.rangeRequests.get()}" +
             "\nRetries: ${task.retries.get()}" +
             "\nStalls: ${task.metrics.stalls.get()}" +

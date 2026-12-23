@@ -57,14 +57,13 @@ object FluxBuffers {
 
     private const val SIZE = 131072
 
-    // F3.1 (P08): strictly bounded. All 20 buffers are allocated
+    // F3.1 (P08): strictly bounded. All 36 buffers are allocated
     // up front; acquire() never allocates on exhaustion (the old
     // poll-or-allocate fallback could grow memory without bound
-    // under contention). Engine holders are at most 16 workers
+    // under contention). Engine holders are at most 32 workers
     // plus the sequential probe, so exhaustion means a bug:
     // fail closed with IOException instead of allocating.
-    private const val CAPACITY = 20
-
+    private const val CAPACITY = 36
     private val available =
         ArrayBlockingQueue<ByteArray>(CAPACITY)
 
@@ -203,6 +202,22 @@ class FluxTransportStats : EventListener() {
     val connections = AtomicInteger(0)
     val acquisitions = AtomicInteger(0)
 
+    // Only counted. An address could reveal the server.
+    private val offered = java.util.concurrent.ConcurrentHashMap
+        .newKeySet<java.net.InetAddress>()
+    private val used = java.util.concurrent.ConcurrentHashMap
+        .newKeySet<java.net.InetAddress>()
+
+    override fun dnsEnd(
+        call: Call,
+        domainName: String,
+        inetAddressList: List<java.net.InetAddress>
+    ) {
+        offered.addAll(inetAddressList)
+    }
+
+    fun addresses(): String = "${used.size} used of ${offered.size}"
+
     private val seen =
         Collections.synchronizedSet(
             Collections.newSetFromMap(
@@ -224,6 +239,7 @@ class FluxTransportStats : EventListener() {
         proxy: Proxy
     ) {
         connections.incrementAndGet()
+        inetSocketAddress.address?.let { used.add(it) }
     }
 
     override fun connectionAcquired(
@@ -298,6 +314,14 @@ class FluxLease(
     @Volatile
     var replacing = false
 
+    // The current request has delivered data.
+    var flowing = false
+
+    // A request was sent and not refused.
+    var asked = true
+    // Useful bytes of the current request, before a failure.
+    var delivered = 0L
+
     val remaining: Long
         get() = end - cursor
 }
@@ -329,6 +353,9 @@ class FluxScheduler(
 
         const val SECOND = 1_000_000_000L
 
+        // Longer without data is an interruption, not a slow period.
+        const val LONGEST_WINDOW = 10L * SECOND
+
         // A failing range is healthy again after this much progress.
         const val RECOVERED_BYTES = 256L * 1024
     }
@@ -357,6 +384,18 @@ class FluxScheduler(
 
     private var target = initialWorkers
     private var peak = initialWorkers
+
+    // Chooses the number of connections in the app's Auto mode. The
+    // older trial rules below remain for callers without fastStart.
+    private val search =
+        if (adaptive && fastStart && !adaptiveV2) {
+            FluxWorkerSearch(initialWorkers, maximum)
+        } else {
+            null
+        }
+
+    // Optional: decides about the workers until it has ended.
+    private var comparison: FluxWorkerComparison? = null
 
     private var lastTune = nanoTime()
 
@@ -442,8 +481,7 @@ class FluxScheduler(
         require(start >= 0)
         require(endExclusive > start)
         require(initialWorkers in 1..maximum)
-        require(maximum <= 16)
-
+        require(maximum <= FluxWorkerSearch.MOST)
         if (ranges != null) {
 
             require(
@@ -501,6 +539,9 @@ class FluxScheduler(
             cursor = endExclusive
         }
     }
+
+    val maximumWorkers: Int
+        get() = maximum
 
     fun workerTarget(): Int =
         synchronized(gate) { target }
@@ -714,6 +755,8 @@ class FluxScheduler(
         stableWindows = 0
         lastTune = maxOf(now, retryUntil)
 
+        search?.restart(lastTune)
+
         for (lease in active.values) {
             lease.lastTime = now
             lease.sampledBytes = 0L
@@ -758,6 +801,204 @@ class FluxScheduler(
         }
 
         return merged
+    }
+
+    /** Copies the choice of [search]. Caller must hold the gate. */
+    private fun follow() {
+
+        val chosen = search ?: return
+
+        target = comparison?.target ?: chosen.target
+        peak = maxOf(peak, chosen.peak)
+        rollbackCount = chosen.rollbacks
+
+        gate.notifyAll()
+    }
+
+    /** Compares two numbers of workers once during the download. */
+    fun compare(workers: FluxWorkerComparison) {
+        synchronized(gate) {
+            if (search != null && maximum >= workers.high) {
+                comparison = workers
+            }
+        }
+    }
+
+    fun comparisonResult(): String? =
+        synchronized(gate) { comparison?.result }
+
+    /** Moments at which the server refused connections in Auto. */
+    fun refusals(): Int = synchronized(gate) { search?.refusals ?: 0 }
+
+    /** Counts that Auto has measured, with their average speeds. */
+    fun measuredWorkers(): List<FluxWorkerSearch.Measured> =
+        synchronized(gate) { search?.measured().orEmpty() }
+
+    /** The phone changed to another network. */
+    fun networkChanged() {
+
+        synchronized(gate) {
+            restartMeasurement(nanoTime())
+            search?.networkChanged(nanoTime())
+            comparison?.abort("the network changed")
+            lastCommit = nanoTime()
+            follow()
+        }
+    }
+
+    /** A new request for [lease] starts. */
+    fun requested(lease: FluxLease) {
+        synchronized(gate) {
+            lease.flowing = false
+            lease.asked = true
+            lease.delivered = 0L
+        }
+    }
+
+    /** True while other workers receive data. */
+    fun othersReceive(lease: FluxLease): Boolean =
+        synchronized(gate) { othersReceiving(lease) > 0 }
+
+    /**
+     * The request of [lease] was refused before any range delivered
+     * data. Waits shortly until another one does. False if all the
+     * others are refused too.
+     */
+    fun awaitProgress(lease: FluxLease): Boolean {
+
+        val deadline = System.nanoTime() + 5L * SECOND
+
+        synchronized(gate) {
+
+            lease.asked = false
+            gate.notifyAll()
+
+            while (
+                !stopped && !hasProgress() &&
+                active.values.any { it !== lease && it.asked } &&
+                System.nanoTime() < deadline
+            ) {
+                gate.wait(50L)
+            }
+            return hasProgress()
+        }
+    }
+
+    /**
+     * Other requests that the server accepts. Some may still wait for
+     * their answer: ranges often end at the same moment. If the
+     * server refuses those too, they are not counted next time.
+     */
+    private fun othersReceiving(lease: FluxLease): Int {
+
+        val others = active.values.filter { it !== lease && it.asked }
+
+        return if (
+            others.any { it.flowing } ||
+            nanoTime() - lastCommit < 2L * SECOND
+        ) {
+            others.size
+        } else {
+            0
+        }
+    }
+    /**
+     * The server refused the request of [lease]. If it still serves
+     * others, it allows no more than those: the range goes back, and
+     * true is returned. Otherwise the worker waits and tries again.
+     *
+     * [exact] means the server named the time to wait. Then nobody
+     * sends a request before it has passed.
+     */
+    fun refused(
+        lease: FluxLease,
+        delayMs: Long,
+        exact: Boolean
+    ): Boolean {
+
+        synchronized(gate) {
+
+            val chosen = search
+
+            if (chosen == null) {
+                backoff(delayMs)
+                return false
+            }
+
+            val now = nanoTime()
+
+            lease.flowing = false
+            lease.asked = false
+
+            val others = othersReceiving(lease)
+            if (exact || others == 0) {
+
+                retryUntil = maxOf(
+                    retryUntil,
+                    now + delayMs * 1_000_000L
+                )
+
+                windowBytes = 0L
+                lastTune = retryUntil
+            }
+
+            comparison?.abort("the server refused a connection")
+
+            val fewer = chosen.refused(now, others)
+
+            if (exact) chosen.restart(retryUntil)
+
+            val returned = fewer && others > 0 && giveBack(lease)
+
+            follow()
+
+            return returned
+        }
+    }
+
+    /**
+     * The connection of [lease] broke. Networks do this now and then,
+     * so it only counts as a refusal if new connections deliver
+     * nothing again and again while others do.
+     */
+    fun broke(lease: FluxLease): Boolean {
+
+        synchronized(gate) {
+
+            if (search == null) {
+                individualFailure()
+                return false
+            }
+
+            lease.flowing = false
+            lease.asked = false
+
+            return lease.delivered == 0L && lease.attempts >= 3 &&
+                refused(lease, 0L, false)
+        }
+    }
+
+    /** Puts an unfinished range back for any worker. */
+    private fun giveBack(lease: FluxLease): Boolean {
+
+        if (stopped || active[lease.owner] !== lease) return false
+
+        active.remove(lease.owner)
+
+        if (lease.written < lease.end) {
+            pending.addFirst(
+                FluxLease(
+                    lease.id,
+                    -1,
+                    lease.written,
+                    lease.end,
+                    // A limit is not a fault of this range.
+                    minOf(lease.attempts, 1)
+                )
+            )
+        }
+
+        return true
     }
 
     fun individualFailure() {
@@ -893,7 +1134,15 @@ class FluxScheduler(
                     continue
                 }
 
-                if (worker >= target) {
+                // After a reduction, any worker may be the one that
+                // the server still serves.
+                if (
+                    if (search != null) {
+                        active.size >= target
+                    } else {
+                        worker >= target
+                    }
+                ) {
 
                     gate.wait()
                     continue
@@ -960,8 +1209,7 @@ class FluxScheduler(
 
                         val workersNeeding = (
                             target - active.size
-                        ).coerceIn(1, 16)
-
+                        ).coerceIn(1, FluxWorkerSearch.MOST)
                         minOf(
                             FluxRangePolicy.chooseBytes(
                                 FluxRangeInput(
@@ -1236,6 +1484,10 @@ class FluxScheduler(
 
             lease.recovered += amount
 
+            lease.delivered += amount
+            lease.flowing = true
+            lease.asked = true
+
             if (lease.recovered >= RECOVERED_BYTES) {
                 lease.attempts = 0
             }
@@ -1316,6 +1568,11 @@ class FluxScheduler(
             windowBytes += amount.toLong()
 
             val elapsed = now - lastTune
+
+            if (search != null) {
+                if (elapsed >= SECOND) measure(now, totalBytes)
+                return
+            }
 
             if (elapsed < 3_000_000_000L) return
 
@@ -1620,6 +1877,112 @@ class FluxScheduler(
 
             gate.notifyAll()
         }
+    }
+
+    /**
+     * Closes one measured period of the app's Auto mode. Caller must
+     * hold the gate.
+     */
+    private fun measure(now: Long, totalBytes: Long) {
+
+        val from = lastTune
+        val search = checkNotNull(search)
+
+        // Nothing arrived for a while. That says nothing about speed.
+        if (now - from > LONGEST_WINDOW) {
+            restartMeasurement(now)
+            return
+        }
+
+        val rate = windowBytes * SECOND.toDouble() / (now - from)
+
+        windowBytes = 0L
+        lastTune = now
+
+        if (rate <= 0.0) return
+
+        smoothed = if (smoothed <= 0.0) {
+            rate
+        } else {
+            smoothed * 0.8 + rate * 0.2
+        }
+
+        val left = endExclusive - totalBytes
+        val fraction = totalBytes.toDouble() / endExclusive
+
+        if (compared(from, now, rate, left / smoothed)) return
+
+        // Large files are sized for each request in acquire().
+        if (!large) {
+            chunk = when {
+                fraction >= 0.80 -> 2L
+                fraction >= 0.65 ||
+                    endExclusive < 128L * 1024 * 1024 -> 3L
+                smoothed >= 12_000_000.0 -> 8L
+                smoothed >= 6_000_000.0 -> 6L
+                else -> 4L
+            } * 1024 * 1024
+        }
+
+        search.window(
+            from,
+            now,
+            rate,
+            active.values.count { it.flowing },
+            active.values.count { !it.flowing },
+            // A trial is judged within seconds, so it can still pay
+            // off when a little more work than that is left.
+            cursor < endExclusive &&
+                if (large) left > smoothed * 15.0 else fraction < 0.60
+        )
+
+        repeat(search.harmful) { endOne() }
+
+        follow()
+    }
+
+    /** True while the optional comparison chooses the workers. */
+    private fun compared(
+        from: Long,
+        now: Long,
+        rate: Double,
+        secondsLeft: Double
+    ): Boolean {
+
+        val running = comparison ?: return false
+        val before = running.target
+
+        running.window(from, now, rate, secondsLeft)
+
+        val chosen = running.target
+
+        if (chosen == before) return chosen != null
+
+        repeat(active.size - (chosen ?: active.size)) { endOne() }
+
+        // The search continues where it was before.
+        if (chosen == null) search?.restart(now)
+
+        follow()
+
+        return true
+    }
+
+    /**
+     * Ends the busy range with the most work left. The rest of it
+     * goes back for the remaining workers.
+     */
+    private fun endOne() {
+
+        val lease = active.values.maxByOrNull { it.remaining } ?: return
+
+        if (lease.remaining < FluxRangePolicy.MINIMUM) return
+
+        pending.addFirst(
+            FluxLease(++nextId, -1, lease.cursor, lease.end)
+        )
+
+        lease.end = lease.cursor
     }
 
     private val workerBytes = LongArray(maximum)

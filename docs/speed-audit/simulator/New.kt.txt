@@ -1,0 +1,7 @@
+package com.flux.engine
+const val START=4
+fun mk(size:Long,l:Int,c:()->Long)=FluxScheduler(262144L,size,l.coerceIn(2,16),32,true,c,fastStart=true)
+fun mayRun(s:FluxScheduler,w:Int)= s.activeWorkerCount()<s.workerTarget()
+fun netChanged(s:FluxScheduler){ s.networkChanged() }
+fun refusedHook(s:FluxScheduler,l:FluxLease,ms:Long,kind:Int):Boolean { s.failed(); l.attempts++; l.recovered=0; if(kind!=429&&l.attempts<2) return false; return s.refused(l,ms, ms==2000L) }
+fun resetHook(s:FluxScheduler,l:FluxLease){ l.attempts++; l.recovered=0; s.broke(l) }

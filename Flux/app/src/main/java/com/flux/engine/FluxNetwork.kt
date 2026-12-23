@@ -143,44 +143,49 @@ class FluxNetworkAuthority {
 
 /**
  * Android binding: one default-network callback feeding
- * [authority]. Reconciles from the actual current default
- * network on every event (callbacks may arrive out of
- * order, P14 SS09). Unregister on [stop].
+ * [authority]. Android describes every new network right after it
+ * became available, and those facts are newer than any query.
+ * Unregister on [stop].
  */
 class FluxNetworkMonitor(
     context: Context,
     private val authority: FluxNetworkAuthority,
-    private val onAvailable: (Boolean) -> Unit = {}
-) {
 
+    // The second value is null while there is no network.
+    private val onChange: (FluxNetworkSnapshot, Network?) -> Unit =
+        { _, _ -> }
+) {
     private val connectivity =
         context.getSystemService(ConnectivityManager::class.java)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
 
         override fun onAvailable(network: Network) {
-            publish()
-            // The callback itself is newer than any query.
-            this@FluxNetworkMonitor.onAvailable(true)
+
+            // Until Android describes it, the kind may be unknown.
+            publish(
+                describe(connectivity?.getNetworkCapabilities(network))
+                    .copy(available = true),
+                network
+            )
         }
 
         override fun onCapabilitiesChanged(
             network: Network,
             capabilities: NetworkCapabilities
         ) {
-            publish()
+            publish(describe(capabilities), network)
         }
 
         override fun onLost(network: Network) {
-            publish()
-            this@FluxNetworkMonitor.onAvailable(false)
+            publish(NONE, null)
         }
     }
 
     fun start() {
 
         // Reconcile immediately, then observe.
-        publish()
+        authority.update(snapshotOf(connectivity))
 
         try {
             connectivity?.registerDefaultNetworkCallback(
@@ -201,12 +206,24 @@ class FluxNetworkMonitor(
         }
     }
 
-    private fun publish() {
-
-        authority.update(snapshotOf(connectivity))
+    private fun publish(
+        snapshot: FluxNetworkSnapshot,
+        network: Network?
+    ) {
+        onChange(authority.update(snapshot), network)
     }
 
     companion object {
+
+        private val NONE = FluxNetworkSnapshot(
+            available = false,
+            internetCapability = false,
+            validated = false,
+            wifiTransport = false,
+            cellularTransport = false,
+            metered = false,
+            networkGeneration = 0L
+        )
 
         /** Maps the current default network to a snapshot.
          *  Metered derives from NOT_METERED capability —
@@ -214,27 +231,16 @@ class FluxNetworkMonitor(
          *  transport alone sets neither wifi nor cellular. */
         fun snapshotOf(
             connectivity: ConnectivityManager?
+        ): FluxNetworkSnapshot = describe(
+            connectivity?.activeNetwork
+                ?.let { connectivity.getNetworkCapabilities(it) }
+        )
+
+        private fun describe(
+            caps: NetworkCapabilities?
         ): FluxNetworkSnapshot {
 
-            val network = connectivity?.activeNetwork
-            val caps = if (connectivity == null || network == null) {
-                null
-            } else {
-                connectivity.getNetworkCapabilities(network)
-            }
-
-            if (network == null || caps == null) {
-
-                return FluxNetworkSnapshot(
-                    available = false,
-                    internetCapability = false,
-                    validated = false,
-                    wifiTransport = false,
-                    cellularTransport = false,
-                    metered = false,
-                    networkGeneration = 0L
-                )
-            }
+            if (caps == null) return NONE
 
             return FluxNetworkSnapshot(
                 available = true,
