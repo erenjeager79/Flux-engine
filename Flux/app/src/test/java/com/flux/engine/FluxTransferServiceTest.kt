@@ -140,6 +140,8 @@ class FluxTransferServiceTest {
             assertTrue("Timed out: $what", System.nanoTime() < end)
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(20L)
+            // The simulated clock does not run by itself.
+            ShadowSystemClock.advanceBy(Duration.ofMillis(20))
         }
     }
 
