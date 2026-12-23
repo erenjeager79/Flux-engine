@@ -210,7 +210,7 @@ class FluxEngine(
     // From this size on, a file without a reliable version is also
     // downloaded over several connections. Smaller ones are not worth
     // the comparison.
-    private val unprovenFrom: Long = VALUABLE_BYTES,
+    private val unprovenFrom: Long = UNPROVEN_FROM,
     // Connections over a second network, once one is given to
     // [useSecondNetwork].
     private val secondConnections: Int = 0,
@@ -360,6 +360,8 @@ class FluxEngine(
     }
 
     companion object {
+
+        const val UNPROVEN_FROM = 64L * 1024 * 1024
         private const val BUFFER = 131072
         private const val PROBE = 262144L
         private const val MIN_SEGMENT = 1048576L
@@ -754,6 +756,7 @@ class FluxEngine(
     private fun <T> execute(
         request: Request,
         over: OkHttpClient = client,
+        lease: FluxLease? = null,
         block: (Response) -> T
     ): T {
 
@@ -804,7 +807,16 @@ class FluxEngine(
             watchdog.register(call)
         }
 
+        lease?.running = call
+
         try {
+
+            // The range may have ended just before this was known.
+            if (
+                lease?.copyOf != null &&
+                scheduler?.isUseful(lease) != true
+            ) throw IOException("No longer needed")
+
             return call.execute().use { response ->
                 checkRunning()
                 block(response)
@@ -1512,7 +1524,7 @@ class FluxEngine(
             }
             .build()
 
-        execute(rangeRequest, over) { response ->
+        execute(rangeRequest, over, lease) { response ->
 
             when (response.code) {
 
@@ -1738,6 +1750,11 @@ class FluxEngine(
     @Volatile
     private var proof: OverlapProof? = null
 
+    /** The server sent different files without a tag. */
+    @Volatile
+    var differentVersions = false
+        private set
+
     // The file has parts that do not belong together.
     @Volatile
     private var mixed = false
@@ -1782,6 +1799,11 @@ class FluxEngine(
             )
         }
 
+        /** True if [bytes] are what other connections wrote. */
+        fun matches(from: Long, bytes: ByteArray): Boolean =
+            bytes.isEmpty() ||
+                isWritten(from, bytes.size) && equal(from, bytes)
+
         /**
          * [bytes] lie before a part of which nothing was accepted yet.
          * So a difference has not damaged the file.
@@ -1794,6 +1816,7 @@ class FluxEngine(
             }
 
             if (!equal(from, bytes)) {
+                differentVersions = true
                 throw RangeRejected("The server sent another file")
             }
         }
@@ -1828,6 +1851,7 @@ class FluxEngine(
 
         private fun damaged(): MixedContent {
             mixed = true
+            differentVersions = true
             return MixedContent()
         }
     }
@@ -2278,9 +2302,20 @@ class FluxEngine(
 
                             if (failure.get() != null) break
 
-                            val lease =
-                                schedule.acquire(worker)
-                                    ?: break
+                            val lease = schedule.acquire(
+                                worker,
+                                // With HTTP/2 both requests would share
+                                // one connection.
+                                negotiatedProtocol != "HTTP_2"
+                            ) ?: break
+
+                            if (lease.copyOf != null) {
+                                requestAgain(
+                                    request, link, lease, size,
+                                    validator, channel, schedule, buffer
+                                )
+                                continue
+                            }
 
                             // Round 12: network-loss parks
                             // for THIS lease; attempts (the
@@ -2294,7 +2329,9 @@ class FluxEngine(
 
                                 checkRunning()
 
-                                schedule.awaitPermission()
+                                schedule.awaitPermission(lease)
+
+                                if (lease.taken) break
 
                                 val address = link.current
                                 val before = drops.get()
@@ -2333,9 +2370,20 @@ class FluxEngine(
                                     // only uncommitted bytes.
                                     awaitResume()
 
+                                } catch (e: CancellationException) {
+
+                                    checkRunning()
+
+                                    // A second request was faster.
+                                    if (lease.taken) break
+
+                                    throw e
+
                                 } catch (e: IOException) {
 
                                     checkRunning()
+
+                                    if (lease.taken) break
 
                                     if (failure.get() != null) {
                                         return@Callable Unit
@@ -2367,6 +2415,7 @@ class FluxEngine(
                                             lease
                                         )
                                     ) {
+                                        if (lease.taken) break
                                         throw e
                                     }
 
@@ -2601,6 +2650,159 @@ class FluxEngine(
         }
     }
 
+    /** Slow last parts that a second request has finished. */
+    val rescuedEnds: Int
+        get() = lastSchedule?.rescuedEnds ?: 0
+
+    /**
+     * Requests the end of a slow range a second time. The bytes stay in
+     * memory until the first connection loses its claim to them, so no
+     * byte ever has two writers. A failure here changes nothing.
+     */
+    private fun requestAgain(
+        request: Request,
+        link: Link,
+        copy: FluxLease,
+        size: Long,
+        validator: String,
+        channel: FileChannel,
+        schedule: FluxScheduler,
+        buffer: ByteArray
+    ) {
+        val overlaps = proof
+
+        val lead = if (overlaps == null) {
+            0
+        } else {
+            minOf(OVERLAP.toLong(), copy.cursor).toInt()
+        }
+        val trail = overlaps?.writtenFrom(copy.end, size) ?: 0
+
+        val first = copy.cursor - lead
+        val last = copy.end + trail - 1
+        val address = link.current
+
+        var received = 0
+
+        val bytes = try {
+
+            if (pauseRequested) {
+                schedule.dropCopy(copy, unused = true)
+                return
+            }
+
+            execute(
+                request.newBuilder()
+                    .url(address)
+                    .header("Range", "bytes=$first-$last")
+                    .also {
+                        if (overlaps == null) {
+                            it.header("If-Range", validator)
+                        } else {
+                            it.tag(ParallelRange::class.java, ParallelRange)
+                        }
+                    }
+                    .build(),
+                lease = copy
+            ) { response ->
+
+                if (response.code != 206) httpError(response)
+
+                validateType(response)
+
+                if (
+                    !sameVersion(response, validator) ||
+                    parseRange(response) != Triple(first, last, size)
+                ) throw RangeRejected("Another file")
+
+                val source = checkNotNull(response.body).byteStream()
+                val bytes = ByteArray((last - first + 1).toInt())
+
+                while (received < bytes.size) {
+
+                    checkRunning()
+
+                    if (pauseRequested || !schedule.isUseful(copy)) {
+                        throw IOException("No longer needed")
+                    }
+
+                    val count = source.read(
+                        bytes, received, bytes.size - received
+                    )
+
+                    if (count == -1) throw java.io.EOFException()
+
+                    received += count
+                    metrics.payloadBytes.addAndGet(count.toLong())
+                    workerCall.get()?.let { watchdog.progress(it) }
+                }
+
+                bytes
+            }
+
+        } catch (e: Throwable) {
+
+            // Also an answer in an unexpected form, or no memory.
+            checkRunning()
+
+            metrics.discardedPayloadBytes.addAndGet(received.toLong())
+
+            schedule.dropCopy(
+                copy, e is FluxHttpException || e is RangeRejected
+            )
+            return
+        }
+
+        // Without a reliable version the neighbors must be equal.
+        if (
+            overlaps != null && !(
+                overlaps.matches(first, bytes.copyOf(lead)) &&
+                    overlaps.matches(
+                        copy.end, bytes.copyOfRange(
+                            bytes.size - trail, bytes.size
+                        )
+                    )
+                )
+        ) {
+            metrics.discardedPayloadBytes.addAndGet(received.toLong())
+            schedule.dropCopy(copy, true)
+            return
+        }
+
+        val slow = copy.copyOf
+        val lease = schedule.takeOver(copy)
+
+        metrics.discardedPayloadBytes.addAndGet(
+            received - (lease?.remaining ?: 0L)
+        )
+
+        if (lease == null) return
+
+        // Its worker may wait for an answer or for its next attempt.
+        if (slow?.taken == true) {
+            slow.running?.cancel()
+            wakes.incrementAndGet()
+        }
+
+        while (true) {
+
+            val (from, end) = schedule.bounds(lease)
+            val count = minOf(end - from, buffer.size.toLong()).toInt()
+
+            if (count <= 0) break
+
+            System.arraycopy(
+                bytes, (from - first).toInt(), buffer, 0, count
+            )
+
+            store(lease, size, channel, schedule, buffer, count)
+        }
+
+        schedule.complete(lease)
+
+        proof?.settle()
+    }
+
     /**
      * A connection over the second network. It is only a help: its
      * failures give the range back and never end the download.
@@ -2662,9 +2864,17 @@ class FluxEngine(
 
                 schedule.release(lease)
 
+            } catch (e: CancellationException) {
+
+                checkRunning()
+
+                if (!lease.taken) throw e
+
             } catch (e: IOException) {
 
                 checkRunning()
+
+                if (lease.taken) continue
 
                 if (failed()) return
 

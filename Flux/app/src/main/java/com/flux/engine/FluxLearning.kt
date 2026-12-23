@@ -158,6 +158,60 @@ class FluxLearning(
         )
     }
 
+    /** [name] with a hash instead of the server's address. */
+    private fun serverKey(
+        host: String,
+        network: String,
+        name: String
+    ): String = "$name." + prefix(host, network, 0, 0)
+
+    /** Remembers the best start for Auto. See [FluxBestStart]. */
+    fun rememberStart(host: String, network: String, workers: Int) {
+
+        if (network != network()) return
+
+        val key = serverKey(host, network, "start")
+
+        preferences.edit()
+            .putInt("$key.workers", workers)
+            .putLong("$key.time", System.currentTimeMillis())
+            .apply()
+    }
+
+    private fun bestStart(host: String, network: String): Int? {
+
+        val key = serverKey(host, network, "start")
+
+        return FluxBestStart.valid(
+            preferences.getInt("$key.workers", 0),
+            preferences.getLong("$key.time", 0L),
+            System.currentTimeMillis()
+        )
+    }
+
+    /**
+     * The server sent different files for one address. Without a tag
+     * only one connection is used there from now on.
+     */
+    fun distrust(host: String) {
+        preferences.edit()
+            .putLong(
+                serverKey(host, "", "distrust"),
+                System.currentTimeMillis()
+            )
+            .apply()
+    }
+
+    fun trusts(host: String): Boolean {
+
+        val since = preferences.getLong(
+            serverKey(host, "", "distrust"), 0L
+        )
+
+        return since == 0L ||
+            System.currentTimeMillis() - since > FluxBestStart.VALID_MS
+    }
+
     fun decide(
         host: String,
         network: String,
@@ -191,11 +245,20 @@ class FluxLearning(
             }
         }
 
-        return FluxPolicy.choose(
+        val decision = FluxPolicy.choose(
             profiles,
             requestedTransport,
             requestedWorkers,
             maximumAutoWorkers
+        )
+
+        val start = bestStart(host, network)
+            .takeIf { requestedWorkers == 0 }
+            ?: return decision
+
+        return decision.copy(
+            workers = minOf(start, maximumAutoWorkers.coerceIn(1, 16)),
+            reason = "Best start of the last download from this server"
         )
     }
 

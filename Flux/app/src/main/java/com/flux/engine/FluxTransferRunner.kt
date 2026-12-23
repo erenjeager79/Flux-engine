@@ -446,6 +446,7 @@ class FluxTransferRunner private constructor(
                 patientOutageMs = PATIENCE_MS,
                 compareWorkers = compareWorkers,
                 adjustableFrom = ADJUSTABLE,
+                severalWithoutTag = learning.trusts(url.host),
                 secondConnections = SECOND_CONNECTIONS,
                 recovery = object : FluxRecovery {
 
@@ -1215,6 +1216,21 @@ class FluxTransferRunner private constructor(
         val transport = FluxProtocolAttribution
             .learningTransport(result.negotiatedProtocol)
 
+        // Interruptions do not matter here: only periods with data are
+        // measured, and a change of the network starts them again.
+        if (job.order.workers == 0 && !task.changedByHand) {
+            runCatching {
+                FluxBestStart.of(
+                    task.measured,
+                    task.workerLimit.takeIf { task.refusals > 0 }
+                )?.let {
+                    learning.rememberStart(
+                        job.url.host, job.network, it
+                    )
+                }
+            }
+        }
+
         // A resumed or interrupted run does not measure how well a
         // number of connections performs. Nor does one in which the
         // user changed the number.
@@ -1268,6 +1284,7 @@ class FluxTransferRunner private constructor(
                 "\nPeak connections target: ${result.workers}" +
                 "\nMost used connections: ${result.dominantWorkers}" +
                 "\nTail splits: ${task.tailSplits.get()}" +
+                "\nSlow ends requested again: ${task.rescuedEnds}" +
                 "\nRollbacks: ${task.rollbacks}" +
                 "\nRepeated bytes: ${size(
                     (
@@ -1346,6 +1363,8 @@ class FluxTransferRunner private constructor(
                 }
             }
         }
+
+        if (task.differentVersions) learning.distrust(job.url.host)
 
         val discard = (stopped && job.discard) ||
             (e is FluxRejectedException &&

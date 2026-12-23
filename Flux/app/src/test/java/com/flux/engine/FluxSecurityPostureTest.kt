@@ -14,7 +14,7 @@ import org.robolectric.annotation.Config
 /**
  * F8.2 security posture enforcement (P19 SS13, gate
  * N-09): the merged manifest must request exactly the
- * seven functionality-bound permissions — no broad storage
+ * eight functionality-bound permissions — no broad storage
  * access, no package visibility, nothing unnecessary.
  */
 @RunWith(RobolectricTestRunner::class)
@@ -34,7 +34,7 @@ class FluxSecurityPostureTest {
     }
 
     @Test
-    fun exactlyTheSevenBoundedPermissionsPlusAndroidxReceiver() {
+    fun exactlyTheEightBoundedPermissionsPlusAndroidxReceiver() {
 
         // androidx.core's library manifest merges in its
         // own signature-level DYNAMIC_RECEIVER_NOT_EXPORTED
@@ -44,6 +44,8 @@ class FluxSecurityPostureTest {
             setOf(
                 "android.permission.INTERNET",
                 "android.permission.ACCESS_NETWORK_STATE",
+                // Mobile data beside Wi-Fi, only if the user wants it.
+                "android.permission.CHANGE_NETWORK_STATE",
                 "android.permission.FOREGROUND_SERVICE",
                 "android.permission" +
                     ".FOREGROUND_SERVICE_DATA_SYNC",

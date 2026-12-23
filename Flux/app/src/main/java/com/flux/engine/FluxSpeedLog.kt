@@ -245,7 +245,11 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val main = facts.measured.maxByOrNull { it.seconds }
             ?: return null
 
+        // At the end the file is checked, and nothing arrives. The last
+        // period with data was only partly used.
         val speeds = periods()
+            .dropLastWhile { it.bytes == 0L }
+            .dropLast(1)
             .filter { it.target == main.workers && !it.waiting }
             .map { it.bytesPerSecond }
             .sorted()

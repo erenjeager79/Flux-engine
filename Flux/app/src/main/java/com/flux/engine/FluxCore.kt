@@ -294,8 +294,13 @@ class FluxLease(
     var lastTime = System.nanoTime()
     var sampledBytes = 0L
 
+    private val first = cursor
+
     // End of the bytes that were actually written.
     var written = cursor
+
+    val done: Long
+        get() = written - first
 
     // Useful bytes since the last failure.
     var recovered = 0L
@@ -321,6 +326,26 @@ class FluxLease(
     var asked = true
     // Useful bytes of the current request, before a failure.
     var delivered = 0L
+
+    // The current request, also while it still waits for an answer.
+    @Volatile
+    var running: Call? = null
+
+    // Last data, or the time of the assignment.
+    var lastData = 0L
+
+    // Set for a second request of the last part of another range.
+    var copyOf: FluxLease? = null
+
+    // The second request that runs for this range.
+    var helper: FluxLease? = null
+
+    // The rest was received by [helper]. Nothing is left to do.
+    @Volatile
+    var taken = false
+
+    // The data is in memory already.
+    var inMemory = false
 
     val remaining: Long
         get() = end - cursor
@@ -359,6 +384,11 @@ class FluxScheduler(
 
         // Longer without data is an interruption, not a slow period.
         const val LONGEST_WINDOW = 10L * SECOND
+
+        // Second requests for slow ends: at most 32 MiB more data.
+        const val MOST_COPIES = 8
+        const val COPIES_AT_ONCE = 3
+        const val LARGEST_COPY = 4L * 1024 * 1024
 
         // A failing range is healthy again after this much progress.
         const val RECOVERED_BYTES = 256L * 1024
@@ -1186,11 +1216,13 @@ class FluxScheduler(
         }
     }
 
-    fun awaitPermission() {
+    fun awaitPermission(lease: FluxLease? = null) {
 
         synchronized(gate) {
 
             while (!stopped) {
+
+                if (lease?.taken == true) return
 
                 val left =
                     retryUntil - nanoTime()
@@ -1209,7 +1241,136 @@ class FluxScheduler(
         }
     }
 
-    fun acquire(worker: Int): FluxLease? {
+    // Second requests for the last parts, see [slowest].
+    private val copies = mutableSetOf<FluxLease>()
+    private var copiesLeft = MOST_COPIES
+
+    // Average speed of whole ranges, including their requests. Slow
+    // connections finish few of them, so it shows what is normal.
+    private var finishedRate = 0.0
+
+    /** Ranges that a second request has finished. */
+    var rescuedEnds = 0
+        private set
+
+    /**
+     * At the end one slow connection can hold up the whole file. When
+     * nothing else is left to do, its last part is requested again.
+     * Caller must hold the gate.
+     */
+    private fun slowest(worker: Int): FluxLease? {
+
+        if (copiesLeft <= 0 || copies.size >= COPIES_AT_ONCE) return null
+
+        val now = nanoTime()
+
+        // Without any data the network is the reason.
+        if (now - maxOf(lastCommit, lastExtra ?: lastCommit) > 10L * SECOND) {
+            return null
+        }
+
+        fun seconds(lease: FluxLease): Double = when {
+            now - lease.lastData >= 3L * SECOND / 2 -> 1e9
+            lease.rate > 0.0 -> lease.remaining / lease.rate
+            else -> 0.0
+        }
+
+        val slow = active.values
+            .filter {
+                it.helper == null && !it.inMemory && it.remaining > 0L
+            }
+            .maxByOrNull { seconds(it) }
+            ?: return null
+
+        val from = maxOf(slow.cursor, slow.end - LARGEST_COPY)
+
+        val normal = maxOf(finishedRate, workerRate, 1.0)
+        val again = 0.3 + (slow.end - from) / normal
+
+        if (seconds(slow) < again * 1.5 + 0.7) return null
+
+        copiesLeft--
+
+        return FluxLease(++nextId, worker, from, slow.end).also {
+            it.copyOf = slow
+            slow.helper = it
+            copies.add(it)
+        }
+    }
+
+    /** False once the first connection has finished its range. */
+    fun isUseful(copy: FluxLease): Boolean = synchronized(gate) {
+        val slow = copy.copyOf
+        !stopped && slow != null && active[slow.owner] === slow &&
+            slow.end > copy.cursor
+    }
+
+    /** The second request failed, which does not matter. */
+    fun dropCopy(
+        copy: FluxLease,
+        refused: Boolean = false,
+        unused: Boolean = false
+    ) {
+        synchronized(gate) {
+            forgetCopy(copy)
+            if (refused) copiesLeft = 0
+            if (unused) copiesLeft++
+            gate.notifyAll()
+        }
+    }
+
+    private fun forgetCopy(copy: FluxLease) {
+        copies.remove(copy)
+        copy.copyOf?.let { if (it.helper === copy) it.helper = null }
+    }
+
+    /**
+     * [copy] has all of its bytes in memory. The part that the first
+     * connection has not received yet now belongs to the caller. Null
+     * if nothing is left. Then no byte of it may be written.
+     */
+    fun takeOver(copy: FluxLease): FluxLease? {
+
+        val slow = checkNotNull(copy.copyOf)
+
+        synchronized(gate) {
+
+            forgetCopy(copy)
+
+            if (stopped || active[slow.owner] !== slow) return null
+
+            val from = maxOf(slow.cursor, copy.cursor)
+
+            if (from >= slow.end || slow.end > copy.end) return null
+
+            val lease = FluxLease(++nextId, copy.owner, from, slow.end)
+
+            lease.inMemory = true
+            lease.lastTime = nanoTime()
+            lease.lastData = lease.lastTime
+
+            slow.end = from
+
+            // Otherwise it still writes, and ends by itself.
+            if (slow.written == from) {
+                active.remove(slow.owner)
+                slow.taken = true
+            }
+
+            active[lease.owner] = lease
+            rescuedEnds++
+
+            gate.notifyAll()
+
+            return lease
+        }
+    }
+
+    /**
+     * Gives [worker] a range. With [mayCopy] it can also be a second
+     * request for a slow one, see [FluxLease.copyOf].
+     */
+    fun acquire(worker: Int, mayCopy: Boolean = false): FluxLease? {
 
         synchronized(gate) {
 
@@ -1241,7 +1402,7 @@ class FluxScheduler(
                 if (
                     !isExtra &&
                     if (search != null) {
-                        ordinary().size >= target
+                        ordinary().size + copies.size >= target
                     } else {
                         worker >= target
                     }
@@ -1280,6 +1441,7 @@ class FluxScheduler(
                     )
 
                     lease.lastTime = nanoTime()
+                    lease.lastData = lease.lastTime
                     lease.assignedNs = lease.lastTime
                     active[worker] = lease
                     return lease
@@ -1343,6 +1505,7 @@ class FluxScheduler(
                     cursor += length
 
                     lease.lastTime = nanoTime()
+                    lease.lastData = lease.lastTime
                     lease.assignedNs = lease.lastTime
                     active[worker] = lease
 
@@ -1373,7 +1536,8 @@ class FluxScheduler(
                             }
 
                             it.remaining >= threshold &&
-                                it.attempts == 0
+                                it.attempts == 0 &&
+                                it.helper == null && !it.inMemory
                         }
                         .maxByOrNull {
 
@@ -1445,6 +1609,7 @@ class FluxScheduler(
                             )
 
                             lease.lastTime = nanoTime()
+                            lease.lastData = lease.lastTime
                             lease.assignedNs = lease.lastTime
                             active[worker] = lease
 
@@ -1456,6 +1621,16 @@ class FluxScheduler(
 
                             return lease
                         }
+                    }
+                }
+
+                if (mayCopy && !isExtra) {
+
+                    slowest(worker)?.let { return it }
+
+                    if (copiesLeft > 0) {
+                        gate.wait(200L)
+                        continue
                     }
                 }
 
@@ -1590,6 +1765,8 @@ class FluxScheduler(
             lease.delivered += amount
             lease.flowing = true
             lease.asked = true
+
+            lease.lastData = nanoTime()
 
             val isExtra = isExtra(lease)
 
@@ -2147,7 +2324,8 @@ class FluxScheduler(
 
     fun complete(lease: FluxLease) {
 
-        synchronized(gate) {
+        // Second requests that are of no use any more.
+        val late = synchronized(gate) {
 
             if (stopped) {
                 throw CancellationException(
@@ -2163,7 +2341,29 @@ class FluxScheduler(
 
             active.remove(lease.owner)
 
+            val seconds = (nanoTime() - lease.assignedNs) / 1e9
+
+            if (
+                lease.assignedNs != 0L && lease.done >= 256L * 1024 &&
+                seconds > 0.0
+            ) {
+                val rate = lease.done / seconds
+
+                finishedRate = if (finishedRate == 0.0) {
+                    rate
+                } else {
+                    finishedRate * 0.8 + rate * 0.2
+                }
+            }
+
             gate.notifyAll()
+
+            if (
+                active.isEmpty() && pending.isEmpty() &&
+                cursor >= endExclusive
+            ) copies.toList() else listOfNotNull(lease.helper)
         }
+
+        late.forEach { it.running?.cancel() }
     }
 }
