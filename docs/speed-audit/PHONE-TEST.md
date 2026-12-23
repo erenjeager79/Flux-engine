@@ -7,16 +7,18 @@ One page, about downloads you already want. **Nothing here needs the same file t
 1. Finish or note your unfinished Flux downloads. **Removing Flux deletes the private ones.**
 2. On the GitHub build page, download `FLUX-APK`, unzip it and open the APK.
 3. If Android says the app was not installed or conflicts with another package, the signature differs. Remove the old Flux, then install. To avoid this in future, follow `SIGNING.md` once.
-4. Open **Settings → Apps → Flux**. The version must be **0.7.0**. Allow notifications when Flux asks.
+4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.7.0**. Allow notifications when Flux asks.
 
 ## 2. Normal use
 
-Choose one large file you want to keep, and leave Workers and Transport on Auto.
+Choose one large file you want to keep, and leave the connection settings on Auto.
+
+**Mobile data:** Flux has no Wi-Fi-only option yet. If Wi-Fi drops while mobile data is on, the download continues over mobile data. Turn mobile data off first unless you want that.
 
 | Do this | Expected |
 |---|---|
 | Start, then turn the screen off for 10 minutes | The size keeps growing |
-| Turn Wi-Fi off for 1 minute, then on | It waits, then continues without restarting |
+| With mobile data off, turn Wi-Fi off for 1 minute, then on | It shows "Waiting for network", then continues without restarting |
 | Pause for 1 minute, then resume | It continues from the same size |
 | Swipe Flux away from recents | The notification stays and the download continues |
 | When it finishes, open the file | It opens. For a video, also jump near the end. For an archive, use the archive app's test function |

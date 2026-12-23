@@ -97,3 +97,5 @@ No test was deleted or skipped. Every test from both versions is still present.
 1. The signing key (`SIGNING.md`).
 2. The phone test (`PHONE-TEST.md`): long downloads with the screen off, and files left unfinished in Downloads for more than 7 days.
 3. Any comparison with 1DM+.
+4. No Wi-Fi-only option. `FluxSettings.wifiOnly` is stored, but nothing uses it and no screen shows it. A download continues over mobile data if Wi-Fi drops.
+5. If Wi-Fi stays connected but the internet is gone for more than 10 minutes, the download stops with its progress saved. It must then be continued by hand.
