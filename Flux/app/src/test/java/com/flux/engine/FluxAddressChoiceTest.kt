@@ -148,6 +148,56 @@ class FluxAddressChoiceTest {
         assertEquals(4, attempts.get())
     }
 
+    @Test
+    fun aServerThatNeverAnswersDoesNotDelayEveryConnection() {
+
+        val attempts = AtomicInteger(0)
+
+        val choice = choice(dns = resolver(four, six)) { _, _ ->
+            attempts.incrementAndGet()
+            false
+        }
+
+        // Then the order of the system is used at once. Every third
+        // connection still tries the other kind.
+        repeat(4) { choice.lookup("a.example") }
+        assertEquals(4, attempts.get())
+        assertEquals(four, firstOf(choice))
+
+        choice.networkChanged()
+        choice.lookup("a.example")
+        assertEquals(6, attempts.get())
+    }
+
+    @Test
+    fun anInterruptedLookupIsAnOrdinaryNetworkError() {
+
+        val choice = choice { _, _ ->
+            Thread.sleep(3_000L)
+            false
+        }
+
+        var problem: Throwable? = null
+        var stillInterrupted = false
+
+        val thread = Thread {
+            try {
+                choice.lookup("a.example")
+            } catch (error: Throwable) {
+                problem = error
+                stillInterrupted = Thread.currentThread().isInterrupted
+            }
+        }
+
+        thread.start()
+        Thread.sleep(100L)
+        thread.interrupt()
+        thread.join(2_000L)
+
+        assertTrue("$problem", problem is IOException)
+        assertTrue(stillInterrupted)
+    }
+
     // ---- Real connections over both kinds ----
 
     private val data = ByteArray(48 * 1024 * 1024) {

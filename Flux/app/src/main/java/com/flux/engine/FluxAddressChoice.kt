@@ -8,6 +8,7 @@ import okio.Buffer
 import okio.ForwardingSource
 import okio.buffer
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -64,6 +65,10 @@ class FluxAddressChoice(
 
     // The kind that connected first, for each server name.
     private val first = HashMap<String, Boolean>()
+
+    // How often neither kind answered, for example because a redirect
+    // leads to another port. Each such attempt costs seconds.
+    private val unanswered = HashMap<String, Int>()
     private var lookups = 0
     private var bothSince: Long? = null
 
@@ -80,6 +85,7 @@ class FluxAddressChoice(
     fun networkChanged() {
         synchronized(gate) {
             first.clear()
+            unanswered.clear()
             faster = null
             compared = false
             measured = false
@@ -100,8 +106,13 @@ class FluxAddressChoice(
 
         if (six.isEmpty() || four.isEmpty()) return all
 
-        val reachable = synchronized(gate) { first[hostname] }
-            ?: race(hostname, six[0], four[0])
+        val usual = all.first() is Inet6Address
+
+        val reachable = synchronized(gate) {
+            first[hostname] ?: usual.takeIf {
+                (unanswered[hostname] ?: 0) >= MOST_UNANSWERED
+            }
+        } ?: race(hostname, six[0], four[0], usual)
 
         val useSix = synchronized(gate) {
 
@@ -121,10 +132,12 @@ class FluxAddressChoice(
     private fun race(
         name: String,
         six: InetAddress,
-        four: InetAddress
+        four: InetAddress,
+        usual: Boolean
     ): Boolean {
 
-        val preferred = synchronized(gate) { faster } ?: true
+        // Without a result the order of the system counts.
+        val preferred = synchronized(gate) { faster } ?: usual
         val lock = Object()
         var winner: Boolean? = null
         var failed = 0
@@ -158,7 +171,13 @@ class FluxAddressChoice(
                     val left =
                         (deadline - System.nanoTime()) / 1_000_000L
                     if (left <= 0L) return
-                    lock.wait(left)
+                    try {
+                        lock.wait(left)
+                    } catch (_: InterruptedException) {
+                        // OkHttp only expects an IOException here.
+                        Thread.currentThread().interrupt()
+                        throw InterruptedIOException("Interrupted")
+                    }
                 }
             }
         }
@@ -180,7 +199,11 @@ class FluxAddressChoice(
 
             // Without any answer the normal attempts decide.
             (connected ?: preferred).also {
-                if (connected != null) first[name] = it
+                if (connected != null) {
+                    first[name] = it
+                } else {
+                    unanswered[name] = (unanswered[name] ?: 0) + 1
+                }
             }
         }
     }
@@ -326,6 +349,7 @@ class FluxAddressChoice(
         private const val HTTPS = 443
         private const val HEAD_START_MS = 250L
         private const val CONNECT_MS = 3_000
+        private const val MOST_UNANSWERED = 2
 
         private const val COMPARE_NANOS = 5_000_000_000L
         private const val LONGEST_COMPARE_NANOS = 20_000_000_000L
