@@ -46,11 +46,16 @@ class FluxWriteBehindTest {
         @Volatile
         var failAfter = Long.MAX_VALUE
 
+        // Slower than the server, so that blocks always wait.
+        @Volatile
+        var writeMs = 0L
+
         override fun write(src: ByteBuffer, position: Long): Int =
             synchronized(inode) {
                 if (position >= failAfter) {
                     throw IOException("No space left on device")
                 }
+                if (writeMs > 0L) Thread.sleep(writeMs)
                 real.write(src, position)
             }
 
@@ -157,7 +162,8 @@ class FluxWriteBehindTest {
         behind: Long,
         flushMs: Long,
         failAfter: Long = Long.MAX_VALUE,
-        checkpointMs: Long = 50L
+        checkpointMs: Long = 50L,
+        writeMs: Long = 0L
     ) {
         RandomAccessFile(file, "rw").use { target ->
 
@@ -165,6 +171,7 @@ class FluxWriteBehindTest {
 
             storage = SlowStorage(target.channel, flushMs)
             storage.failAfter = failAfter
+            storage.writeMs = writeMs
 
             engine = FluxEngine(
                 client,
@@ -245,7 +252,7 @@ class FluxWriteBehindTest {
     fun theJournalNeverClaimsBytesThatOnlyWaitInMemory() {
 
         serve()
-        run(memory, 100L, checkpointMs = 10L)
+        run(memory, 0L, checkpointMs = 10L, writeMs = 8L)
 
         assertComplete()
         assertTrue(saved.size >= 2)
@@ -256,7 +263,7 @@ class FluxWriteBehindTest {
 
         breaks = 6
         serve()
-        run(memory, 100L, checkpointMs = 10L)
+        run(memory, 0L, checkpointMs = 10L, writeMs = 8L)
 
         assertComplete()
         assertTrue(engine.retries.get() > 0)
