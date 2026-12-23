@@ -76,7 +76,9 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val chosen: Int = 0,
         // Over mobile data, while the others used Wi-Fi.
         val secondBytes: Long = 0L,
-        val secondProblem: String? = null
+        val secondProblem: String? = null,
+        // IPv4 and IPv6, if the server has both.
+        val addresses: String? = null
     )
 
     private val lines = ArrayList<Line>()
@@ -292,6 +294,8 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                     )
             )
         }
+
+        facts.addresses?.let { appendLine("Kind of address: $it") }
 
         facts.comparison?.let { appendLine("Speed test: $it") }
 

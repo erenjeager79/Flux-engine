@@ -214,7 +214,10 @@ class FluxEngine(
     // Connections over a second network, once one is given to
     // [useSecondNetwork].
     private val secondConnections: Int = 0,
-    private val secondFrom: Long = VALUABLE_BYTES
+    private val secondFrom: Long = VALUABLE_BYTES,
+    // Memory for received data while the storage is busy. 0 means that
+    // each connection writes for itself.
+    private val writeBehind: Long = 0L
 ) {
     init {
         // The journal cannot describe a prefix that is still
@@ -1482,6 +1485,30 @@ class FluxEngine(
         buffer: ByteArray,
         over: OkHttpClient = client
     ) {
+        try {
+            receive(
+                request, link, address, lease, size, validator,
+                channel, schedule, buffer, over
+            )
+        } finally {
+            // Whatever happens to the range now, its bytes are stored.
+            // A storage error is more important than any other.
+            behind?.await(lease)
+        }
+    }
+
+    private fun receive(
+        request: Request,
+        link: Link,
+        address: HttpUrl,
+        lease: FluxLease,
+        size: Long,
+        validator: String,
+        channel: FileChannel,
+        schedule: FluxScheduler,
+        buffer: ByteArray,
+        over: OkHttpClient
+    ) {
 
         checkRunning()
 
@@ -1887,6 +1914,41 @@ class FluxEngine(
 
         if (amount <= 0) return false
 
+        val later = behind
+
+        if (later != null) {
+
+            val started = System.nanoTime()
+
+            later.put(lease, reservation.first, buffer, amount)
+
+            // Only the time that a connection had to wait.
+            writeNanos.addAndGet(System.nanoTime() - started)
+
+        } else {
+            persist(
+                lease, size, channel, schedule, buffer,
+                reservation.first, amount
+            )
+        }
+
+        return amount == count
+    }
+
+    // Writes for all connections, if there is one.
+    @Volatile
+    private var behind: FluxWriteBehind? = null
+
+    /** Writes reserved bytes. Only then do they count as stored. */
+    private fun persist(
+        lease: FluxLease,
+        size: Long,
+        channel: FileChannel,
+        schedule: FluxScheduler,
+        buffer: ByteArray,
+        position: Long,
+        amount: Int
+    ) {
         val writeStartNs = System.nanoTime()
 
         try {
@@ -1895,7 +1957,7 @@ class FluxEngine(
                 channel,
                 buffer,
                 amount,
-                reservation.first
+                position
             )
 
         } catch (e: IOException) {
@@ -1904,7 +1966,7 @@ class FluxEngine(
 
         val writeNs = System.nanoTime() - writeStartNs
 
-        writeNanos.addAndGet(writeNs)
+        if (behind == null) writeNanos.addAndGet(writeNs)
 
         schedule.storageWriteSample(writeNs, amount)
 
@@ -1927,8 +1989,6 @@ class FluxEngine(
         workerLimit = schedule.workerTarget()
 
         tailSplits.set(schedule.splits.get())
-
-        return amount == count
     }
 
     /** Longest and total time spent flushing, for diagnostics. */
@@ -2175,6 +2235,16 @@ class FluxEngine(
         parallelStart = firstLength
         proof = if (validator.startsWith(WEAK)) {
             OverlapProof(channel, schedule)
+        } else {
+            null
+        }
+
+        behind = if (writeBehind > 0L) {
+            FluxWriteBehind(writeBehind) { lease, position, data, count ->
+                persist(
+                    lease, size, channel, schedule, data, position, count
+                )
+            }
         } else {
             null
         }
@@ -2632,6 +2702,9 @@ class FluxEngine(
                 }
             }
 
+            behind?.close()
+            behind = null
+
             // No writer is left. Save the exact final state.
             checkpoint(
                 channel, size, validator, schedule.missing()
@@ -2779,7 +2852,7 @@ class FluxEngine(
         if (lease == null) return
 
         // Its worker may wait for an answer or for its next attempt.
-        if (slow?.taken == true) {
+        if (slow?.ended == true) {
             slow.running?.cancel()
             wakes.incrementAndGet()
         }
@@ -2797,6 +2870,8 @@ class FluxEngine(
 
             store(lease, size, channel, schedule, buffer, count)
         }
+
+        behind?.await(lease)
 
         schedule.complete(lease)
 

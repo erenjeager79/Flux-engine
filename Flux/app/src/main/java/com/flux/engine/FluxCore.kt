@@ -344,6 +344,10 @@ class FluxLease(
     @Volatile
     var taken = false
 
+    // Another request has the rest. The current one can be closed.
+    @Volatile
+    var ended = false
+
     // The data is in memory already.
     var inMemory = false
 
@@ -1351,10 +1355,18 @@ class FluxScheduler(
 
             slow.end = from
 
-            // Otherwise it still writes, and ends by itself.
-            if (slow.written == from) {
-                active.remove(slow.owner)
-                slow.taken = true
+            if (slow.cursor == from) {
+
+                // Otherwise its last bytes are being written, and its
+                // worker ends the range after that.
+                if (slow.written == from) {
+                    active.remove(slow.owner)
+                    slow.taken = true
+                } else {
+                    slow.replacing = true
+                }
+
+                slow.ended = true
             }
 
             active[lease.owner] = lease

@@ -121,6 +121,7 @@ class FluxTransferRunner private constructor(
         val decision: FluxDecision,
         val network: String,
         val stats: FluxTransportStats,
+        val addresses: FluxAddressChoice,
         var destination: Uri?
     ) {
         val started = SystemClock.elapsedRealtime()
@@ -428,13 +429,24 @@ class FluxTransferRunner private constructor(
 
         val stats = FluxTransportStats()
 
+        val base = if (decision.transport == 1) h1Client else client
+
+        val addresses = FluxAddressChoice(
+            url.host,
+            url.port,
+            base.dns,
+            learning.fasterAddress(url.host, network)
+        )
+
         lateinit var current: Job
 
         val task = controller.start(
             FluxTaskConfig(
-                client = (
-                    if (decision.transport == 1) h1Client else client
-                    ).newBuilder().eventListener(stats).build(),
+                client = base.newBuilder()
+                    .eventListener(stats)
+                    .dns(addresses)
+                    .addNetworkInterceptor(addresses)
+                    .build(),
                 learnedWorkers = decision.workers,
                 // Sixteen is the highest setting. Then Auto may test
                 // more, and keeps them only for a clear gain.
@@ -481,6 +493,7 @@ class FluxTransferRunner private constructor(
             decision,
             network,
             stats,
+            addresses,
             partials.entry(order.url)
                 ?.place?.destination?.let { Uri.parse(it) }
         )
@@ -646,6 +659,7 @@ class FluxTransferRunner private constructor(
                     )
             ) {
                 journal("NETWORK_CHANGED", "wifi=${kind[0]}")
+                job.addresses.networkChanged()
                 job.task.networkChanged()
             }
 
@@ -708,7 +722,8 @@ class FluxTransferRunner private constructor(
             job.wakes,
             task.choice,
             task.secondBytes,
-            task.secondProblem
+            task.secondProblem,
+            job.addresses.report()
         )
     }
 
@@ -1216,6 +1231,12 @@ class FluxTransferRunner private constructor(
         val transport = FluxProtocolAttribution
             .learningTransport(result.negotiatedProtocol)
 
+        job.addresses.result?.let {
+            runCatching {
+                learning.rememberAddress(job.url.host, job.network, it)
+            }
+        }
+
         // Interruptions do not matter here: only periods with data are
         // measured, and a change of the network starts them again.
         if (job.order.workers == 0 && !task.changedByHand) {
@@ -1323,6 +1344,8 @@ class FluxTransferRunner private constructor(
             (task.secondProblem?.let { " (ended: $it)" } ?: "") +
             "\nDirect saving: ${job.destination != null}" +
             "\nServer addresses: ${job.stats.addresses()}" +
+            (job.addresses.report()?.let { "\nKind of address: $it" }
+                ?: "") +
             "\nRequests: ${task.metrics.rangeRequests.get()}" +
             "\nRetries: ${task.retries.get()}" +
             task.retryReasons.entries

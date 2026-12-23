@@ -35,6 +35,9 @@ data class FluxTaskConfig(
     // Several connections also without a reliable version tag.
     val severalWithoutTag: Boolean = true,
 
+    // Memory for received data while the storage is busy.
+    val writeBehind: Long = FluxWriteBehind.reasonable(),
+
     // Connections over a second network, if there is one.
     val secondConnections: Int = 0,
     // Experiments without a measured gain. The app never sets them.
@@ -60,6 +63,7 @@ class FluxTaskController(
             } else {
                 Long.MAX_VALUE
             },
+            writeBehind = config.writeBehind,
             secondConnections = config.secondConnections,
             headerGatedActivation = config.headerGatedActivation,
             adaptiveV2 = config.adaptiveV2,

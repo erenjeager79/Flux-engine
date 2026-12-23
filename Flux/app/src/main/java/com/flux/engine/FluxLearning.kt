@@ -9,6 +9,11 @@ class FluxLearning(
     private val context: Context
 ) {
 
+    private companion object {
+        // Routes change more often than servers.
+        const val ADDRESS_VALID_MS = 7L * 24 * 60 * 60 * 1000
+    }
+
     private val preferences =
         context.getSharedPreferences(
             "flux_intelligence_v5",
@@ -187,6 +192,33 @@ class FluxLearning(
             preferences.getLong("$key.time", 0L),
             System.currentTimeMillis()
         )
+    }
+
+    /** Remembers which kind of address was clearly faster. */
+    fun rememberAddress(host: String, network: String, isIpv6: Boolean) {
+
+        if (network != network()) return
+
+        val key = serverKey(host, network, "address")
+
+        preferences.edit()
+            .putBoolean("$key.six", isIpv6)
+            .putLong("$key.time", System.currentTimeMillis())
+            .apply()
+    }
+
+    /** True for IPv6, or null if nothing is known. */
+    fun fasterAddress(host: String, network: String): Boolean? {
+
+        val key = serverKey(host, network, "address")
+        val age = System.currentTimeMillis() -
+            preferences.getLong("$key.time", 0L)
+
+        return if (age in 0L..ADDRESS_VALID_MS) {
+            preferences.getBoolean("$key.six", true)
+        } else {
+            null
+        }
     }
 
     /**
