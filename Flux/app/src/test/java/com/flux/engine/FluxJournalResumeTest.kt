@@ -382,8 +382,10 @@ class FluxJournalResumeTest {
                                 end - start.toInt() + 1
                             )
                         )
+                        // Slow enough for several saves, even if
+                        // the disk needs time for each flush.
                         .throttleBody(
-                            300_000L, 50, TimeUnit.MILLISECONDS
+                            30_000L, 50, TimeUnit.MILLISECONDS
                         )
 
                 } else null
