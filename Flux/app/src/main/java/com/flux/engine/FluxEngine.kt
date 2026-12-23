@@ -91,8 +91,15 @@ private data class ChunkTask(
         get() = endExclusive - start
 }
 
-private class RangeRejected(message: String) :
+private open class RangeRejected(message: String) :
     IOException(message)
+
+/** Bytes of different versions were stored in one file. */
+private class MixedContent :
+    RangeRejected("The server sent different versions of this file")
+
+/** Marks one of several requests at the same time. */
+private object ParallelRange
 
 private class StorageWriteException(message: String) :
     IOException(message)
@@ -199,7 +206,11 @@ class FluxEngine(
     private val compareWorkers: Boolean = false,
     // From this size on, the number of workers may change during the
     // download. Smaller files end before that could matter.
-    private val adjustableFrom: Long = Long.MAX_VALUE
+    private val adjustableFrom: Long = Long.MAX_VALUE,
+    // From this size on, a file without a reliable version is also
+    // downloaded over several connections. Smaller ones are not worth
+    // the comparison.
+    private val unprovenFrom: Long = VALUABLE_BYTES
 ) {
     init {
         // The journal cannot describe a prefix that is still
@@ -383,10 +394,21 @@ class FluxEngine(
         // and the date follow, or "-" if the server sends none.
         private const val WEAK = "weak "
 
+        // Journal entry of a file with parts of different versions. It
+        // is never continued.
+        private const val MIXED = "mixed"
+
+        // Each part of such a file starts this much early. The bytes
+        // must equal those that another connection has received.
+        private const val OVERLAP = 8192
+
         // Answers of servers that cannot send a part of a file.
         private val NO_RANGES = setOf(200, 400, 405, 416, 501)
 
         private const val NO_TAG = "Single: no strong ETag"
+
+        private const val DIFFERENT_VERSIONS =
+            "The server sent different versions of this file"
 
         private const val START_AGAIN =
             "To start again, delete the unfinished file first; " +
@@ -718,7 +740,8 @@ class FluxEngine(
             request.header("Range") != null
 
         val parallelRequest =
-            request.header("If-Range") != null
+            request.header("If-Range") != null ||
+                request.tag(ParallelRange::class.java) != null
 
         // F2.4: 8th concurrently-active parallel worker.
         if (parallelRequest && active >= 8) {
@@ -1124,7 +1147,31 @@ class FluxEngine(
      */
     private fun weakIdentity(response: Response): String =
         WEAK + (response.header("ETag") ?: "-") + "\t" +
-            (response.header("Last-Modified") ?: "-")
+            // The time of the answer says nothing about the file.
+            (response.header("Last-Modified")
+                ?.takeIf { it != response.header("Date") } ?: "-")
+
+    /** The tag and the date of a file without a reliable version. */
+    private fun weakParts(validator: String): List<String?> =
+        validator.removePrefix(WEAK).split('\t')
+            .map { value -> value.takeIf { it != "-" } }
+
+    /** True if [response] is not clearly another version. */
+    private fun sameVersion(
+        response: Response,
+        validator: String
+    ): Boolean {
+
+        if (!validator.startsWith(WEAK)) {
+            return strongValidator(response) == validator
+        }
+
+        val (tag, modified) = weakParts(validator)
+        val date = response.header("Last-Modified")
+
+        return (tag == null || response.header("ETag") == tag) &&
+            (modified == null || date == null || date == modified)
+    }
 
     /** Notices a dead connection sooner than the usual timeout. */
     private fun limitSilence(response: Response) {
@@ -1230,9 +1277,7 @@ class FluxEngine(
         onCompared: () -> Unit
     ): FluxResult {
 
-        val (tag, modified) =
-            saved.validator.removePrefix(WEAK).split('\t')
-                .map { value -> value.takeIf { it != "-" } }
+        val (tag, modified) = weakParts(saved.validator)
 
         var opened: FileChannel? = null
 
@@ -1262,12 +1307,7 @@ class FluxEngine(
             // The comparison of the start has covered shorter parts.
             if (!proven && saved.completed > PROBE) {
                 compareSamples(resolved, channel, saved, samples) {
-                    val date = it.header("Last-Modified")
-                    (tag == null || it.header("ETag") == tag) &&
-                        (
-                            modified == null || date == null ||
-                                date == modified
-                            )
+                    sameVersion(it, saved.validator)
                 }
             }
 
@@ -1397,13 +1437,30 @@ class FluxEngine(
 
         lease.call = null
 
+        val overlaps = proof
+
+        // Bytes before and after the range, only for the comparison.
+        val lead = if (overlaps == null) {
+            0
+        } else {
+            minOf(OVERLAP.toLong(), start).toInt()
+        }
+        val trail = overlaps?.writtenFrom(end, size) ?: 0
+
+        val first = start - lead
+        val last = end + trail - 1
+
         val rangeRequest = request.newBuilder()
             .url(address)
-            .header(
-                "Range",
-                "bytes=$start-${end - 1}"
-            )
-            .header("If-Range", validator)
+            .header("Range", "bytes=$first-$last")
+            .also {
+                if (overlaps == null) {
+                    it.header("If-Range", validator)
+                } else {
+                    // Without a strong tag If-Range is not allowed.
+                    it.tag(ParallelRange::class.java, ParallelRange)
+                }
+            }
             .build()
 
         execute(rangeRequest) { response ->
@@ -1439,7 +1496,7 @@ class FluxEngine(
                 )
             }
 
-            if (strongValidator(response) != validator) {
+            if (!sameVersion(response, validator)) {
                 throw RangeRejected(
                     "Resource validator changed"
                 )
@@ -1451,8 +1508,8 @@ class FluxEngine(
                 )
 
             if (
-                range.first != start ||
-                range.second != end - 1 ||
+                range.first != first ||
+                range.second != last ||
                 range.third != size
             ) {
                 throw RangeRejected(
@@ -1473,7 +1530,7 @@ class FluxEngine(
 
             if (
                 declared >= 0 &&
-                declared != end - start
+                declared != last - first + 1
             ) {
                 throw java.io.EOFException(
                     "Incorrect response length"
@@ -1487,6 +1544,10 @@ class FluxEngine(
             }
 
             body.byteStream().use { source ->
+
+                if (lead > 0) {
+                    overlaps?.before(first, readFully(source, lead))
+                }
 
                 // The source returns about 8 KiB per read, so
                 // reads are combined before taking locks and
@@ -1586,8 +1647,139 @@ class FluxEngine(
                     if (!commit()) break
                 }
 
+                if (trail > 0 && schedule.bounds(lease).first == end) {
+                    overlaps?.after(end, readFully(source, trail))
+                }
+
                 lease.call = null
             }
+        }
+    }
+
+    private fun readFully(
+        source: java.io.InputStream,
+        count: Int
+    ): ByteArray {
+
+        val bytes = ByteArray(count)
+        var filled = 0
+
+        while (filled < count) {
+
+            checkRunning()
+
+            val read = source.read(bytes, filled, count - filled)
+
+            if (read == -1) {
+                throw java.io.EOFException("Incomplete range response")
+            }
+
+            filled += read
+            metrics.payloadBytes.addAndGet(read.toLong())
+            metrics.discardedPayloadBytes.addAndGet(read.toLong())
+
+            workerCall.get()?.let { watchdog.progress(it) }
+        }
+
+        return bytes
+    }
+
+    // Set while a file without a reliable version is downloaded over
+    // several connections.
+    @Volatile
+    private var proof: OverlapProof? = null
+
+    // The file has parts that do not belong together.
+    @Volatile
+    private var mixed = false
+
+    /** Places where two connections have delivered the same bytes. */
+    val comparedPlaces: Int
+        get() = proof?.compared?.get() ?: 0
+
+    /**
+     * Shows that all connections receive the same file: neighboring
+     * parts overlap, and both must have the same bytes there.
+     */
+    private inner class OverlapProof(
+        private val channel: FileChannel,
+        private val schedule: FluxScheduler
+    ) {
+        val compared = AtomicInteger(0)
+
+        // Overlaps whose other side has not been written yet.
+        private val waiting = ArrayList<Pair<Long, ByteArray>>()
+
+        /** How many bytes from [position] on can be compared. */
+        fun writtenFrom(position: Long, size: Long): Int {
+
+            val gap = schedule.missing()
+                .firstOrNull { it.endExclusive > position }
+
+            return ((gap?.start ?: size) - position)
+                .coerceIn(0L, OVERLAP.toLong())
+                .toInt()
+        }
+
+        private fun isWritten(from: Long, length: Int): Boolean =
+            schedule.missing().none {
+                it.start < from + length && it.endExclusive > from
+            }
+
+        private fun equal(from: Long, bytes: ByteArray): Boolean {
+            compared.incrementAndGet()
+            return bytes.contentEquals(
+                readStored(channel, from, bytes.size)
+            )
+        }
+
+        /**
+         * [bytes] lie before a part of which nothing was accepted yet.
+         * So a difference has not damaged the file.
+         */
+        fun before(from: Long, bytes: ByteArray) {
+
+            if (!isWritten(from, bytes.size)) {
+                synchronized(waiting) { waiting.add(from to bytes) }
+                return
+            }
+
+            if (!equal(from, bytes)) {
+                throw RangeRejected("The server sent another file")
+            }
+        }
+
+        /** [bytes] lie behind a part that was accepted. */
+        fun after(from: Long, bytes: ByteArray) {
+            if (!equal(from, bytes)) throw damaged()
+        }
+
+        /** Compares what has been written since. */
+        fun settle(final: Boolean = false) {
+
+            val gaps = schedule.missing()
+
+            val ready = synchronized(waiting) {
+                waiting.filter { (from, bytes) ->
+                    gaps.none {
+                        it.start < from + bytes.size &&
+                            it.endExclusive > from
+                    }
+                }.also { waiting.removeAll(it.toSet()) }
+            }
+
+            if (!ready.all { (from, bytes) -> equal(from, bytes) }) {
+                throw damaged()
+            }
+
+            if (final && synchronized(waiting) { waiting.isNotEmpty() }) {
+                throw IOException("Incomplete range coverage")
+            }
+        }
+
+        private fun damaged(): MixedContent {
+            mixed = true
+            return MixedContent()
         }
     }
 
@@ -1725,8 +1917,10 @@ class FluxEngine(
 
         val target = recovery ?: return null
 
+        val version = if (mixed) MIXED else validator
+
         // Paused or waiting: there is nothing new to protect.
-        if (missing == lastSaved) return null
+        if (missing == lastSaved && !mixed) return null
 
         try {
             flush(channel)
@@ -1736,7 +1930,7 @@ class FluxEngine(
 
         // A journal that cannot be written only costs repeated data.
         runCatching {
-            target.save(FluxSnapshot(size, validator, missing))
+            target.save(FluxSnapshot(size, version, missing))
             lastSaved = missing
         }
 
@@ -1774,6 +1968,9 @@ class FluxEngine(
         busy: Boolean = false,
         lease: FluxLease? = null
     ): Boolean {
+
+        if (e is MixedContent) return false
+
         // An expired redirect is renewed even before the first
         // block has arrived.
         if (
@@ -1899,6 +2096,11 @@ class FluxEngine(
             automatic = automatic
         )
         parallelStart = firstLength
+        proof = if (validator.startsWith(WEAK)) {
+            OverlapProof(channel, schedule)
+        } else {
+            null
+        }
 
         if (compareWorkers) schedule.compare(FluxWorkerComparison())
 
@@ -2061,6 +2263,8 @@ class FluxEngine(
                                     )
 
                                     schedule.complete(lease)
+
+                                    proof?.settle()
 
                                     break
 
@@ -2248,6 +2452,8 @@ class FluxEngine(
                     "Incomplete range coverage"
                 )
             }
+
+            proof?.settle(final = true)
 
             tailSplits.set(schedule.splits.get())
 
@@ -3227,6 +3433,18 @@ class FluxEngine(
             .build()
 
         val saved = recovery?.load()
+
+        if (saved?.validator == MIXED) {
+            throw IOException("$DIFFERENT_VERSIONS. $START_AGAIN")
+        }
+
+        // Progress over one connection has only one gap: its end.
+        val beginning = saved?.takeIf {
+            it.validator.startsWith(WEAK) &&
+                it.missing.size <= 1 &&
+                it.missing.all { gap -> gap.endExclusive == it.size }
+        }
+
         if (saved != null && saved.validator.startsWith(WEAK)) {
 
             if (
@@ -3239,9 +3457,14 @@ class FluxEngine(
                 )
             }
 
-            return single(
-                baseRequest, open, "Single stream", earlier = saved
-            )
+            if (
+                beginning != null &&
+                (saved.size < unprovenFrom || requestedWorkers == 1)
+            ) {
+                return single(
+                    baseRequest, open, "Single stream", earlier = saved
+                )
+            }
         }
 
         // F4.11 durable resume: identity is revalidated
@@ -3314,6 +3537,9 @@ class FluxEngine(
                 response.code in
                 listOf(200, 400, 403, 405, 416, 501)
             ) {
+                // One connection knows more ways to continue.
+                if (beginning != null) return@execute null
+
                 throw IOException(
                     "Server refused to resume (HTTP ${response.code}); progress kept"
                 )
@@ -3387,7 +3613,20 @@ class FluxEngine(
                 )
             }
 
-            val tag = strongValidator(response)
+            val tag = when {
+
+                // The saved part was compared the same way.
+                saved != null && saved.validator.startsWith(WEAK) &&
+                    saved.size == size &&
+                    sameVersion(response, saved.validator) ->
+                    saved.validator
+
+                else -> strongValidator(response)
+                    ?: weakIdentity(response).takeIf {
+                        recovery != null && size >= unprovenFrom &&
+                            requestedWorkers != 1
+                    }
+            }
 
             if (tag == null) {
 
@@ -3400,6 +3639,17 @@ class FluxEngine(
                 fallbackReason = NO_TAG
                 metrics.discardMilestones()
                 return@execute null
+            }
+
+            // The size is the best sign of a new version here.
+            if (
+                saved != null && saved.size != size &&
+                saved.validator.startsWith(WEAK) &&
+                recovery?.relinked != true
+            ) {
+                throw IOException(
+                    "The server has a file of another size; progress kept"
+                )
             }
 
             // A pasted link must describe the same file.
@@ -3505,8 +3755,10 @@ class FluxEngine(
 
                 if (channel != null) {
 
-                    relinkedFrom = matching
-                        .takeIf { recovery?.relinked == true }
+                    relinkedFrom = matching.takeIf {
+                        recovery?.relinked == true ||
+                            tag.startsWith(WEAK)
+                    }
 
                     ranges = matching.missing
 
@@ -3516,6 +3768,12 @@ class FluxEngine(
                 if (recovery?.relinked == true) {
                     throw IOException(
                         "The new link has a different file; progress kept"
+                    )
+                }
+
+                if (tag.startsWith(WEAK)) {
+                    throw IOException(
+                        "The server has a different file; progress kept"
                     )
                 }
             }
@@ -3535,7 +3793,7 @@ class FluxEngine(
             // exclusively owned by this probe stream; additional
             // workers may start on the remaining interval now
             // instead of after the prefix body completes.
-            if (headerGatedActivation) {
+            if (headerGatedActivation && !tag.startsWith(WEAK)) {
 
                 val plan = BurstActivationPlanner.plan(
                     size,
@@ -3663,6 +3921,7 @@ class FluxEngine(
                 baseRequest,
                 open,
                 fallbackReason,
+                earlier = beginning,
                 // The first answer was a correct part of the file.
                 continuable = fallbackReason == NO_TAG
             )
@@ -3672,7 +3931,7 @@ class FluxEngine(
 
         relinkedFrom?.let {
             compareSamples(resolved, destination, it) { response ->
-                strongValidator(response) == validator
+                sameVersion(response, validator)
             }
         }
 
@@ -3730,6 +3989,12 @@ class FluxEngine(
                 downloaded.get() >= VALUABLE_BYTES
             ) {
 
+                if (mixed) {
+                    throw IOException(
+                        "$DIFFERENT_VERSIONS. $START_AGAIN", e
+                    )
+                }
+
                 // The next start compares the file with the server
                 // before deciding whether a restart is necessary.
                 throw IOException(
@@ -3743,6 +4008,9 @@ class FluxEngine(
             }
 
             lastSchedule = null
+            proof = null
+            mixed = false
+            lastSaved = null
             downloaded.set(0)
             resumedBytes = 0L
             generation++
