@@ -6,13 +6,11 @@ One AI did the design, the build and the review. This is **not an independent re
 
 | Check | Type | Result |
 |---|---|---|
-| Local tests | Unit test | 463 passed, 0 failed |
-| `FluxTransferRunnerTest` with stand-ins for Android classes | Unit test | 15 passed, 0 failed |
-| Remaining 111 of 589 tests | GitHub build | **NOT RUN**. They need Android libraries that this machine cannot download |
-| Gradle build, lint and APK | GitHub build | **NOT RUN** for the combined version |
+| All tests | GitHub build | 590 passed, 0 failed, 0 skipped ([run](https://github.com/erenjeager79/Flux-engine/actions/runs/51289456170)) |
+| APK build and inspection | GitHub build | Passed, with a **temporary signature** |
 | Real phone, real servers, 1DM+ comparison | Phone | **NOT RUN** |
 
-15 source files need Android libraries and were not compiled here. Two of them were edited: `FluxBootReceiver.kt` and `FluxDownloadsActivity.kt`.
+The GitHub tests use simulated Android (Robolectric), not a phone. The APK itself could not be downloaded or opened from the build machine used here.
 
 ## Problems M1–M14
 
@@ -28,12 +26,12 @@ Line numbers are for this version. "Simulation" means a local server on a 2-core
 | M6 Resume ignored Auto | Fixed. 4 to 8 connections after about 6 s | Simulation, 3 runs |
 | M7 Outage limit | Fixed. 10 minutes without data. No limit while Android reports no network | Simulation |
 | M8 Progress discarded | Fixed | Unit test |
-| M9 Notification stops | Fixed in code. No time limit (`FluxTransferService.kt:159`) | Test written, **not run** |
-| M10 Phone may sleep | Fixed in code. Processor and Wi-Fi locks, `onTimeout` | Lock rules: unit test. Real service: **not run** |
+| M9 Notification stops | Fixed in code. No time limit (`FluxTransferService.kt:159`) | Service test with a clock that jumps 10 hours, simulated Android |
+| M10 Phone may sleep | Fixed in code. Processor and Wi-Fi locks, `onTimeout` | Service test on simulated Android. Real battery and sleep behavior: **not tested** |
 | M11 Expired links | Fixed. "New link" on an unfinished download | Unit test |
 | M12 Slow connections | Fixed, with strict limits | Unit test, simulation |
 | M13 End of file | Measured, no change needed | Simulation, 3 runs each |
-| M14 Updates | **Partly.** Version 0.7.0 (code 11) is above both PRs. The owner must create the key: `SIGNING.md` | Not run |
+| M14 Updates | **Partly.** Version 0.7.0 (code 11) is above both PRs. The owner must create the key: `SIGNING.md` | Version: built. Permanent key: not set up |
 
 Also fixed: see "Problems found beyond M1–M14" in `LEDGER.md`.
 
@@ -96,7 +94,6 @@ No test was deleted or skipped. Every test from both versions is still present.
 
 ## Still open
 
-1. The GitHub build of this version and its 111 remaining tests.
-2. The signing key (`SIGNING.md`).
-3. The phone test (`PHONE-TEST.md`): long downloads with the screen off, and files left unfinished in Downloads for more than 7 days.
-4. Any comparison with 1DM+.
+1. The signing key (`SIGNING.md`).
+2. The phone test (`PHONE-TEST.md`): long downloads with the screen off, and files left unfinished in Downloads for more than 7 days.
+3. Any comparison with 1DM+.

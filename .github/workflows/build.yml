@@ -337,7 +337,7 @@ jobs:
           passed = total - failed - skipped - errors
 
           accepted = (
-              total >= 499 and
+              total >= 590 and
               failed == 0 and
               errors == 0 and
               skipped == 0
@@ -431,7 +431,7 @@ jobs:
 
           python3 scripts/check_test_reports.py \
             Flux/app/build/test-results/testDebugUnitTest \
-            --minimum 499
+            --minimum 590
 
       # The owner creates these secrets once; see
       # docs/speed-audit/SIGNING.md. Without them the APK has a
