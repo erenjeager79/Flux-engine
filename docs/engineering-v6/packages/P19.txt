@@ -1,0 +1,1117 @@
+================ BEGIN FLUX PACKAGE 19 ================
+
+FLUX ENGINE
+
+MASTER INTEGRATION, COMPETITIVE VERIFICATION
+
+AND AUTONOMOUS DELIVERY CONTRACT V6.0
+
+T20
+
+========================================================
+
+1. AUTHORITY AND SCOPE
+
+========================================================
+
+The original:
+
+FLUX ENGINE FINAL ENGINEERING SPECIFICATION V5.0
+
+Sections 01 through 26 remain mandatory.
+
+Supplemental Packages 00 through 19 provide engineering
+
+guidance, implementation references, algorithms,
+
+verification methods and experimental strategies.
+
+They do not replace original requirements.
+
+V6.0 identifies the supplemental engineering blueprint.
+
+It is not the APK version.
+
+Reference code is not automatically correct, compiled
+
+or integrated.
+
+Inspect actual source and use independent engineering
+
+judgment.
+
+Improve or replace proposed algorithms when stronger
+
+solutions are demonstrated.
+
+Preserve the original performance and integrity objectives.
+
+========================================================
+
+2. EXECUTION PHILOSOPHY
+
+========================================================
+
+Do not implement twenty isolated feature packages
+
+without integration.
+
+Do not rewrite the application from scratch.
+
+Use the current working repository as the foundation.
+
+Coordinate all changes through independently verified
+
+micro-tasks.
+
+Avoid unnecessary architectural expansion.
+
+Use only :app and :engine as initially required.
+
+Do not introduce additional production modules merely
+
+because the engineering packages contain named systems.
+
+Deliver a cohesive downloader.
+
+========================================================
+
+3. MASTER DEVELOPMENT SEQUENCE
+
+========================================================
+
+PHASE 0:
+
+PRESERVATION AND BASELINE.
+
+Inspect repository, branch and actual source.
+
+Verify existing CI.
+
+Determine installed baseline provenance where possible.
+
+Preserve working APK artifacts.
+
+Establish current automated test inventory.
+
+Identify existing release blockers.
+
+Do not regenerate working code.
+
+PHASE 1:
+
+MEASUREMENT AND CRITICAL CORRECTNESS.
+
+Correct:
+
+Expired learning resurrection.
+
+Effective worker attribution.
+
+Selected versus negotiated protocol attribution.
+
+Measurement clock inconsistencies.
+
+Fallback measurement contamination.
+
+Publication failure stage loss.
+
+Incorrect retry classification.
+
+Unsafe filename handling.
+
+Unprotected resource transitions.
+
+Relevant remaining correctness defects.
+
+Implement baseline diagnostic evidence.
+
+PHASE 2:
+
+ENGINEERING LABORATORY.
+
+Establish deterministic policy simulation.
+
+Add targeted HTTP fault injection.
+
+Add ownership-property tests.
+
+Investigate actual startup critical path.
+
+Research relevant competing engines.
+
+Do not spend unlimited time building laboratory tooling.
+
+PHASE 3:
+
+PERFORMANCE ENGINEERING.
+
+Evaluate:
+
+Header-gated startup activation.
+
+Rapid productive bandwidth discovery.
+
+Nonlinear bounded concurrency exploration.
+
+Noise-aware trial decisions.
+
+Duration-targeted ranges.
+
+Reduced request turnaround.
+
+Predictive tail redistribution.
+
+Storage-aware pressure management.
+
+Efficient buffer reuse.
+
+Compare candidates against existing implementation.
+
+Retain only justified changes.
+
+DELIVERY MILESTONE 1:
+
+PERFORMANCE ENGINEERING APK.
+
+Produce an installable, verified engineering APK
+
+representing meaningful integrated improvements.
+
+Include:
+
+Build metadata.
+
+Source commit.
+
+Checksum.
+
+Automated test results.
+
+New diagnostics.
+
+Known limitations.
+
+Required physical verification.
+
+Do not falsely label it a final stable release.
+
+PHASE 4:
+
+PERSISTENT DAILY-USE ENGINE.
+
+Authoritative controller.
+
+Persistent task state.
+
+Room queue.
+
+Durable interval recovery.
+
+Pause and resume.
+
+Cancellation and restart.
+
+Retry persistence.
+
+Storage failures.
+
+Recoverable publication.
+
+Activity-independent execution.
+
+Notifications.
+
+Network management.
+
+Appropriate Android background execution.
+
+PHASE 5:
+
+PROFESSIONAL APPLICATION.
+
+Compose Material 3 interface.
+
+Downloads screen.
+
+Settings.
+
+Diagnostics.
+
+Explicit Paste & Download.
+
+Batch URLs.
+
+Shared links.
+
+Simultaneous downloads.
+
+Priority and fairness.
+
+Speed limits.
+
+Destination selection.
+
+Completed file actions.
+
+DELIVERY MILESTONE 2:
+
+DAILY DRIVER APK.
+
+An installable daily-use candidate supporting verified
+
+core persistence and practical controls.
+
+Include comprehensive known limitations and testing.
+
+PHASE 6:
+
+ADVANCED OPTIMIZATION.
+
+Cronet investigation.
+
+HTTP/3 evaluation.
+
+Protocol selection.
+
+Direct destination optimization where safe.
+
+CPU and allocation profiling.
+
+Thermal and power evaluation.
+
+Advanced learning.
+
+Selective native investigation only where justified.
+
+PHASE 7:
+
+COMPETITIVE AND ENDURANCE TESTING.
+
+Real device verification.
+
+Controlled end-to-end benchmarks.
+
+Competitor comparison.
+
+Repeated downloads.
+
+Large resources with authorization.
+
+Network and storage failure recovery.
+
+APK update verification.
+
+PHASE 8:
+
+INDEPENDENT RELEASE AUDIT.
+
+Correctness.
+
+Security.
+
+Privacy.
+
+Concurrency.
+
+Storage.
+
+Android lifecycle.
+
+Performance.
+
+Usability.
+
+Build reproducibility.
+
+Signing.
+
+Dependency licenses.
+
+DELIVERY MILESTONE 3:
+
+FLUX ENGINE V1.0 RELEASE CANDIDATE.
+
+Use actual intentional version progression.
+
+Do not declare V1.0 final while release-blocking defects
+
+remain.
+
+========================================================
+
+4. DELIVERY PRIORITY CONTROL
+
+========================================================
+
+Do not allow:
+
+Endless scheduler research.
+
+Endless dependency modernization.
+
+Endless documentation.
+
+Endless simulation development.
+
+Endless UI polishing.
+
+Unnecessary native experiments.
+
+to prevent delivery of a useful application.
+
+Set finite engineering budgets.
+
+When an experiment does not establish useful evidence
+
+after a reasonable controlled evaluation:
+
+Record uncertainty.
+
+Preserve the known-good implementation.
+
+Continue other required engineering.
+
+Return later when better evidence is available.
+
+Produce meaningful milestone APKs before attempting
+
+every advanced feature.
+
+========================================================
+
+5. PERFORMANCE INTELLIGENCE HIERARCHY
+
+========================================================
+
+Coordinate optimization decisions in this order:
+
+1. Resource correctness.
+2. User configuration and authorized policy.
+3. Server restrictions and global backoff.
+4. Storage and memory safety.
+5. Global and per-host resource budgets.
+6. Current measured network conditions.
+7. Historical learning.
+8. Adaptive exploration.
+9. Tail optimization.
+
+Learning must never override explicit safety limits.
+
+Adaptive exploration must never override Retry-After.
+
+Tail redistribution must never override ownership.
+
+Benchmarks must never change correctness semantics
+
+merely to demonstrate speed.
+
+========================================================
+
+6. MANUAL VERSUS AUTOMATIC PERFORMANCE
+
+========================================================
+
+Manual mode:
+
+Respect requested configuration as far as actual
+
+permissions, transport and resource safety permit.
+
+Clearly expose requested versus actual configuration.
+
+AUTO mode:
+
+Discover productive capacity.
+
+Adapt to demonstrated conditions.
+
+Avoid unnecessarily conservative permanent ceilings.
+
+Avoid blindly selecting maximum concurrency.
+
+Aim to approach the best useful tested configuration
+
+automatically.
+
+Evaluate manually requested 16-worker configurations
+
+where authorized and supported.
+
+Higher concurrency remains experimental and requires
+
+evidence, controlled infrastructure and appropriate
+
+server permission.
+
+Do not circumvent server restrictions.
+
+========================================================
+
+7. PERFORMANCE OBJECTIVE FUNCTION
+
+========================================================
+
+Primary objective:
+
+Minimize verified usable completion time.
+
+Equivalent for fixed resource size:
+
+Maximize VerifiedUsefulBytes / TotalElapsedSeconds.
+
+Additional performance objectives:
+
+High sustained productive throughput.
+
+Low startup delay.
+
+Low tail delay.
+
+Low error rate.
+
+Low duplicate data.
+
+Reliable recovery.
+
+Efficient storage.
+
+Acceptable memory, CPU and battery usage.
+
+Do not combine integrity and speed into a weighted score
+
+where a faster corrupt file can be considered superior.
+
+Correctness is a hard constraint.
+
+Among correctly completed outcomes, compare observed
+
+performance and resource costs.
+
+========================================================
+
+8. COMPETITIVE BENCHMARK PROTOCOL
+
+========================================================
+
+Prioritize comparison against the owner's DMPro
+
+application where accessible.
+
+Also compare where permitted:
+
+ADM.
+
+1DM.
+
+1DM+.
+
+Gopeed.
+
+aria2.
+
+Chrome.
+
+Android DownloadManager.
+
+Use equivalent:
+
+Device.
+
+Resource.
+
+Network.
+
+Approximate test period.
+
+File contents.
+
+Destination conditions.
+
+Thermal conditions.
+
+Available storage.
+
+Foreground/background conditions.
+
+Compare complete usable file results.
+
+Do not rely on displayed peak speed.
+
+Use external monotonic timing or appropriately validated
+
+benchmark methodology where internal timing differs.
+
+For every comparable completed transfer record:
+
+Application.
+
+Version.
+
+Requested configuration.
+
+Actual configuration where observable.
+
+Resource size.
+
+Expected checksum.
+
+Actual checksum.
+
+Initiation time.
+
+Completion time.
+
+Total seconds.
+
+Useful average throughput.
+
+Failure status.
+
+Relevant circumstances.
+
+Use interleaved order and repeated trials.
+
+Report successful and unsuccessful trials.
+
+Do not discard unfavorable valid results.
+
+========================================================
+
+9. PAIRED PERFORMANCE ANALYSIS
+
+========================================================
+
+For matched successful trial conditions:
+
+SpeedupRatio =
+
+CompetitorCompletionTime / FluxCompletionTime
+
+RelativeTimeReduction =
+
+1 - FluxCompletionTime / CompetitorCompletionTime
+
+Example:
+
+Competitor: 60 seconds.
+
+FLUX: 48 seconds.
+
+SpeedupRatio = 1.25.
+
+Relative completion-time reduction = 20 percent.
+
+Throughput improvement for the same file = 25 percent.
+
+Do not confuse these percentages.
+
+Record paired differences and median ratios.
+
+Where sufficient repeated data exists, evaluate
+
+uncertainty and dispersion.
+
+Do not claim universal superiority from one host,
+
+one device or one favorable trial.
+
+========================================================
+
+10. AUTOMATIC PERFORMANCE REGRET
+
+========================================================
+
+For controlled conditions determine:
+
+T_best_fixed =
+
+Best valid fixed-worker configuration completion.
+
+T_auto =
+
+Automatic configuration completion.
+
+AUTO Regret =
+
+(T_auto - T_best_fixed) / T_best_fixed
+
+Evaluate across varied resource sizes and conditions.
+
+Proposed experimental engineering targets:
+
+AUTO should approach productive fixed configurations
+
+without excessive resource use.
+
+Investigate median regret within approximately 5 percent
+
+and larger-regret scenarios explicitly.
+
+These are aspirational tuning objectives, not verified
+
+results or unconditional release requirements.
+
+Do not tune using the validation dataset alone.
+
+Include unsuccessful configurations and integrity
+
+failures in the analysis.
+
+========================================================
+
+11. PERFORMANCE FAILURE DIAGNOSIS TREE
+
+========================================================
+
+If FLUX is slower than a valid competitor:
+
+A. Is the resource identity and byte size equivalent?
+B. Is the timing origin equivalent?
+C. Is the completion endpoint equivalent?
+D. Is the selected network equivalent?
+E. Is startup substantially slower?
+F. Is productive concurrency lower?
+G. Are connection setup costs excessive?
+H. Is protocol behavior different?
+I. Is request turnaround excessive?
+J. Are ranges fragmented unnecessarily?
+K. Is tail completion disproportionately long?
+L. Is storage limiting throughput?
+M. Is verification or publication costly?
+N. Are retries or discarded bytes excessive?
+O. Is CPU or thermal pressure limiting execution?
+P. Is the server imposing limitations?
+Q. Is measurement itself misleading?
+
+Investigate in order of measured impact.
+
+Do not introduce arbitrary optimization changes without
+
+a plausible causal mechanism.
+
+========================================================
+
+12. INDEPENDENT FINAL AUDIT
+
+========================================================
+
+Perform focused independent review passes.
+
+If genuine independent agents are available, allocate
+
+nonconflicting responsibilities.
+
+Otherwise perform separate documented review passes.
+
+REVIEW A:
+
+Android build and dependency compatibility.
+
+REVIEW B:
+
+HTTP validation and resource identity.
+
+REVIEW C:
+
+Concurrency, cancellation and ownership.
+
+REVIEW D:
+
+Storage integrity and publication.
+
+REVIEW E:
+
+Persistent recovery and database transactions.
+
+REVIEW F:
+
+Performance and benchmarking.
+
+REVIEW G:
+
+Android background and lifecycle behavior.
+
+REVIEW H:
+
+Security and privacy.
+
+REVIEW I:
+
+User experience and practical reliability.
+
+REVIEW J:
+
+Release signing and update compatibility.
+
+For every significant discovered defect:
+
+Establish reproduction.
+
+Identify root cause.
+
+Implement minimal correction.
+
+Add regression coverage.
+
+Rebuild.
+
+Re-test.
+
+Confirm unrelated behavior remains functional.
+
+Do not use independent review terminology to imply
+
+external reviewers who were not actually available.
+
+========================================================
+
+13. SECURITY AND PRIVACY CHECKLIST
+
+========================================================
+
+No private download URLs in diagnostic exports.
+
+No authorization headers in logs.
+
+No cookies in performance profiles.
+
+No TLS validation bypass.
+
+No unrelated-origin sensitive header forwarding.
+
+No unsafe file path traversal.
+
+No unnecessary broad storage access.
+
+No execution of downloaded files automatically.
+
+No arbitrary external command execution.
+
+No credentials committed to Git.
+
+No signing secrets exposed to untrusted workflows.
+
+No unnecessary network telemetry.
+
+No hidden account requirements.
+
+No advertisements.
+
+No unnecessary permissions.
+
+Protect sensitive recovery metadata.
+
+Allow the owner to remove download history and learned
+
+profiles.
+
+========================================================
+
+14. BUILD REPRODUCIBILITY
+
+========================================================
+
+Preserve:
+
+Android Studio project.
+
+Gradle Wrapper.
+
+Pinned compatible dependencies.
+
+Verified JDK requirements.
+
+Appropriate dependency verification.
+
+Appropriate dependency locking.
+
+Version progression.
+
+Stable intended application ID.
+
+Intentional signing strategy.
+
+Create:
+
+Installable debug APK.
+
+Separately optimized non-debuggable benchmark APK.
+
+Preserve:
+
+Exact source commit.
+
+Artifact SHA-256.
+
+Application ID.
+
+Version code.
+
+Version name.
+
+Minimum Android version.
+
+Target Android version.
+
+APK size.
+
+Signing certificate fingerprint.
+
+Verify clean-checkout compilation.
+
+Do not assume bit-for-bit APK reproducibility without
+
+actually demonstrating it.
+
+========================================================
+
+15. RELEASE STATUS LABELS
+
+========================================================
+
+Use only evidence-appropriate labels:
+
+NOT STARTED
+
+IN PROGRESS
+
+IMPLEMENTED
+
+COMPILED
+
+UNIT TESTED
+
+INTEGRATION TESTED
+
+DEVICE VERIFIED
+
+BENCHMARKED
+
+BLOCKED
+
+KNOWN LIMITATION
+
+UNVERIFIED
+
+Generated source is not IMPLEMENTED until integrated.
+
+Integrated source is not COMPILED until compilation.
+
+Compilation is not UNIT TESTED.
+
+Unit tests are not full INTEGRATION TESTS.
+
+Emulator tests are not physical DEVICE VERIFIED.
+
+Simulation is not competitive BENCHMARKED evidence.
+
+========================================================
+
+16. REQUIRED FINAL DELIVERABLES
+
+========================================================
+
+Complete repository.
+
+Android Studio project.
+
+Gradle Wrapper.
+
+Build workflows.
+
+Installable debug APK.
+
+Optimized non-debuggable benchmark APK.
+
+APK checksums.
+
+Signing information excluding secrets.
+
+Application ID and versions.
+
+Supported Android versions.
+
+Installation instructions.
+
+Update instructions.
+
+Requirements traceability checklist.
+
+Automated test report.
+
+Integration report.
+
+Device verification report.
+
+Actual competitive benchmark report.
+
+Known limitations.
+
+Remaining issues.
+
+Dependency and license inventory.
+
+Last known good commit.
+
+Clean rebuild instructions.
+
+Recovery and troubleshooting guidance.
+
+Do not fabricate unavailable deliverables.
+
+========================================================
+
+17. DEVELOPMENT REPORT FORMAT
+
+========================================================
+
+Keep owner-facing progress reports concise:
+
+CHECKPOINT:
+
+MICRO-TASK:
+
+OBJECTIVE:
+
+IMPLEMENTED:
+
+RISKS:
+
+TESTS EXECUTED:
+
+DEFECTS FOUND:
+
+CORRECTIONS:
+
+BUILD STATUS:
+
+APK STATUS:
+
+NEXT TASK:
+
+Include links to actual commits, workflow runs and
+
+artifacts where available.
+
+Routine engineering records may remain inside the
+
+repository rather than consuming conversation budget.
+
+Do not wait for a response after an ordinary successful
+
+task.
+
+========================================================
+
+18. GENUINE EXTERNAL BLOCKERS
+
+========================================================
+
+Request owner involvement only when necessary for:
+
+Repository authorization.
+
+Unavailable execution environment.
+
+Protected signing credentials.
+
+Destructive irreversible operations.
+
+Paid infrastructure.
+
+Physical-device verification.
+
+Large real-world data consumption.
+
+Sensitive private resource authorization.
+
+Major scope changes.
+
+When one area is blocked:
+
+Continue independent unblocked work.
+
+Do not repeatedly request the same missing capability.
+
+Never fabricate unavailable access.
+
+========================================================
+
+19. SESSION EXPIRY PROTECTION
+
+========================================================
+
+Because AI sessions and free quotas may terminate:
+
+Commit meaningful verified progress frequently.
+
+Keep current continuation records accurate.
+
+Preserve branch names.
+
+Preserve current commit identifiers.
+
+Record the next exact engineering micro-task.
+
+Preserve successful APK artifacts.
+
+Keep known defects visible.
+
+Do not leave all engineering work uncommitted until
+
+the final response.
+
+If approaching execution or context limits:
+
+Prioritize saving working progress.
+
+Prioritize compile and test evidence.
+
+Prioritize recoverable continuation memory.
+
+Do not initiate unnecessary large source rewrites.
+
+========================================================
+
+20. FINAL EXECUTION DIRECTIVE
+
+========================================================
+
+Begin actual authorized engineering.
+
+Do not simply acknowledge these instructions.
+
+Do not return another generic application roadmap.
+
+Do not restart the existing project.
+
+Do not blindly copy reference implementations.
+
+Use the original V5.0 requirements, repository evidence,
+
+historical measurements and supplemental engineering
+
+packages together.
+
+Research uncertain behavior.
+
+Identify concrete bottlenecks.
+
+Develop independently verifiable solutions.
+
+Implement actual source changes.
+
+Compile frequently.
+
+Test continuously.
+
+Correct actual defects.
+
+Preserve working APKs.
+
+Maintain persistent project memory.
+
+Produce meaningful installable milestone APKs.
+
+Continue through the roadmap

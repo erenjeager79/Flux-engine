@@ -1,71 +1,24 @@
 package com.flux.engine
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
-import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.provider.MediaStore
-import android.webkit.URLUtil
 import android.widget.*
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import java.io.FileOutputStream
-import java.io.IOException
-import java.nio.channels.FileChannel
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), FluxTransferRunner.Screen {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(false)
-        .retryOnConnectionFailure(true)
-        .build()
-
-    private val h1Client by lazy {
-
-        client.newBuilder()
-            .protocols(
-                listOf(okhttp3.Protocol.HTTP_1_1)
-            )
-            .connectionPool(
-                okhttp3.ConnectionPool(
-                    16,
-                    5,
-                    TimeUnit.MINUTES
-                )
-            )
-            .build()
-    }
-
-    private val partials by lazy {
-        FluxPartialStore(
-            java.io.File(noBackupFilesDir, "transfer-stage")
-        )
-    }
-
-    // Set only when the user chooses to delete partial data.
-    @Volatile
-    private var discardRequested = false
-
-    private lateinit var clearPartials: Button
-
-    private val learning by lazy {
-        FluxLearning(applicationContext)
-    }
+    // Owns the download. This screen only shows and controls it.
+    private val runner by lazy { FluxTransferRunner.get(this) }
 
     private lateinit var transport: Spinner
     private lateinit var clearLearning: Button
@@ -77,11 +30,11 @@ class MainActivity : Activity() {
     private lateinit var input: EditText
     private lateinit var expectedHashInput: EditText
     private lateinit var diagnostics: TextView
+    private lateinit var diagnosticsButton: Button
     private lateinit var hashDisplay: TextView
     private lateinit var copyHash: Button
 
     private var lastHash = ""
-    private var verifying = false
     private lateinit var selector: Spinner
 
     private lateinit var status: TextView
@@ -97,12 +50,815 @@ class MainActivity : Activity() {
     private lateinit var paste: Button
     private lateinit var start: Button
     private lateinit var cancel: Button
+    private lateinit var pauseResume: Button
+
+    // Phase 9 queue (PACKAGE-COMPARISON design): sequential
+    // FIFO, one active transfer; pending items persist in
+    // FluxTransferQueueStore and drain automatically when
+    // the active transfer completes or is discarded.
+    private val queueItems = mutableListOf<FluxQueuedItem>()
+
+    private lateinit var queueContainer: LinearLayout
+    private lateinit var historyContainer: LinearLayout
+    private lateinit var pauseAll: Button
+    private lateinit var resumeAll: Button
+
+    private var activeQueueLabel: TextView? = null
+    private var activeQueueName = ""
+
+    /** An unfinished download offered on the Resume button. */
+    private class Offer(
+        val url: String,
+        // Null for a file of the older app, which starts again.
+        val entry: FluxPartialStore.Entry?
+    )
+
+    private var pendingResume: Offer? = null
+
+    private lateinit var unfinishedContainer: LinearLayout
+
+    // Owner round 7: while alive, this instance accepts
+    // queue-drain requests from the Compose downloads
+    // activity (FluxQueueDrainBus). Token-checked unregister.
+    private var drainBusToken: FluxQueueDrainBus.Token? = null
+
+    private fun sessionDir(): java.io.File = runner.records
+
+    // Read back from Diagnostics after a problem.
+    private fun journal(event: String, detail: String = "") =
+        runner.journal(event, detail)
+
+    // Round 12 (F5.5): single intake for Paste & Download
+    // and ACTION_SEND shares. Explicit user action only;
+    // HTTPS validation + duplicate policy live in
+    // FluxPasteParser (SS10). Idle: first link starts
+    // now, rest queue FIFO. Busy: all queue FIFO.
+    private fun ingestLinks(text: String) {
+
+        // Phase 9: batch links — one URL per line,
+        // HTTPS-only, duplicates skipped (existing
+        // queue/active URLs count as existing).
+        val existing = HashSet<String>().apply {
+
+            addAll(queueItems.map { it.url })
+
+            runner.activeOrder?.let { add(it.url) }
+        }
+
+        val parsed = FluxPasteParser.parse(
+            text, existing
+        )
+
+        if (parsed.valid.isEmpty()) {
+
+            status.text = if (parsed.invalid.isNotEmpty()) {
+
+                "Invalid HTTPS URL"
+
+            } else {
+
+                "Clipboard is empty"
+            }
+
+        } else {
+
+            val hash = expectedHashInput
+                .text.toString().trim()
+
+            input.setText(parsed.valid.first())
+
+            if (engine == null && queueItems.isEmpty() &&
+                pendingResume == null
+            ) {
+
+                // Idle: first link starts now, the
+                // rest wait FIFO behind it. A pending
+                // resume offer also blocks the slot
+                // (round-13 Task 22): shared/pasted links
+                // queue behind it instead of silently
+                // starting fresh over the offered resume.
+                val rest = parsed.valid.drop(1)
+
+                queueItems.addAll(
+                    rest.map {
+                        FluxQueuedItem(it, hash)
+                    }
+                )
+                persistQueue()
+                refreshQueueUi()
+
+                download(parsed.valid.first())
+
+            } else {
+
+                // Busy (or an offer blocks the slot):
+                // everything waits in FIFO order.
+                queueItems.addAll(
+                    parsed.valid.map {
+                        FluxQueuedItem(it, hash)
+                    }
+                )
+                persistQueue()
+                refreshQueueUi()
+
+                status.text = "Queued " +
+                    parsed.valid.size +
+                    " download(s) — " +
+                    queueItems.size + " waiting"
+            }
+        }
+    }
+
+    // Round 12 (F5.5 shared links): ACTION_SEND text is
+    // fed through the same intake as Paste & Download.
+    // EXTRA_TEXT only; no uri/grenade schemes, no
+    // auto-open of anything the parser rejects.
+    private fun handleShareIntent(intent: Intent?) {
+
+        if (intent?.action != Intent.ACTION_SEND) return
+
+        val text = intent.getStringExtra(
+            Intent.EXTRA_TEXT
+        ) ?: return
+
+        if (text.isBlank()) return
+
+        journal(
+            "SHARE_INTENT",
+            "chars=" + text.length
+        )
+
+        ingestLinks(text)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+
+        super.onNewIntent(intent)
+
+        setIntent(intent)
+
+        handleShareIntent(intent)
+    }
+
+    /**
+     * Offers the newest unfinished download on the Resume button.
+     * The engine compares it with the server before any saved byte
+     * is used.
+     */
+    private fun offerResumeIfAvailable() {
+
+        refreshUnfinishedUi()
+
+        val entry = runner.unfinished().firstOrNull()
+
+        val old = if (entry == null) {
+            FluxTransferSessionStore.load(sessionDir())
+        } else {
+            null
+        }
+
+        pendingResume = when {
+            entry != null -> Offer(entry.url, entry)
+            old != null -> Offer(old.url, null)
+            else -> null
+        }
+
+        val offer = pendingResume
+
+        journal(
+            "SESSION_LOAD",
+            "result=" + when {
+                entry != null -> "offer"
+                old != null -> "older_app"
+                else -> "none"
+            }
+        )
+
+        if (offer == null) {
+            pauseResume.isEnabled = false
+            pauseResume.text = "Pause Download"
+            return
+        }
+
+        status.text = if (entry != null) {
+
+            "Paused download found (${percent(entry)}%) — " +
+                "tap Resume Download"
+
+        } else {
+
+            "An older unfinished download was found. Its saved part " +
+                "cannot be checked, so Resume Download starts again."
+        }
+
+        if (input.text.isEmpty()) input.setText(offer.url)
+
+        pauseResume.isEnabled = true
+        pauseResume.text = "Resume Download"
+    }
+
+    private fun percent(entry: FluxPartialStore.Entry): Long =
+        entry.snapshot.completed * 100L / entry.snapshot.size
+
+    private fun nameOf(entry: FluxPartialStore.Entry): String =
+        queueDisplayName(entry.url)
+
+    /** Lists every unfinished download with its possible actions. */
+    private fun refreshUnfinishedUi() {
+
+        if (!::unfinishedContainer.isInitialized) return
+
+        unfinishedContainer.removeAllViews()
+
+        val idle = engine == null
+
+        fun row(text: String, vararg actions: Pair<String, () -> Unit>) {
+
+            unfinishedContainer.addView(
+                TextView(this).apply {
+                    this.text = text
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#F1F5F9"))
+                    setPadding(0, dp(8), 0, dp(4))
+                }
+            )
+
+            val buttons = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            for ((label, action) in actions) {
+
+                buttons.addView(
+                    Button(this).apply {
+                        this.text = label
+                        textSize = 13f
+                        isAllCaps = false
+                        isEnabled = idle
+                        setTextColor(Color.WHITE)
+                        setBackgroundColor(
+                            Color.parseColor(
+                                if (label == "Delete") {
+                                    "#713344"
+                                } else {
+                                    "#24395B"
+                                }
+                            )
+                        )
+                        setOnClickListener { action() }
+                    },
+                    LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                        marginEnd = dp(6)
+                    }
+                )
+            }
+
+            unfinishedContainer.addView(buttons)
+        }
+
+        val entries = runner.unfinished()
+
+        for (entry in entries) {
+
+            row(
+                "${nameOf(entry)} — " +
+                    FluxTransferRunner.size(entry.snapshot.completed) +
+                    " of " +
+                    FluxTransferRunner.size(entry.snapshot.size),
+                "Continue" to { begin(runner.orderFor(entry)) },
+                "New link" to { askForNewLink(entry) },
+                "Delete" to { confirmDelete(entry) }
+            )
+        }
+
+        val old = runner.oldSession()
+
+        if (old != null) {
+
+            row(
+                "${queueDisplayName(old.url)} — unfinished file from " +
+                    "an older version. It cannot be continued safely.",
+                "Download again" to { download(old.url) },
+                "Delete" to { confirmDeleteOld() }
+            )
+        }
+
+        if (entries.isEmpty() && old == null) {
+
+            unfinishedContainer.addView(
+                TextView(this).apply {
+                    text = "Nothing unfinished"
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#97A5BC"))
+                    setPadding(0, dp(6), 0, dp(6))
+                }
+            )
+        }
+    }
+
+    /** For links that expired before the file was complete. */
+    private fun askForNewLink(entry: FluxPartialStore.Entry) {
+
+        val field = EditText(this).apply {
+            hint = "New HTTPS link for the same file"
+            setSingleLine(true)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Continue with a new link")
+            .setMessage(
+                "Flux compares the size, the version and parts of the " +
+                    "file before it continues ${nameOf(entry)}. " +
+                    "If they do not match, the progress is kept."
+            )
+            .setView(field)
+            .setPositiveButton("Continue") { _, _ ->
+
+                begin(
+                    runner.orderFor(entry).copy(
+                        link = field.text.toString().trim(),
+                        relinked = true
+                    )
+                )
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmDelete(entry: FluxPartialStore.Entry) {
+
+        AlertDialog.Builder(this)
+            .setTitle("Delete unfinished download?")
+            .setMessage(
+                FluxTransferRunner.size(entry.snapshot.completed) +
+                    " of ${nameOf(entry)} will be deleted and must be " +
+                    "downloaded again."
+            )
+            .setPositiveButton("Delete") { _, _ ->
+
+                if (engine == null) {
+
+                    val deleted = runner.delete(entry.url)
+
+                    offerResumeIfAvailable()
+
+                    status.text = if (deleted) {
+                        "Unfinished download deleted"
+                    } else {
+                        "Could not delete it. Try again."
+                    }
+                }
+            }
+            .setNegativeButton("Keep", null)
+            .show()
+    }
+
+    private fun confirmDeleteOld() {
+
+        AlertDialog.Builder(this)
+            .setTitle("Delete older unfinished file?")
+            .setMessage("Only the unfinished file is deleted.")
+            .setPositiveButton("Delete") { _, _ ->
+                if (engine == null) {
+                    runner.deleteOldSession()
+                    offerResumeIfAvailable()
+                    status.text = "Unfinished file deleted"
+                }
+            }
+            .setNegativeButton("Keep", null)
+            .show()
+    }
+
+    // Phase 9: --- queue + history helpers ----------------
+
+    private fun persistQueue() {
+
+        try {
+
+            FluxTransferQueueStore.save(
+                sessionDir(),
+                queueItems.toList()
+            )
+
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun queueDisplayName(url: String): String {
+
+        // Owner round 9: same resolver as publication, so
+        // the queue row names the file it will become.
+        return FluxFileNameResolver.resolve(
+            null, url, url, null
+        )
+    }
+
+    /** Rebuilds the waiting-queue rows (+ active row). */
+    private fun refreshQueueUi() {
+
+        if (!::queueContainer.isInitialized) return
+
+        queueContainer.removeAllViews()
+        activeQueueLabel = null
+
+        if (engine != null) {
+
+            val name = activeQueueName.ifBlank {
+                runner.displayName ?: "Active download"
+            }
+
+            val label = TextView(this).apply {
+
+                text = "Downloading: $name"
+                textSize = 14f
+                setTextColor(Color.parseColor("#42D6A4"))
+                setPadding(0, dp(6), 0, dp(6))
+            }
+
+            activeQueueLabel = label
+
+            // Round 11 (1DM-style delete): deleting the
+            // active item cancels it and discards the
+            // staged file; the queue then drains onward.
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val deleteActive = Button(this).apply {
+
+                text = "DELETE"
+                textSize = 12f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(
+                    Color.parseColor("#713344")
+                )
+            }
+
+            deleteActive.setOnClickListener {
+
+                AlertDialog.Builder(this)
+                    .setTitle("Delete download?")
+                    .setMessage(
+                        "Cancel this download and " +
+                        "delete its staged file? " +
+                        "Queued downloads will continue."
+                    )
+                    .setPositiveButton("DELETE") { _, _ ->
+
+                        runner.stop(discard = true)
+                    }
+                    .setNegativeButton("NO", null)
+                    .show()
+            }
+
+            row.addView(
+                label,
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            row.addView(deleteActive, -2, dp(38))
+
+            queueContainer.addView(row)
+        }
+
+        if (queueItems.isEmpty()) {
+
+            if (activeQueueLabel == null) {
+
+                val empty = TextView(this).apply {
+
+                    text = "Queue empty"
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#97A5BC"))
+                    setPadding(0, dp(6), 0, dp(6))
+                }
+
+                queueContainer.addView(empty)
+            }
+
+            return
+        }
+
+        queueItems.forEachIndexed { index, item ->
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val label = TextView(this).apply {
+
+                text = "${index + 1}. " +
+                    "${queueDisplayName(item.url)} — Queued"
+                textSize = 14f
+                setTextColor(Color.parseColor("#F1F5F9"))
+                setPadding(0, dp(6), dp(8), dp(6))
+            }
+
+            val remove = Button(this).apply {
+
+                text = "DELETE"
+                textSize = 13f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#713344"))
+            }
+
+            remove.setOnClickListener {
+
+                // Round 11 (1DM-style): confirm before
+                // removing from the queue list. Removal is
+                // by identity, not captured index — the
+                // queue may have drained behind the dialog.
+                AlertDialog.Builder(this)
+                    .setTitle("Delete queued download?")
+                    .setMessage(
+                        "Remove ${queueDisplayName(item.url)} " +
+                        "from the queue list? No file has " +
+                        "been downloaded for it yet."
+                    )
+                    .setPositiveButton("DELETE") { _, _ ->
+
+                        val pos = queueItems.indexOfFirst {
+                            it.url == item.url
+                        }
+
+                        if (pos >= 0) {
+
+                            val removed =
+                                queueItems.removeAt(pos)
+                            persistQueue()
+                            refreshQueueUi()
+
+                            status.text =
+                                "Removed from queue: " +
+                                queueDisplayName(removed.url)
+                        }
+                    }
+                    .setNegativeButton("NO", null)
+                    .show()
+            }
+
+            row.addView(
+                label,
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            row.addView(remove, -2, dp(40))
+
+            queueContainer.addView(row)
+        }
+    }
+
+    /** Rebuilds the Done/history rows (newest first). */
+    private fun refreshHistoryUi() {
+
+        if (!::historyContainer.isInitialized) return
+
+        historyContainer.removeAllViews()
+
+        val entries = try {
+
+            FluxDownloadHistoryStore.load(sessionDir())
+
+        } catch (_: Exception) {
+
+            emptyList()
+        }
+
+        if (entries.isEmpty()) {
+
+            val empty = TextView(this).apply {
+
+                text = "No completed downloads yet"
+                textSize = 14f
+                setTextColor(Color.parseColor("#97A5BC"))
+                setPadding(0, dp(6), 0, dp(6))
+            }
+
+            historyContainer.addView(empty)
+            return
+        }
+
+        for (entry in entries.asReversed().take(20)) {
+
+            // Owner round 7: Done rows carry a DELETE
+            // action (delete published file + history
+            // entry), mirroring the Compose list button.
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+
+            val label = TextView(this).apply {
+
+                text = "Done: ${entry.displayName} • " +
+                    mb(entry.bytes.toDouble())
+                textSize = 14f
+                setTextColor(Color.parseColor("#97A5BC"))
+                setPadding(0, dp(6), dp(8), dp(6))
+            }
+
+            val delete = Button(this).apply {
+
+                text = "DELETE"
+                textSize = 12f
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.parseColor("#713344"))
+            }
+
+            delete.setOnClickListener {
+
+                // Round 11 (1DM-style): choose remove-from-
+                // list only, or also delete the stored file.
+                val deleteFile = CheckBox(this).apply {
+
+                    text = "Delete file from storage as well"
+                    isChecked = true
+                    setTextColor(Color.parseColor("#F1F5F9"))
+                }
+
+                AlertDialog.Builder(this)
+                    .setTitle("Delete download?")
+                    .setMessage(
+                        "Remove ${entry.displayName} " +
+                        "from the history list?"
+                    )
+                    .setView(deleteFile)
+                    .setPositiveButton("DELETE") { _, _ ->
+
+                        val deleted = if (deleteFile.isChecked) {
+
+                            FluxStoredFileDeleter
+                                .deleteFromStorage(
+                                    this, entry.displayName
+                                )
+
+                        } else {
+                            0
+                        }
+
+                        try {
+
+                            FluxDownloadHistoryStore.remove(
+                                sessionDir(), entry
+                            )
+
+                        } catch (_: Exception) {
+                        }
+
+                        refreshHistoryUi()
+
+                        Toast.makeText(
+                            this,
+                            when {
+                                deleteFile.isChecked &&
+                                    deleted > 0 ->
+                                    "Deleted from storage"
+
+                                deleteFile.isChecked ->
+                                    "Removed history entry " +
+                                    "(file not found)"
+
+                                else ->
+                                    "Removed from list " +
+                                    "(file kept)"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    .setNegativeButton("NO", null)
+                    .show()
+            }
+
+            row.addView(
+                label,
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            row.addView(delete, -2, dp(38))
+
+            historyContainer.addView(row)
+        }
+    }
+
+    /**
+     * Phase 9 drain: starts the head waiting item when the
+     * slot is free. A paused/offered active transfer blocks
+     * the queue (design decision 4) — drain is a no-op
+     * while `pendingResume` is set or a transfer is live.
+     */
+    private fun drainQueue() {
+
+        if (engine != null || pendingResume != null) return
+        if (queueItems.isEmpty()) return
+
+        val next = queueItems.removeAt(0)
+        persistQueue()
+        refreshQueueUi()
+
+        input.setText(next.url)
+
+        if (next.expectedHash.isNotEmpty()) {
+
+            expectedHashInput.setText(next.expectedHash)
+        }
+
+        // A refused start must not lose the item.
+        if (!download(next.url, next.expectedHash)) {
+
+            queueItems.add(0, next)
+            persistQueue()
+            refreshQueueUi()
+        }
+    }
+
+    /**
+     * F4.11 round 3: this Activity instance is new, but
+     * the process-scoped controller still owns a live
+     * transfer (relaunch after recents-clear with the
+     * process kept alive). Rebind controls + monitor to
+     * the running engine instead of showing an idle UI
+     * over an invisible download.
+     */
+    private fun reattachToRunning(task: FluxEngine) {
+
+        journal(
+            "RELAUNCH",
+            "mode=reattach paused=${task.isPaused()} " +
+                "downloaded=${task.downloaded.get()}"
+        )
+
+        show(task)
+
+        val url = runner.activeOrder?.url
+            ?: FluxTransferSessionStore.load(sessionDir())?.url
+
+        if (url != null) {
+
+            if (input.text.isEmpty()) input.setText(url)
+
+            activeQueueName =
+                runner.displayName ?: queueDisplayName(url)
+        }
+
+        refreshQueueUi()
+        refreshUnfinishedUi()
+    }
+
+    /** Binds the controls to a download that is running. */
+    private fun show(task: FluxEngine) {
+
+        engine = task
+
+        // Speeds describe the time since this screen was opened.
+        started = SystemClock.elapsedRealtime()
+        previousTime = started
+        previousBytes = task.downloaded.get()
+        sessionStartBytes = previousBytes
+        restoredSeen = task.resumedBytes
+        peakSpeed = 0.0
+        sampleGeneration = task.generation
+
+        controls(false)
+
+        // Paste stays enabled: it adds to the queue.
+        cancel.isEnabled = true
+        pauseResume.isEnabled = true
+        pauseResume.text = if (task.isPaused()) {
+            "Resume Download"
+        } else {
+            "Pause Download"
+        }
+
+        status.text = if (task.isPaused()) "Paused" else runner.status
+
+        bar.isIndeterminate = task.total < 0L
+
+        handler.removeCallbacks(monitor)
+        handler.postDelayed(monitor, 500L)
+    }
+
+    private fun controls(enabled: Boolean) {
+        start.isEnabled = enabled
+        selector.isEnabled = enabled
+        transport.isEnabled = enabled
+        clearLearning.isEnabled = enabled
+        input.isEnabled = enabled
+        expectedHashInput.isEnabled = enabled
+    }
 
     private var started = 0L
     private var previousTime = 0L
     private var previousBytes = 0L
     private var peakSpeed = 0.0
     private var sampleGeneration = 0
+
+    // Round 11 speed glitch: resumed transfers seed the
+    // engine counter with already-downloaded bytes. Those
+    // bytes must never count as this session's speed:
+    // sessionStartBytes scopes the average, and the
+    // one-time baseline jump is consumed without entering
+    // current/peak calculations.
+    private var sessionStartBytes = 0L
+    private var restoredSeen = 0L
 
     private val modes = intArrayOf(
         0, 1, 2, 4, 8, 16
@@ -201,7 +957,8 @@ class MainActivity : Activity() {
         label("FLUX", 34f, "#4388FF")
 
         label(
-            "STABILITY CORE  •  V0.5.2",
+            "STABILITY CORE  •  V" + packageManager
+                .getPackageInfo(packageName, 0).versionName,
             15f,
             "#97A5BC"
         )
@@ -386,6 +1143,64 @@ class MainActivity : Activity() {
 
         cancel.isEnabled = false
 
+        // F4.11 owner-device feedback: pause/resume for
+        // the live transfer (in-process transport pause).
+        pauseResume = button(
+            "Pause Download",
+            "#24395B"
+        )
+
+        pauseResume.isEnabled = false
+
+        // Phase 9 queue UI: waiting rows appear here;
+        // Paste & Download enqueues while busy, drains
+        // FIFO as transfers complete.
+        label(
+            "Queue",
+            17f,
+            "#F1F5F9"
+        )
+
+        queueContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        root.addView(queueContainer)
+
+        pauseAll = button(
+            "Pause all",
+            "#24395B"
+        )
+
+        resumeAll = button(
+            "Resume all",
+            "#2563EB"
+        )
+
+        label(
+            "Unfinished",
+            17f,
+            "#F1F5F9"
+        )
+
+        unfinishedContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        root.addView(unfinishedContainer)
+
+        label(
+            "History / Done",
+            17f,
+            "#F1F5F9"
+        )
+
+        historyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        root.addView(historyContainer)
+
         label(
             "Storage: Downloads / Flux",
             14f,
@@ -415,23 +1230,58 @@ class MainActivity : Activity() {
 
         copyHash.isEnabled = false
 
+        // F3.8 (P16 SS13): on-demand textual diagnostics.
+        diagnosticsButton = button(
+            "Diagnostics",
+            "#24395B"
+        )
+
+        diagnosticsButton.setOnClickListener {
+
+            val tail = try {
+
+                FluxLifecycleJournal.tail(sessionDir(), 30)
+
+            } catch (_: Exception) {
+
+                emptyList()
+            }
+
+            diagnostics.text =
+                FluxTaskRegistry.controller.diagnosticsText() +
+                if (tail.isEmpty()) {
+
+                    ""
+
+                } else {
+
+                    "\n\nLifecycle journal:\n" +
+                        tail.joinToString("\n")
+                }
+        }
+
+        // P16 hosting step: open the Compose downloads
+        // list (same controller/queue/history sources).
+        // Legacy UI remains the launcher pending owner
+        // round-7 retest of the queue.
+        button(
+            "Downloads list (Compose)",
+            "#24395B"
+        ).setOnClickListener {
+
+            startActivity(
+                Intent(this, FluxDownloadsActivity::class.java)
+            )
+        }
+
         clearLearning = button(
             "Reset intelligent profiles",
             "#24395B"
         )
 
-        clearPartials = button(
-            "Delete unfinished downloads",
-            "#24395B"
-        )
-
-        clearPartials.setOnClickListener {
-            confirmDeletePartials()
-        }
-
         clearLearning.setOnClickListener {
 
-            learning.clear()
+            runner.learning.clear()
 
             Toast.makeText(
                 this,
@@ -477,14 +1327,11 @@ class MainActivity : Activity() {
 
             } else {
 
-                val link = clip.getItemAt(0)
+                val text = clip.getItemAt(0)
                     .coerceToText(this)
                     .toString()
-                    .trim()
 
-                input.setText(link)
-
-                download(link)
+                ingestLinks(text)
             }
         }
 
@@ -495,121 +1342,135 @@ class MainActivity : Activity() {
             )
         }
 
-        cancel.setOnClickListener {
-            confirmStop()
+        pauseResume.setOnClickListener {
+
+            val offer = pendingResume
+
+            if (engine == null && offer != null) {
+
+                if (offer.entry != null) {
+                    begin(runner.orderFor(offer.entry))
+                } else {
+                    download(offer.url)
+                }
+
+                return@setOnClickListener
+            }
+
+            val current = engine ?: return@setOnClickListener
+
+            if (current.isPaused()) {
+
+                runner.resume()
+
+                pauseResume.text = "Pause Download"
+                status.text = "Resuming..."
+
+            } else {
+
+                // The engine saves progress once writing has stopped.
+                runner.pause()
+
+                pauseResume.text = "Resume Download"
+                status.text = "Paused"
+            }
         }
 
-        // Data without a journal can never be resumed.
-        partials.cleanOrphans()
+        cancel.setOnClickListener { confirmStop() }
 
-        partials.entries().firstOrNull()?.let { saved ->
+        // Phase 9: Pause all / Resume all. Pause all only
+        // ever pauses (no toggle); Resume all resumes the
+        // live paused transfer, the durable offer, or —
+        // when idle — drains the waiting queue.
+        pauseAll.setOnClickListener {
 
-            input.setText(saved.url)
+            val current = engine
 
-            status.text = "Unfinished download found"
+            if (current != null && !current.isPaused()) {
 
-            details.text =
-                mb(saved.snapshot.completed.toDouble()) +
-                " of " + mb(saved.snapshot.size.toDouble()) +
-                " saved. Tap Start Download to continue."
+                pauseResume.performClick()
+            }
         }
 
-        refreshPartials()
-    }
+        resumeAll.setOnClickListener {
 
-    private fun refreshPartials() {
+            val current = engine
 
-        clearPartials.isEnabled =
-            engine == null && partials.entries().isNotEmpty()
-    }
+            when {
 
-    private fun confirmDeletePartials() {
+                engine == null && pendingResume != null ->
 
-        if (engine != null) return
+                    pauseResume.performClick()
 
-        val saved = partials.entries()
+                current != null && current.isPaused() ->
 
-        if (saved.isEmpty()) return
+                    pauseResume.performClick()
 
-        val bytes = saved.sumOf { it.snapshot.completed }
+                engine == null ->
 
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Delete unfinished downloads?")
-            .setMessage(
-                "${saved.size} unfinished, " +
-                mb(bytes.toDouble()) +
-                " downloaded. They will have to start again."
-            )
-            .setNegativeButton("Keep", null)
-            .setPositiveButton("Delete") { _, _ ->
+                    drainQueue()
 
-                if (engine == null) {
-
-                    val failed = saved.count {
-
-                        // Another screen may still be stopping it.
-                        if (!partials.acquire(it.url)) {
-                            true
-                        } else try {
-                            runCatching {
-                                partials.discard(it.url)
-                            }.isFailure
-                        } finally {
-                            partials.release(it.url)
-                        }
-                    }
-
-                    status.text = if (failed > 0) {
-                        "Some unfinished downloads were not deleted"
-                    } else {
-                        "Unfinished downloads deleted"
-                    }
-
-                    details.text = "No active download"
-
-                    refreshPartials()
+                else -> {
+                    // Live and running: nothing to resume.
                 }
             }
-            .show()
-    }
+        }
 
-    private fun confirmStop() {
+        // Phase 9: restore persisted queue + Done history
+        // before relaunch decisions (reattach / offer /
+        // drain) render or act on them.
+        queueItems.clear()
+        queueItems.addAll(
+            try {
+                FluxTransferQueueStore.load(sessionDir())
+            } catch (_: Exception) {
+                emptyList()
+            }
+        )
+        refreshQueueUi()
+        refreshHistoryUi()
 
-        val current = engine ?: return
+        runner.screen = this
 
-        fun stop(discard: Boolean) {
+        // Reads storage, so not on the main thread.
+        Thread { runner.maintain() }.start()
 
-            // The download may have ended while the dialog was open.
-            if (engine !== current) return
+        // Owner round 7: accept queue-drain requests from
+        // the Compose downloads activity while alive.
+        drainBusToken = FluxQueueDrainBus.register {
+            drainQueue()
+        }
 
-            // Set first: the transfer thread reads it on exit.
-            discardRequested = discard
+        // F4.11 round 3 relaunch logic: if the process
+        // survived (e.g. recents-clear kept it cached), a
+        // transfer may still be running under the
+        // controller — reattach this UI to it. Only when
+        // no transfer is live do we offer a saved one.
+        // A download that was running when the app ended continues.
+        runner.continueInterrupted()
 
-            current.cancel()
+        val running = FluxTaskRegistry.controller.active
 
-            cancel.isEnabled = false
+        if (running != null && !running.isCancelled()) {
 
-            status.text = if (current.isCancelled()) {
-                if (discard) "Cancelling..." else "Saving progress..."
-            } else {
-                "Finalizing publication..."
+            reattachToRunning(running)
+
+        } else {
+
+            offerResumeIfAvailable()
+
+            // Phase 9: idle relaunch with waiting items
+            // (process died while transfers queued) —
+            // start draining unless a resume offer is
+            // blocking the slot.
+            if (pendingResume == null) {
+
+                drainQueue()
             }
         }
 
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Stop download?")
-            .setMessage(
-                "Keep the downloaded part to continue later, " +
-                "if the server supports it."
-            )
-            .setPositiveButton("Stop and keep") { _, _ ->
-                stop(false)
-            }
-            .setNeutralButton("Stop and delete") { _, _ ->
-                stop(true)
-            }
-            .setNegativeButton("Continue", null)
-            .show()
+        // Round 12 (F5.5): cold-start share delivery.
+        handleShareIntent(intent)
     }
 
     private val monitor = object : Runnable {
@@ -618,7 +1479,12 @@ class MainActivity : Activity() {
 
             val task = engine ?: return
 
-            if (verifying) return
+            if (FluxTaskRegistry.controller.active !== task) {
+
+                // onEnded() follows if this app's runner owned it.
+                idle()
+                return
+            }
 
             val now = SystemClock.elapsedRealtime()
 
@@ -628,13 +1494,9 @@ class MainActivity : Activity() {
             val elapsed =
                 (now - started).coerceAtLeast(1L)
 
-            // Restored bytes were not downloaded in this session.
-            val restored = task.resumedBytes
-
             if (
                 sampleGeneration != task.generation ||
-                done < previousBytes ||
-                previousBytes < restored
+                done < previousBytes
             ) {
                 previousBytes = done
                 previousTime = now
@@ -642,16 +1504,26 @@ class MainActivity : Activity() {
                 sampleGeneration = task.generation
             }
 
+            // Restored bytes were not downloaded in this session.
+            if (task.resumedBytes != restoredSeen) {
+
+                restoredSeen = task.resumedBytes
+                sessionStartBytes = restoredSeen
+                previousBytes = done
+                previousTime = now
+                peakSpeed = 0.0
+            }
+
             val delta =
                 (now - previousTime).coerceAtLeast(1L)
 
-            val current =
-                (done - previousBytes)
-                    .coerceAtLeast(0L) * 1000.0 / delta
+            val current = FluxSessionSpeed.current(
+                done, previousBytes, delta
+            )
 
-            val avg =
-                (done - restored).coerceAtLeast(0L) *
-                1000.0 / elapsed
+            val avg = FluxSessionSpeed.average(
+                done, sessionStartBytes, elapsed
+            )
 
             peakSpeed = maxOf(peakSpeed, current)
 
@@ -675,6 +1547,44 @@ class MainActivity : Activity() {
                 task.tailSplits.get() +
                 " | Stalls: " +
                 task.metrics.stalls.get()
+
+            // Phase 9: live queue row percentage.
+            activeQueueLabel?.let { row ->
+
+                val pct = if (total > 0L) {
+
+                    (done * 100L / total).coerceIn(0L, 100L)
+
+                } else {
+
+                    -1L
+                }
+
+                row.text = if (pct >= 0L) {
+
+                    "Downloading: $activeQueueName — $pct%"
+
+                } else {
+
+                    "Downloading: $activeQueueName"
+                }
+            }
+
+            // F4.11 + BUG-R4: the monitor owns the status
+            // line during a live transfer — stale texts
+            // (offer, invalid-URL error, Paused/Resuming)
+            // must not persist over running progress.
+            status.text = when {
+                task.isPaused() -> "Paused"
+                task.isHeld() -> "Waiting for network"
+                else -> runner.status
+            }
+
+            pauseResume.text = if (task.isPaused()) {
+                "Resume Download"
+            } else {
+                "Pause Download"
+            }
 
             if (total > 0) {
 
@@ -719,178 +1629,66 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun download(link: String) {
+    /** Starts [link] with the choices on this screen. */
+    private fun download(
+        link: String,
+        expectedHashOverride: String? = null
+    ): Boolean {
 
-        if (engine != null) return
+        val hash = expectedHashOverride
+            ?: expectedHashInput.text.toString().trim()
 
-        val url = link.toHttpUrlOrNull()
-
-        if (
-            url == null ||
-            !url.isHttps ||
-            url.username.isNotEmpty() ||
-            url.password.isNotEmpty()
-        ) {
-            status.text = "Invalid HTTPS URL"
-            return
-        }
-
-        val expectedHash = expectedHashInput
-            .text.toString()
-            .trim()
-
-        if (
-            expectedHash.isNotEmpty() &&
-            !FluxGuard.validHash(expectedHash)
-        ) {
-            status.text = "Invalid SHA-256: expected 64 hex characters"
-            return
-        }
-
-        val request = Request.Builder()
-            .url(url)
-            .header("Accept-Encoding", "identity")
-            .header("Accept", "*/*")
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
-            .build()
-
-        val selected =
-            modes[selector.selectedItemPosition.coerceAtLeast(0)]
-
-
-        val requestedTransport =
-            transport.selectedItemPosition
-                .coerceAtLeast(0)
-
-        val networkType = learning.network()
-
-        val decision = learning.decide(
-            url.host,
-            networkType,
-            requestedTransport,
-            selected
+        return begin(
+            FluxOrder(
+                url = link,
+                // A link that was replaced earlier stays replaced.
+                link = runner.unfinished()
+                    .firstOrNull { it.url == link }?.link ?: link,
+                expectedHash = hash,
+                workers = modes[
+                    selector.selectedItemPosition.coerceAtLeast(0)
+                ],
+                transport = transport.selectedItemPosition
+                    .coerceAtLeast(0)
+            )
         )
+    }
 
-        val transportMode = decision.transport
+    /**
+     * A refused start changes nothing, so an offered download is
+     * still offered after an invalid link. Returns false then.
+     */
+    private fun begin(order: FluxOrder): Boolean {
 
-        val learned = decision.workers
+        if (engine != null) return false
 
-        val partialKey = url.toString()
+        askForNotifications()
 
-        if (!partials.acquire(partialKey)) {
-            status.text =
-                "The previous attempt is still stopping. Try again."
-            return
+        val refusal = runner.start(order)
+
+        if (refusal != null) {
+            status.text = refusal
+            return false
         }
 
-        val networkStats = FluxTransportStats()
+        // It can only be missing here if it has already ended.
+        val task = FluxTaskRegistry.controller.active ?: return true
 
-        val selectedClient = when (transportMode) {
-            1 -> h1Client
-            else -> client
-        }
-
-        val transferClient =
-            selectedClient.newBuilder()
-                .eventListener(networkStats)
-                .build()
-
-        val stageFile = partials.dataFile(partialKey)
-
-        var stageResponse: Response? = null
-
-        var stageSize = -1L
-
-        var stageOutput: java.io.RandomAccessFile? = null
-
-        fun openStage(
-            response: Response,
-            expected: Long,
-            fresh: Boolean
-        ): FileChannel {
-
-            stageOutput?.close()
-
-            val file = java.io.RandomAccessFile(stageFile, "rw")
-
-            stageOutput = file
-
-            if (fresh) file.setLength(0L)
-
-            stageResponse = response
-
-            stageSize = expected
-
-            return file.channel
-        }
-
-        val task = FluxEngine(
-            transferClient,
-            learned,
-            object : FluxRecovery {
-
-                override fun load(): FluxSnapshot? =
-                    partials.load(partialKey)
-
-                override fun reopen(
-                    response: Response,
-                    size: Long
-                ): FileChannel =
-                    openStage(response, size, false)
-
-                override fun save(snapshot: FluxSnapshot) =
-                    partials.save(partialKey, snapshot)
-
-                override fun clear() =
-                    partials.forget(partialKey)
-            }
-        )
-
-        val selectedProtocol =
-            if (transportMode == 1) {
-                "HTTP/1.1 multi-socket"
-            } else {
-                "Negotiated HTTP/2 preferred"
-            }
-
-        engine = task
-
-        discardRequested = false
-
-        verifying = false
+        pendingResume = null
 
         lastHash = ""
-
-        expectedHashInput.isEnabled = false
-
         copyHash.isEnabled = false
-
         hashDisplay.text = "SHA-256: Pending"
+        diagnostics.text = "Diagnostics: Running"
 
-        diagnostics.text =
-            "Transport: $selectedProtocol" +
-            "\nNetwork: $networkType" +
-            "\nSelection: ${decision.reason}" +
-            "\nConfidence: ${decision.confidence}%" +
-            "\nInitial workers: $learned" 
+        show(task)
 
-        started = SystemClock.elapsedRealtime()
+        activeQueueName =
+            runner.displayName ?: queueDisplayName(order.url)
 
-        previousTime = started
-        previousBytes = 0L
-        peakSpeed = 0.0
-        sampleGeneration = 0
+        refreshQueueUi()
+        refreshUnfinishedUi()
 
-        start.isEnabled = false
-        paste.isEnabled = false
-        selector.isEnabled = false
-        transport.isEnabled = false
-        clearLearning.isEnabled = false
-        clearPartials.isEnabled = false
-        input.isEnabled = false
-        cancel.isEnabled = true
-
-        status.text = "Connecting..."
         speed.text = "0.00 MB/s"
         details.text = "Resolving file..."
         average.text = "Average: --"
@@ -901,730 +1699,145 @@ class MainActivity : Activity() {
         bar.progress = 0
         bar.isIndeterminate = true
 
+        return true
+    }
+
+    /** Without it, progress is not shown while the app is closed. */
+    private fun askForNotifications() {
+
+        if (Build.VERSION.SDK_INT < 33 || askedForNotifications) return
+
+        askedForNotifications = true
+
+        runCatching {
+
+            val permission =
+                android.Manifest.permission.POST_NOTIFICATIONS
+
+            if (
+                checkSelfPermission(permission) !=
+                PackageManager.PERMISSION_GRANTED
+            ) requestPermissions(arrayOf(permission), 1)
+        }
+    }
+
+    private var askedForNotifications = false
+
+    private fun confirmStop() {
+
+        val current = engine ?: return
+
+        fun stop(discard: Boolean) {
+
+            // It may have ended while the question was open.
+            if (engine !== current) return
+
+            runner.stop(discard)
+
+            // A download that is being published cannot be stopped.
+            status.text = when {
+                !current.isCancelled() -> "Finishing..."
+                discard -> "Deleting..."
+                else -> "Saving progress..."
+            }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Stop download?")
+            .setMessage(
+                "Keep the downloaded part to continue later, " +
+                    "if the server supports it."
+            )
+            .setPositiveButton("Stop and keep") { _, _ -> stop(false) }
+            .setNeutralButton("Stop and delete") { _, _ -> stop(true) }
+            .setNegativeButton("Continue", null)
+            .show()
+    }
+
+    private fun idle() {
+
         handler.removeCallbacks(monitor)
-        handler.postDelayed(monitor, 500)
 
-        Thread {
+        engine = null
 
-            var stageStart = 0L
+        controls(true)
 
-            // True when the stored bytes must not be reused.
-            var discardStage = false
+        cancel.isEnabled = false
+        pauseResume.isEnabled = false
+        pauseResume.text = "Pause Download"
 
-            var pending: Uri? = null
-            var output: FileOutputStream? = null
-            var name = "Flux-download.bin"
+        activeQueueName = ""
 
-            fun discardPending() {
+        refreshQueueUi()
+        refreshHistoryUi()
+    }
 
-                try {
-                    output?.close()
-                } finally {
+    override fun onEnded(outcome: FluxTransferRunner.Outcome) {
 
-                    output = null
+        idle()
 
-                    pending?.let { uri ->
+        // Offers this download again if it was not finished.
+        offerResumeIfAvailable()
 
-                        val deleted = contentResolver.delete(
-                            uri,
-                            null,
-                            null
-                        )
+        status.text = outcome.message
+        details.text = outcome.details
 
-                        if (deleted != 1) {
-                            throw IOException(
-                                "Cannot remove unfinished file"
-                            )
-                        }
-                    }
+        diagnostics.text = outcome.report
 
-                    pending = null
-                }
-            }
+        workers.text = "Active workers: 0"
 
-            fun openDestination(
-                response: Response,
-                total: Long
-            ): FileChannel {
+        bar.isIndeterminate = false
 
-                if (pending != null) {
-                    discardPending()
-                }
+        if (outcome.published) {
 
-                if (task.isCancelled()) {
-                    error("Cancelled")
-                }
+            // Resolved: an unrelated older file is not in the way.
+            bar.progress = 1000
 
-                val mime = response.body
-                    ?.contentType()
-                    ?.toString()
-                    ?.substringBefore(';')
-                    ?: "application/octet-stream"
+            speed.text = rate(outcome.average) + " average"
 
-                name = URLUtil.guessFileName(
-                    response.request.url.toString(),
-                    response.header("Content-Disposition"),
-                    mime
-                ).replace('/', '_')
-                 .replace('\\', '_')
-                 .replace(Regex("[\\p{Cntrl}]"), "_")
-                 .trim('.', ' ')
-                 .take(100)
-                 .ifBlank { "Flux-download.bin" }
+            average.text = "Time: " + String.format(
+                Locale.US, "%.1f s", outcome.seconds
+            )
 
-                val values = ContentValues().apply {
+            engineMode.text = "Engine: Finished"
 
-                    put(
-                        MediaStore.Downloads.DISPLAY_NAME,
-                        name
-                    )
+            lastHash = outcome.sha256
+            hashDisplay.text = "SHA-256:\n" + outcome.sha256
+            copyHash.isEnabled = true
 
-                    put(
-                        MediaStore.Downloads.MIME_TYPE,
-                        mime
-                    )
+        } else {
 
-                    put(
-                        MediaStore.Downloads.RELATIVE_PATH,
-                        Environment.DIRECTORY_DOWNLOADS + "/Flux"
-                    )
+            bar.progress = 0
+            speed.text = "0.00 MB/s"
+            average.text = "Average: --"
+            peak.text = "Peak: --"
+            engineMode.text = "Engine: Stopped"
+            hashDisplay.text = "SHA-256: Not confirmed"
+        }
 
-                    put(
-                        MediaStore.Downloads.IS_PENDING,
-                        1
-                    )
-                }
+        if (outcome.drains && queueItems.isNotEmpty()) {
 
-                val uri = try {
-                    contentResolver.insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        values
-                    )
-                } catch (_: IllegalStateException) {
-                    val dot = name.lastIndexOf('.')
-                    val base = if (dot > 0) name.substring(0, dot) else name
-                    val ext = if (dot > 0) name.substring(dot) else ""
-                    val uniqueName = "${base.take(80)}_${System.currentTimeMillis() % 1000000}$ext"
-                    name = uniqueName
-                    values.put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
-                    contentResolver.insert(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        values
-                    )
-                } ?: error("Cannot create file")
+            // The user started this queue after seeing any offer.
+            pendingResume = null
 
-                pending = uri
+            drainQueue()
 
-                val descriptor =
-                    contentResolver.openFileDescriptor(
-                        uri,
-                        "rw"
-                    ) ?: error("Cannot open destination")
+        } else if (queueItems.isNotEmpty()) {
 
-                val stream =
-                    ParcelFileDescriptor.AutoCloseOutputStream(
-                        descriptor
-                    )
-
-                output = stream
-
-                val channel = stream.channel
-
-                channel.truncate(0)
-
-                val displayName = name
-
-                val protocol = response.protocol.toString()
-
-                val httpCode = response.code
-
-                val serverHost = response.request.url.host
-
-                val responseTag = response.header("ETag")
-
-                val validator = when {
-
-                    responseTag == null -> "Missing"
-
-                    responseTag.startsWith("W/", true) ->
-                        "Weak ETag"
-
-                    else -> "ETag present"
-                }
-
-                var redirects = 0
-
-                var prior = response.priorResponse
-
-                while (prior != null) {
-
-                    if (prior.isRedirect) {
-                        redirects++
-                    }
-
-                    prior = prior.priorResponse
-                }
-
-                val networkInfo =
-                    "Host: $serverHost\n" +
-                    "HTTP: $httpCode | $protocol\n" +
-                    "MIME: $mime\n" +
-                    "Redirects: $redirects\n" +
-                    "Validator: $validator\n" +
-                    "Expected bytes: $total" 
-
-                runOnUiThread {
-
-                    if (engine === task && !task.isCancelled()) {
-
-                        status.text = displayName
-
-                        diagnostics.text = networkInfo
-
-                        bar.isIndeterminate = total < 0
-                    }
-                }
-
-                return channel
-            }
-
-            try {
-
-                stageStart = SystemClock.elapsedRealtime()
-
-                val stageDirectory = checkNotNull(
-                    stageFile.parentFile
-                )
-
-                if (
-                    !stageDirectory.exists() &&
-                    !stageDirectory.mkdirs()
-                ) {
-                    error("Cannot create staging directory")
-                }
-
-                // Saved bytes already occupy their share of space.
-                partials.load(partialKey)?.let { saved ->
-
-                    if (
-                        stageDirectory.usableSpace <
-                        saved.missing.sumOf { it.length } +
-                        saved.size + 16L * 1024 * 1024
-                    ) {
-                        error(
-                            "Insufficient space to continue; progress kept"
-                        )
-                    }
-                }
-
-                val result = task.download(
-                    request,
-                    selected
-                ) { response, expected ->
-
-                    // Truncates first, so replaced data does not
-                    // count against the free space.
-                    val stageChannel =
-                        openStage(response, expected, true)
-
-                    if (expected > 0L) {
-
-                        val available =
-                            stageDirectory.usableSpace
-
-                        val reserve =
-                            16L * 1024 * 1024
-
-                        if (
-                            available > 0L &&
-                            expected >
-                            (available - reserve) / 2L
-                        ) {
-                            error(
-                                "Insufficient staging and publication space"
-                            )
-                        }
-                    }
-
-                    val host = response.request.url.host
-
-                    val protocol =
-                        response.protocol.toString()
-
-                    runOnUiThread {
-
-                        if (
-                            engine === task &&
-                            !task.isCancelled()
-                        ) {
-
-                            status.text =
-                                "Downloading to private stage"
-
-                            diagnostics.text =
-                                "Host: $host" +
-                                "\nProtocol: $protocol" +
-                                "\nExpected bytes: $expected" +
-                                "\nLearned start: $learned workers" +
-                                "\nGeneration: ${task.controller.generation}"
-                        }
-                    }
-
-                    stageChannel
-                }
-
-                stageOutput?.close()
-                stageOutput = null
-
-                val transferFinished =
-                    SystemClock.elapsedRealtime()
-
-                if (stageFile.length() != result.bytes) {
-                    error("Staging size mismatch")
-                }
-
-                if (task.isCancelled()) {
-                    error("Cancelled")
-                }
-
-                val metadata = stageResponse
-                    ?: error("Missing response metadata")
-
-                openDestination(metadata, stageSize)
-
-                val publicationOutput = output
-                    ?: error("Cannot open publication stream")
-
-                if (task.isCancelled()) {
-                    error("Cancelled")
-                }
-
-                val uri = pending
-                    ?: error("Missing destination")
-
-
-                var actualName = contentResolver.query(
-                    uri,
-                    arrayOf(MediaStore.Downloads.DISPLAY_NAME),
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-
-                    if (cursor.moveToFirst()) {
-                        cursor.getString(0)
-                    } else {
-                        null
-                    }
-
-                } ?: name
-
-                runOnUiThread {
-
-                    if (
-                        engine === task &&
-                        !task.isCancelled()
-                    ) {
-
-                        verifying = true
-
-                        handler.removeCallbacks(monitor)
-
-                        status.text =
-                            "Verifying and publishing..."
-
-                        engineMode.text =
-                            "Engine: Sequential copy + SHA-256"
-
-                        workers.text =
-                            "Active workers: 0"
-
-                        bar.isIndeterminate = true
-                    }
-                }
-
-                val verificationStart =
-                    SystemClock.elapsedRealtime()
-
-                val integrity =
-                    java.io.FileInputStream(
-                        stageFile
-                    ).use { stagedInput ->
-
-                        FluxGuard.verify(
-                            stagedInput,
-                            actualName,
-                            result.bytes,
-                            expectedHash,
-                            publicationOutput
-                        ) {
-                            task.isCancelled()
-                        }
-                    }
-
-                publicationOutput.flush()
-
-                publicationOutput.channel.force(false)
-
-                publicationOutput.close()
-
-                output = null
-
-                val stored = contentResolver
-                    .openFileDescriptor(uri, "r")
-                    ?.use { it.statSize }
-                    ?: error("Cannot verify publication")
-
-                if (stored != result.bytes) {
-                    error("Published storage size mismatch")
-                }
-
-                val verificationTime =
-                    SystemClock.elapsedRealtime() -
-                    verificationStart
-
-                if (task.isCancelled()) {
-                    error("Cancelled")
-                }
-
-                task.beginPublish()
-
-                val publish = ContentValues().apply {
-                    put(MediaStore.Downloads.IS_PENDING, 0)
-                }
-
-                val published = try {
-                    contentResolver.update(uri, publish, null, null) == 1
-                } catch (_: IllegalStateException) {
-                    false
-                }
-
-                if (!published) {
-                    val dot = actualName.lastIndexOf('.')
-                    val base = if (dot > 0) actualName.substring(0, dot) else actualName
-                    val ext = if (dot > 0) actualName.substring(dot) else ""
-                    val fallbackName = "${base.take(80)}_${System.currentTimeMillis() % 1000000}$ext"
-                    val retryPublish = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, fallbackName)
-                        put(MediaStore.Downloads.IS_PENDING, 0)
-                    }
-                    if (contentResolver.update(uri, retryPublish, null, null) != 1) {
-                        error("Cannot publish file")
-                    }
-                    actualName = fallbackName
-                }
-
-                pending = null
-
-                discardStage = true
-
-                task.finish()
-
-                val elapsed =
-                    (SystemClock.elapsedRealtime() - started)
-                        .coerceAtLeast(1L)
-
-                // Speeds describe this session only.
-                val sessionBytes =
-                    result.bytes - task.resumedBytes
-
-                val finalSpeed =
-                    sessionBytes * 1000.0 / elapsed
-
-                // Auto starts next time from the worker count that
-                // it finished with, not the one it started with.
-                val recordedWorkers =
-                    if (result.workers == 1) {
-                        1
-                    } else if (selected == 0) {
-                        task.finalTarget.coerceIn(2, 8)
-                    } else {
-                        result.workers
-                    }
-
-                // A resumed or interrupted run does not measure
-                // how well a worker count performs.
-                if (task.resumedBytes == 0L && !task.interrupted) {
-
-                    runCatching {
-
-                        learning.record(
-                            url.host,
-                            networkType,
-                            transportMode,
-                            recordedWorkers,
-                            result.bytes,
-                            finalSpeed,
-                            task.retries.get()
-                        )
-                    }
-                }
-
-                val duration = String.format(
-                    Locale.US,
-                    "%.2f",
-                    elapsed / 1000.0
-                )
-
-                runOnUiThread {
-
-                    handler.removeCallbacks(monitor)
-
-                    bar.isIndeterminate = false
-                    bar.progress = 1000
-
-                    verifying = false
-
-                    status.text = if (expectedHash.isNotEmpty()) {
-                        "Completed • SHA-256 matched"
-                    } else {
-                        "Completed • Size checked"
-                    }
-
-                    lastHash = integrity.sha256
-
-                    hashDisplay.text =
-                        "SHA-256:\n" + integrity.sha256
-
-                    copyHash.isEnabled = true
-
-                    val transferElapsed =
-                        (transferFinished - started)
-                            .coerceAtLeast(1L)
-
-                    val transferSpeed =
-                        sessionBytes * 1000.0 / transferElapsed
-
-                    val hashStatus =
-                        if (expectedHash.isNotEmpty()) {
-                            "Matched expected checksum"
-                        } else {
-                            "Calculated; no reference supplied"
-                        }
-
-                    diagnostics.append(
-                        "\nStored bytes: ${integrity.bytes}" +
-                        "\nResumed bytes: ${task.resumedBytes}" +
-                        "\nSignature: ${integrity.signature}" +
-                        "\nSHA-256: $hashStatus" +
-                        "\nVerification: ${verificationTime} ms" +
-                        "\nBefore verification: " +
-                        rate(transferSpeed) +
-                        "\nEnd-to-end: " +
-                        rate(finalSpeed) +
-                        "\nPeak worker target: ${result.workers}" +
-                        "\nRetries: ${task.retries.get()}" +
-                        "\nLive tail splits: ${task.tailSplits.get()}" +
-                        "\nLearned start: $learned" +
-                        "\nGeneration: ${task.controller.generation}" +
-                        "\nStaging transfer: " +
-                        (transferFinished - stageStart) +
-                        " ms" +
-                        "\nPublication copy + SHA-256: " +
-                        verificationTime + " ms" +
-                        "\nTotal duration: $duration s" +
-                        "\n" + networkStats.report() +
-                        "\nSelected transport: $selectedProtocol" +
-                        "\nNetwork category: $networkType" +
-                        "\nDecision: ${decision.reason}" +
-                        "\nConfidence: ${decision.confidence}%" +
-                        "\nRecorded worker mode: $recordedWorkers" +
-                        "\nFinal target: ${task.finalTarget}" +
-                        "\nScaling rollbacks: ${task.rollbacks}" +
-                        "\nFinal chunk bytes: ${task.finalChunk}" +
-                        "\n" +
-                        task.metrics.report(
-                            sessionBytes,
-                            transferFinished - stageStart
-                        )
-                    )
-
-                    speed.text =
-                        rate(finalSpeed) + " average"
-
-                    details.text =
-                        "Downloads/Flux/" + actualName
-
-                    average.text =
-                        "Total: " +
-                        mb(result.bytes.toDouble()) +
-                        " | " + duration + "s"
-
-                    peak.text = if (peakSpeed > 0) {
-                        "Peak: " + rate(peakSpeed)
-                    } else {
-                        "Peak: insufficient samples"
-                    }
-
-                    workers.text =
-                        "Peak target: ${result.workers} | Retries: ${task.retries.get()}"
-
-                    engineMode.text =
-                        "Engine: ${result.mode}"
-                }
-
-            } catch (e: Exception) {
-
-                if (
-                    e is FluxRejectedException ||
-                    (task.isCancelled() && discardRequested)
-                ) {
-                    discardStage = true
-                }
-
-                if (
-                    !task.isCancelled() &&
-                    !task.interrupted &&
-                    (
-                        e is java.net.SocketTimeoutException ||
-                        e is java.net.SocketException ||
-                        e is java.io.EOFException
-                    )
-                ) {
-
-                    runCatching {
-
-                        learning.failure(
-                            url.host,
-                            networkType,
-                            transportMode,
-                            learned
-                        )
-                    }
-                }
-
-                val cleanupFailed = runCatching {
-                    discardPending()
-                }.isFailure
-
-                val kept = if (discardStage) {
-                    null
-                } else {
-                    partials.load(partialKey)
-                }
-
-                val message = when {
-
-                    task.isCancelled() && kept != null ->
-                        "Stopped; progress saved"
-
-                    task.isCancelled() -> "Cancelled"
-
-                    e is IllegalStateException ->
-                        e.message ?: "Download failed"
-
-                    e is IOException ->
-                        e.message ?: "Network or storage error"
-
-                    else -> e.javaClass.simpleName
-                }
-
-                runOnUiThread {
-
-                    handler.removeCallbacks(monitor)
-
-                    verifying = false
-
-                    status.text = message
-
-                    hashDisplay.text =
-                        "SHA-256: Not confirmed"
-
-                    diagnostics.append(
-                        "\nFailure: " +
-                        e.javaClass.simpleName +
-                        "\nReason: " + message +
-                        "\nReceived bytes: " +
-                        task.downloaded.get() +
-                        "\nExpected bytes: " +
-                        task.total +
-                        "\nRetries: " +
-                        task.retries.get() +
-                        "\nMode: " +
-                        task.mode +
-                        "\nSelected: $selectedProtocol" +
-                        "\nNetwork: $networkType" +
-                        "\nStalls: ${task.metrics.stalls.get()}" +
-                        "\nWatchdog cancellations: " +
-                        task.metrics.rescued.get() +
-                        "\nRange requests: " +
-                        task.metrics.rangeRequests.get() +
-                        "\n" + networkStats.report()
-                    )
-
-                    bar.isIndeterminate = false
-                    bar.progress = 0
-
-                    speed.text = "0.00 MB/s"
-
-                    details.text = if (cleanupFailed) {
-                        "Download failed; check unfinished storage"
-                    } else if (kept?.missing?.isEmpty() == true) {
-                        "Fully downloaded but not saved to " +
-                        "Downloads. Tap Start Download to retry."
-                    } else if (kept != null) {
-                        mb(kept.completed.toDouble()) +
-                        " of " + mb(kept.size.toDouble()) +
-                        " saved. Tap Start Download to continue."
-                    } else {
-                        "Download not completed"
-                    }
-
-                    average.text = "Average: --"
-                    peak.text = "Peak: --"
-                    workers.text = "Active workers: 0"
-                    engineMode.text = "Engine: Stopped"
-                }
-
-            } finally {
-
-                runCatching {
-                    stageOutput?.close()
-                }
-
-                // Keep the data only while a journal describes it.
-                runCatching {
-
-                    if (
-                        discardStage ||
-                        partials.load(partialKey) == null
-                    ) {
-                        partials.discard(partialKey)
-                    }
-                }
-
-                partials.release(partialKey)
-
-                runOnUiThread {
-
-                    handler.removeCallbacks(monitor)
-
-                    engine = null
-
-                    start.isEnabled = true
-                    paste.isEnabled = true
-                    selector.isEnabled = true
-                    transport.isEnabled = true
-                    clearLearning.isEnabled = true
-                    input.isEnabled = true
-
-                    expectedHashInput.isEnabled = true
-
-                    verifying = false
-                    cancel.isEnabled = false
-
-                    refreshPartials()
-                }
-            }
-
-        }.start()
+            status.text = outcome.message +
+                " — ${queueItems.size} queued waiting"
+        }
     }
 
     override fun onDestroy() {
 
+        FluxQueueDrainBus.unregister(drainBusToken)
+        drainBusToken = null
+
         handler.removeCallbacks(monitor)
 
-        engine?.cancel()
+        // The download continues without this screen.
+        if (runner.screen === this) runner.screen = null
 
         super.onDestroy()
     }

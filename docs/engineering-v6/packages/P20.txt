@@ -1,0 +1,685 @@
+FLUX PACKAGE 20 — CROSS-SYSTEM ENGINEERING CORRECTIONS / INTEGRATION AMENDMENT V6.1
+====================================================================================
+
+ARCHIVE NOTICE
+  This file is a RECONSTRUCTION of the delivered message, not the original bytes.
+  Wording is reproduced as delivered. Whitespace is normalized: the source was
+  double-spaced (a blank line between every line), and those blank lines have
+  been collapsed. No content was removed, added, or reordered.
+  The authoritative text remains the original delivered message.
+
+DELIVERY     Single delivery. No duplicate, no truncation observed.
+SUPERSEDES   Conflicting reference designs in Packages 12, 13, 14, 15, 16, 19.
+PRECEDENCE   V5.0 requirements remain mandatory. This amendment overrides the
+             reference designs named above where they conflict.
+========================================================
+
+FLUX ENGINE
+CROSS-SYSTEM ENGINEERING CORRECTIONS
+INTEGRATION AMENDMENT V6.1
+
+The independent pre-implementation review identified five legitimate integration concerns.
+
+Accept the findings.
+
+This amendment supersedes conflicting reference designs in Packages 12, 13, 14, 15, 16 and 19.
+
+Original V5.0 requirements remain mandatory.
+
+Continue independently challenging every supplied engineering proposal.
+
+Do not assume reference code is production-ready.
+
+========================================================
+01. SEPARATE LIFECYCLE STATE FROM EXECUTION PHASE
+========================================================
+
+Problem:
+
+QUEUED does not necessarily mean that network transfer must start from the beginning.
+
+A completed private stage may require only verification, destination creation, export or publication.
+
+Introduce separate persisted concepts:
+
+TaskState: What lifecycle condition the task is in.
+
+ExecutionPhase: What work the task must perform next.
+
+PublicationPhase: What external publication side effects have already been completed or may have occurred.
+
+UserIntent: Whether execution is currently authorized.
+
+Proposed pure Kotlin model:
+
+    package com.flux.engine
+
+    enum class FluxExecutionPhase {
+        RESOLVE,
+        TRANSFER,
+        VERIFY_STAGE,
+        EXPORT,
+        VERIFY_DESTINATION,
+        COMMIT_PUBLICATION,
+        RECONCILE_PUBLICATION,
+        CLEANUP
+    }
+
+    enum class FluxUserIntent {
+        RUN,
+        PAUSE,
+        CANCEL
+    }
+
+    enum class FluxRecoveryAction {
+        RESOLVE_RESOURCE,
+        RESUME_TRANSFER,
+        VERIFY_STAGE,
+        RESUME_EXPORT,
+        VERIFY_DESTINATION,
+        RECONCILE_PUBLICATION,
+        RETRY_CLEANUP,
+        HOLD,
+        COMPLETE,
+        BLOCKED
+    }
+
+These are logical models.
+
+Reuse equivalent existing implementation where present.
+
+Do not create unnecessarily competing authorities.
+
+========================================================
+02. CORRECT PUBLICATION RETRY SEMANTICS
+========================================================
+
+Permit controlled recovery transitions from verification or publication into appropriate waiting or re-queued execution states.
+
+A state transition alone must not choose network work.
+
+Persist the intended execution phase transactionally with the state transition.
+
+Example:
+
+    DOWNLOADING
+        |
+        v
+    VERIFYING
+        |
+        v
+    PUBLISHING
+        |
+    Destination storage failure
+        |
+        v
+    WAITING_FOR_STORAGE
+    ExecutionPhase = EXPORT
+        |
+    Storage becomes available
+        |
+        v
+    QUEUED
+    ExecutionPhase = EXPORT
+        |
+        v
+    PUBLISHING
+
+Network download must not restart.
+
+An interrupted publication with uncertain external commit status must first enter reconciliation.
+
+Never perform another publication operation until the previous operation's result has been established or a safe recovery decision is available.
+
+========================================================
+03. REFERENCE RECOVERY ROUTER
+========================================================
+
+Proposed pure Kotlin policy:
+
+    package com.flux.engine
+
+    data class FluxRecoveryFacts(
+        val intent: FluxUserIntent,
+        val phase: FluxExecutionPhase,
+        val stageAvailable: Boolean,
+        val stageCoverageComplete: Boolean,
+        val stageIdentityValid: Boolean,
+        val destinationAvailable: Boolean,
+        val publicationMayHaveCommitted: Boolean,
+        val completionConfirmed: Boolean,
+        val cleanupPending: Boolean
+    )
+
+    object FluxRecoveryRouter {
+
+        fun decide(
+            facts: FluxRecoveryFacts
+        ): FluxRecoveryAction {
+
+            val f = facts
+
+            if (f.completionConfirmed) {
+                return if (f.cleanupPending) {
+                    FluxRecoveryAction.RETRY_CLEANUP
+                } else {
+                    FluxRecoveryAction.COMPLETE
+                }
+            }
+
+            if (f.publicationMayHaveCommitted) {
+                return FluxRecoveryAction.RECONCILE_PUBLICATION
+            }
+
+            if (f.intent != FluxUserIntent.RUN) {
+                return FluxRecoveryAction.HOLD
+            }
+
+            return when (f.phase) {
+
+                FluxExecutionPhase.RESOLVE ->
+                    FluxRecoveryAction.RESOLVE_RESOURCE
+
+                FluxExecutionPhase.TRANSFER ->
+                    FluxRecoveryAction.RESUME_TRANSFER
+
+                FluxExecutionPhase.VERIFY_STAGE -> {
+
+                    if (
+                        f.stageAvailable &&
+                        f.stageCoverageComplete &&
+                        f.stageIdentityValid
+                    ) {
+                        FluxRecoveryAction.VERIFY_STAGE
+                    } else {
+                        FluxRecoveryAction.BLOCKED
+                    }
+                }
+
+                FluxExecutionPhase.EXPORT -> {
+
+                    if (
+                        f.stageAvailable &&
+                        f.stageCoverageComplete &&
+                        f.stageIdentityValid
+                    ) {
+                        FluxRecoveryAction.RESUME_EXPORT
+                    } else {
+                        FluxRecoveryAction.BLOCKED
+                    }
+                }
+
+                FluxExecutionPhase.VERIFY_DESTINATION -> {
+
+                    if (f.destinationAvailable) {
+                        FluxRecoveryAction.VERIFY_DESTINATION
+                    } else {
+                        FluxRecoveryAction.RECONCILE_PUBLICATION
+                    }
+                }
+
+                FluxExecutionPhase.COMMIT_PUBLICATION,
+                FluxExecutionPhase.RECONCILE_PUBLICATION ->
+                    FluxRecoveryAction.RECONCILE_PUBLICATION
+
+                FluxExecutionPhase.CLEANUP ->
+                    FluxRecoveryAction.RECONCILE_PUBLICATION
+            }
+        }
+    }
+
+This is a routing policy, not an execution authorization or complete recovery implementation.
+
+RESUME_TRANSFER requires separate resource identity, coverage and storage validation before any HTTP request.
+
+RECONCILE_PUBLICATION must not automatically publish.
+
+It must inspect actual externally visible state.
+
+HOLD requires the controller to process any outstanding pause or cancellation obligations separately.
+
+A missing stage must not cause silent network redownload while a valid owned destination might already exist.
+
+BLOCKED must trigger explicit reconciliation or a clear recoverable failure condition.
+
+Extend the model for direct pending destinations.
+
+========================================================
+04. ADD A DEDICATED PUBLICATION JOURNAL
+========================================================
+
+Do not place every publication operation field into the primary task entity unless actual design evidence supports that decision.
+
+Introduce an owned publication journal linked to task identity and resource revision.
+
+Reference Room entity:
+
+    package com.flux.engine.persistence
+
+    import androidx.room.Entity
+    import androidx.room.ForeignKey
+    import androidx.room.Index
+
+    @Entity(
+        tableName = "flux_publication_journal",
+        primaryKeys = [
+            "taskId",
+            "operationId"
+        ],
+        foreignKeys = [
+            ForeignKey(
+                entity = FluxTaskEntity::class,
+                parentColumns = ["id"],
+                childColumns = ["taskId"],
+                onDelete = ForeignKey.RESTRICT
+            )
+        ],
+        indices = [
+            Index(value = ["taskId"]),
+            Index(
+                value = ["operationId"],
+                unique = true
+            )
+        ]
+    )
+    data class FluxPublicationEntity(
+
+        val taskId: String,
+
+        val operationId: String,
+
+        val resourceRevision: Long,
+
+        val executionGeneration: Long,
+
+        val phase: String,
+
+        val storageStrategy: String,
+
+        val stageReference: String?,
+
+        val destinationReference: String?,
+
+        val expectedBytes: Long?,
+
+        val checksumAlgorithm: String?,
+
+        val expectedChecksum: String?,
+
+        val computedChecksum: String?,
+
+        val checksumSource: String?,
+
+        val durableCopiedBoundary: Long,
+
+        val publicationMayHaveCommitted: Boolean,
+
+        val cleanupPending: Boolean,
+
+        val createdEpochMs: Long,
+
+        val updatedEpochMs: Long
+    )
+
+Verify actual Room compatibility.
+
+Ensure only one authoritative active publication operation exists for a given resource revision.
+
+Enforce this through transactional task ownership and an appropriate active-operation reference.
+
+Do not assume the provided indexes alone enforce all application-level lifecycle requirements.
+
+Do not delete a task row before its externally owned resources have been reconciled.
+
+========================================================
+05. DISTINGUISH THREE IDENTITIES
+========================================================
+
+The existing proposals risk conflating:
+
+TASK IDENTITY
+
+EXECUTION GENERATION
+
+RESOURCE REVISION
+
+Use separate concepts.
+
+TaskId: Stable identity of the user's download record.
+
+ExecutionGeneration: Invalidates obsolete execution callbacks and workers.
+
+ResourceRevision: Identifies the specific resource representation and compatible durable data.
+
+PublicationOperationId: Identifies one particular publication attempt including its recovery obligations.
+
+Example:
+
+Task A. Resource revision 1. Execution generation 1. Download partially completed.
+
+Pause.
+
+Resume.
+
+Task A. Resource revision 1. Execution generation 2.
+
+Compatible durable ranges remain usable.
+
+The previous execution generation may no longer write.
+
+If the remote resource changes:
+
+Task A. Resource revision 2. Execution generation 3.
+
+Revision 1 data cannot be mixed with revision 2 data.
+
+Consider indexing durable intervals by:
+
+    taskId
+    resourceRevision
+    startInclusive
+
+rather than execution generation alone.
+
+Authorize checkpoint mutation through the current execution generation.
+
+This avoids unnecessarily rewriting durable interval ownership on every valid pause/resume operation.
+
+========================================================
+06. PUBLICATION JOURNAL COMMIT ORDER
+========================================================
+
+Use the following general external-side-effect protocol:
+
+A. Persist publication intent and operation identity.
+
+B. Create or resolve the owned pending destination.
+
+C. Persist the resulting destination reference.
+
+D. Perform bounded copying or direct storage writes.
+
+E. Establish eligible durability.
+
+F. Persist confirmed copied boundaries where supported.
+
+G. Perform required completion and integrity validation.
+
+H. Persist READY_TO_PUBLISH.
+
+I. Persist publication attempt intent such that a crash leaves an explicitly uncertain commit state.
+
+J. Execute external publication.
+
+K. Inspect actual provider state.
+
+L. Persist confirmed external commitment.
+
+M. Persist task completion consistently.
+
+N. Perform owned temporary-data cleanup.
+
+O. Persist cleanup completion.
+
+If termination occurs between I and L: Reconcile actual provider state.
+
+Never create a duplicate destination simply because the final database transaction is absent.
+
+If termination occurs between destination creation and saving the destination reference: Use safe operation-specific owned-resource discovery where supported.
+
+Do not assume every provider makes such discovery possible.
+
+Preserve recoverable staging information and document unavoidable provider restrictions.
+
+========================================================
+07. MANDATORY NO-REDOWNLOAD REGRESSION
+========================================================
+
+Create a controlled successful staged transfer.
+
+Inject destination failure immediately before final publication.
+
+Capture: Total HTTP requests. HTTP payload bytes. Stage checksum. Stage length. Resource revision. Publication operation identity.
+
+Recreate the controller.
+
+Restore storage access.
+
+Execute publication retry.
+
+Require:
+
+No additional HTTP transfer requests.
+
+No additional network payload.
+
+No loss of valid stage.
+
+No mixed resource revision.
+
+No duplicate published file.
+
+Correct final expected checksum.
+
+Successful state transition to COMPLETED.
+
+Correct cleanup.
+
+Repeat the experiment with process-death injection at each publication boundary.
+
+========================================================
+08. P14 IS NEW ARCHITECTURE
+========================================================
+
+Accept the independent finding that the current engine does not contain an established Android background execution architecture if repository inspection confirms it.
+
+Do not describe background execution as a minor refinement.
+
+Implement through controlled stages:
+
+BG01 Extract Activity-owned transfer execution.
+
+BG02 Establish authoritative application-level task execution ownership.
+
+BG03 Introduce persistent recovery coordination.
+
+BG04 Introduce notification channels and actions.
+
+BG05 Implement supported foreground or user-initiated execution host.
+
+BG06 Implement Android network monitoring and policy.
+
+BG07 Implement process-death reconciliation.
+
+BG08 Implement applicable reboot recovery.
+
+BG09 Verify screen-off operation.
+
+BG10 Verify notification and background lifecycle.
+
+Do not claim daily-driver readiness until the appropriate execution host and recovery behavior actually work.
+
+An interim performance APK may precede complete background architecture if clearly labeled as such.
+
+========================================================
+09. CONTROLLED DEPENDENCY MIGRATION
+========================================================
+
+Do not introduce Compose, Room, Coroutines and DataStore in one uncontrolled source change.
+
+First inspect existing dependency versions and actual build plugin configuration.
+
+Historical environment: Gradle 8.7. AGP 8.5.2. Kotlin 1.9.24. JDK 17.
+
+Verify current repository state.
+
+Proposed migration gates:
+
+M01 Current clean-checkout build and test baseline.
+
+M02 Establish compatible dependency management and version catalog where appropriate.
+
+M03 Introduce verified compatible coroutine dependencies.
+
+M04 Introduce Room dependencies and selected compatible annotation processor.
+
+M05 Compile a minimal real database schema.
+
+M06 Verify Room DAO and transaction behavior.
+
+M07 Introduce DataStore settings persistence.
+
+M08 Verify settings migration and recovery.
+
+M09 Introduce compatible Compose build configuration.
+
+M10 Verify minimal real Compose rendering.
+
+M11 Migrate existing working UI functionality incrementally.
+
+Run relevant compilation and tests after each gate.
+
+Do not independently alter Kotlin, Compose compiler, Gradle, AGP and KSP versions without verifying their compatibility matrix.
+
+Do not break a working toolchain for unnecessary modernization.
+
+If dependency prerequisites require a toolchain update, perform that update as an isolated verified migration.
+
+========================================================
+10. APK VERSION AND PROVENANCE CORRECTION
+========================================================
+
+Independent inspection reports: main contains engineering changes beyond V0.5.2 while declaring versionCode 8 and versionName 0.5.2.
+
+Treat this as a delivery provenance defect.
+
+Do not rewrite historical Git commits.
+
+Preserve existing V0.5.2 APKs.
+
+Before producing another milestone artifact: Verify highest existing published or installed version code for the intended application ID and signing identity.
+
+Select an intentional greater versionCode.
+
+If code 8 is confirmed to be the highest applicable version, code 9 is the next candidate.
+
+Suggested development version: 0.5.3-dev
+
+Suggested milestone version: 0.5.3
+
+Do not give distinct builds the same release identity when doing so prevents reliable identification.
+
+Use intentional version progression for installable updates.
+
+Preserve update compatibility where possible.
+
+A higher versionCode cannot overcome a signing certificate mismatch.
+
+Do not promise upgrade compatibility without verifying the existing and new signing certificate fingerprints.
+
+========================================================
+11. ARTIFACT PROVENANCE MANIFEST
+========================================================
+
+Generate a machine-readable artifact manifest for every distributed engineering APK.
+
+Example schema:
+
+    {
+      "applicationId": "actual-package-id",
+      "versionName": "actual-version",
+      "versionCode": 0,
+      "sourceCommit": "actual-full-git-commit",
+      "sourceDirty": false,
+      "buildVariant": "actual-variant",
+      "apkSha256": "actual-checksum",
+      "certificateSha256": "actual-certificate-digest",
+      "apkSizeBytes": 0,
+      "minimumSdk": 0,
+      "targetSdk": 0,
+      "unitTests": {
+        "executed": 0,
+        "failed": 0,
+        "skipped": 0
+      },
+      "lintStatus": "actual-status",
+      "deviceStatus": "UNVERIFIED"
+    }
+
+This example defines schema shape only.
+
+Never distribute placeholder values as evidence.
+
+Generate actual values from: Git. Gradle. APK metadata. apksigner. Test reports. Artifact inspection.
+
+Preserve exact workflow run identity.
+
+A clean-checkout build is preferable for milestone distribution.
+
+========================================================
+12. ADDITIONAL CROSS-PACKAGE DEFECT REVIEW
+========================================================
+
+Before implementation also investigate:
+
+A. Whether the existing passive watchdog regression protection survives new cancellation mechanisms.
+
+B. Whether range fallback resets appropriate generation metrics while preserving lifetime network costs.
+
+C. Whether storage callbacks can race with generation replacement.
+
+D. Whether a successful database transition can occur before worker shutdown.
+
+E. Whether publication cleanup can remove a valid recoverable stage.
+
+F. Whether effective worker observations can be attributed during protocol changes.
+
+G. Whether Room migration creates competing sources of task truth.
+
+H. Whether Compose rendering introduces unnecessary engine overhead.
+
+I. Whether signing identity changes accidentally destroy update compatibility.
+
+J. Whether the mandatory existing HTTP and scheduler tests remain meaningful after source relocation.
+
+Do not blindly accept any supplied reference code.
+
+Audit, correct and test before production integration.
+
+========================================================
+13. AUTHORIZED NEXT ACTION
+========================================================
+
+Your independent pre-implementation review was correct.
+
+Do not wait for further approval regarding these five identified concerns.
+
+Integrate these corrections into the engineering plan.
+
+Begin actual repository work now.
+
+Immediate priorities:
+
+1. Establish clean baseline and preserve existing state.
+
+2. Resolve build and artifact provenance.
+
+3. Add targeted deterministic regressions for existing confirmed correctness defects.
+
+4. Correct the highest-risk data-loss behavior.
+
+5. Establish reliable performance measurement.
+
+6. Execute controlled performance improvements.
+
+7. Proceed through isolated persistent and Android execution architecture migrations.
+
+Do not spend the remaining session producing another large planning document.
+
+Continue implementing, compiling, testing and committing meaningful verified engineering progress.
+
+Use independent engineering judgment throughout.
+
+========================================================
+END FLUX PACKAGE 20
+========================================================

@@ -147,6 +147,28 @@ object FluxGuard {
         }
     }
 
+    /**
+     * Round 13 (Task 32): the publication expectation must
+     * be the server total captured at probe/open time,
+     * never the engine's own byte accounting — expecting
+     * `result.bytes` would bless a truncated transfer as
+     * complete (the engine grading its own homework).
+     * Both publication branches verify the WHOLE stored
+     * file, so the server total is the right expectation
+     * in fresh and resumed transfers alike. Falls back to
+     * the engine figure only when no server total exists
+     * (unknown-length response).
+     */
+    fun publicationExpectedSize(
+        serverTotalBytes: Long,
+        engineBytes: Long
+    ): Long =
+        if (serverTotalBytes > 0L) {
+            serverTotalBytes
+        } else {
+            engineBytes
+        }
+
     fun verify(
         input: InputStream,
         filename: String,

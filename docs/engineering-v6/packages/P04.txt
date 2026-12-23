@@ -1,0 +1,714 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P04  title: FLUX ADAPTIVE V2 — RAPID BANDWIDTH DISCOVERY AND SATURATION CONTROL (T02+T03+T04)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 04 ================
+
+FLUX ADAPTIVE V2
+RAPID BANDWIDTH DISCOVERY AND SATURATION CONTROL
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T02 + T03 + T04
+
+========================================================
+01. PRIMARY ENGINEERING PROBLEM
+========================================================
+
+Previously observed FLUX behavior suggests that AUTO may not discover productive bandwidth early enough.
+
+Historical partial-transfer observations:
+
+AUTO:
+1024 MB in approximately 60 seconds.
+
+Manual 16 requested:
+2015 MB in approximately 62 seconds.
+
+Approximate decimal throughput:
+
+AUTO:
+17.07 MB/s.
+
+Manual 16:
+32.50 MB/s.
+
+These observations do not establish universal superiority of 16 workers.
+
+They establish a significant optimization hypothesis requiring investigation.
+
+Inspect the actual scheduler and engine integration.
+
+Previously observed constraints included:
+- Approximately three-second measurement windows.
+- Multiple stable windows before exploration.
+- Single-worker exploratory increases.
+- Six-second cooldown after successful trials.
+- Twelve-second cooldown after unsuccessful trials.
+- Additional transport-specific caps.
+- Scaling restrictions after substantial completion.
+- Trial measurements potentially beginning before added workers become productive.
+
+Investigate whether these constraints cause AUTO to complete transfers before discovering available capacity.
+
+Do not remove safety controls blindly.
+
+========================================================
+02. PROPOSED MULTIPHASE CONTROLLER
+========================================================
+
+Design AUTO as a bounded feedback controller with distinct operating phases:
+
+BOOT
+DISCOVER
+SETTLE
+CRUISE
+PRESSURE
+RECOVER
+FINISH
+
+BOOT:
+Select an initial configuration using:
+- Resource size.
+- Validated range support.
+- Host history.
+- Network category.
+- Transport capabilities.
+- Existing global resource utilization.
+- Storage readiness.
+- Available independent work.
+
+DISCOVER:
+Explore productive concurrency using bounded trials.
+
+Evaluate candidate exploration sequences:
+2 -> 4 -> 8 -> 16
+4 -> 8 -> 16
+4 -> 6 -> 8 -> 12 -> 16
+4 -> 8 -> 12 -> 16
+
+These are experimental alternatives, not hardcoded universal production requirements.
+
+SETTLE:
+Allow newly started workers to become productive.
+
+Do not evaluate a larger configuration solely from the instant target concurrency changes.
+
+CRUISE:
+Maintain the lowest reasonably efficient concurrency near demonstrated saturation.
+
+Avoid unnecessary variation.
+
+PRESSURE:
+Respond immediately to:
+- Explicit server backoff.
+- Storage pressure.
+- Persistent retry escalation.
+- Resource exhaustion.
+- Thermal restrictions.
+- Global concurrency contention.
+
+RECOVER:
+After pressure clears, restore concurrency cautiously using fresh evidence.
+
+Never restore an obsolete pre-backoff trial.
+
+FINISH:
+Stop expensive exploration near completion.
+
+Optimize remaining work using estimated completion time instead of arbitrary percentage alone.
+
+========================================================
+03. SEPARATE CONCURRENCY MEASUREMENTS
+========================================================
+
+Track separately:
+
+requestedWorkers
+configuredMaximum
+globalPermittedWorkers
+hostPermittedWorkers
+transportPermittedWorkers
+targetWorkers
+activeWorkers
+productiveWorkers
+inFlightRequests
+observedConnections
+negotiatedProtocol
+
+Definitions:
+
+Requested: User or policy request.
+Permitted: Actual currently allowed concurrency.
+Target: Scheduler's desired active capacity.
+Active: Currently owning transfer work.
+Productive: Recently contributing successfully written useful bytes.
+
+An active worker waiting for response headers is not yet a productive worker.
+
+An HTTP/2 stream is not necessarily an independent physical connection.
+
+A worker blocked by storage must not automatically be classified as a network failure.
+
+========================================================
+04. AGGREGATE USEFUL RATE
+========================================================
+
+For an eligible observation window:
+
+S = UniqueSuccessfullyWrittenBytes / EligibleSeconds
+
+Use monotonic timestamps.
+
+Count each useful interval once.
+
+Exclude:
+- Duplicate writes.
+- Discarded payload.
+- Stale generation writes.
+- Rejected response bytes.
+- Failed writes.
+- Probe bytes outside the measurement window.
+
+Adaptive eligible time may exclude intentional global backoff and explicit pause.
+
+End-to-end performance must still include all required elapsed time.
+
+Do not exclude normal connection delays, worker gaps or request turnaround merely to improve displayed speed.
+
+Measure them separately.
+
+========================================================
+05. NOISE-AWARE TRIAL EVALUATION
+========================================================
+
+Given:
+
+B = Baseline productive rate.
+T = Trial productive rate.
+
+RelativeGain = (T - B) / B
+
+Use robust observations.
+
+Measure short-window variability using a robust statistic such as median absolute deviation.
+
+MAD = median(abs(sample - median(samples)))
+
+RelativeNoise ≈ 1.4826 * MAD / median(samples)
+
+Use sufficient samples.
+
+This estimate is a variability indicator, not a guaranteed confidence interval.
+
+A trial during high variability may require additional observation or rejection.
+
+Avoid accepting ordinary noise as productive scaling.
+
+Avoid requiring the same unrealistic percentage gain for every possible concurrency increase.
+
+========================================================
+06. REFERENCE KOTLIN DECISION POLICY
+========================================================
+
+Proposed pure Kotlin reference logic.
+
+Adapt to existing source.
+
+This policy does not own worker threads or HTTP calls.
+
+The scheduler remains responsible for synchronized state transitions and actual worker activation.
+
+package com.flux.engine
+
+enum class FluxTrialDecision {
+    KEEP,
+    ROLLBACK,
+    OBSERVE,
+    BACKOFF
+}
+
+data class FluxTrialEvidence(
+    val baselineBytesPerSecond: Double,
+    val trialBytesPerSecond: Double,
+    val baselineWorkers: Int,
+    val trialWorkers: Int,
+    val productiveWorkers: Int,
+    val elapsedNs: Long,
+    val relativeNoise: Double,
+    val pressure: Boolean,
+    val serverBackoff: Boolean
+)
+
+data class FluxTrialConfig(
+    val minimumObservationNs: Long = 1_000_000_000L,
+    val maximumObservationNs: Long = 4_000_000_000L,
+    val minimumGain: Double = 0.04,
+    val noiseMultiplier: Double = 1.5,
+    val severeRegression: Double = 0.15
+) {
+    init {
+        require(minimumObservationNs > 0L)
+        require(maximumObservationNs >= minimumObservationNs)
+        require(minimumGain.isFinite())
+        require(minimumGain in 0.0..1.0)
+        require(noiseMultiplier.isFinite())
+        require(noiseMultiplier >= 0.0)
+        require(severeRegression.isFinite())
+        require(severeRegression in 0.0..1.0)
+    }
+}
+
+object FluxTrialPolicy {
+
+    fun evaluate(
+        evidence: FluxTrialEvidence,
+        config: FluxTrialConfig = FluxTrialConfig()
+    ): FluxTrialDecision {
+
+        val e = evidence
+
+        if (e.serverBackoff || e.pressure) {
+            return FluxTrialDecision.BACKOFF
+        }
+
+        if (
+            e.baselineWorkers !in 1..16 ||
+            e.trialWorkers !in 1..16 ||
+            e.trialWorkers <= e.baselineWorkers ||
+            e.productiveWorkers !in 0..e.trialWorkers ||
+            e.elapsedNs < 0L
+        ) {
+            return FluxTrialDecision.ROLLBACK
+        }
+
+        if (
+            !e.baselineBytesPerSecond.isFinite() ||
+            e.baselineBytesPerSecond <= 0.0 ||
+            !e.trialBytesPerSecond.isFinite() ||
+            e.trialBytesPerSecond < 0.0 ||
+            !e.relativeNoise.isFinite() ||
+            e.relativeNoise < 0.0
+        ) {
+            return FluxTrialDecision.ROLLBACK
+        }
+
+        if (e.elapsedNs < config.minimumObservationNs) {
+            return FluxTrialDecision.OBSERVE
+        }
+
+        val deadlineReached = e.elapsedNs >= config.maximumObservationNs
+
+        if (e.productiveWorkers <= e.baselineWorkers) {
+            return if (deadlineReached) {
+                FluxTrialDecision.ROLLBACK
+            } else {
+                FluxTrialDecision.OBSERVE
+            }
+        }
+
+        val gain = e.trialBytesPerSecond / e.baselineBytesPerSecond - 1.0
+
+        if (!gain.isFinite()) {
+            return FluxTrialDecision.ROLLBACK
+        }
+
+        if (gain <= -config.severeRegression) {
+            return FluxTrialDecision.ROLLBACK
+        }
+
+        val requiredGain = maxOf(
+            config.minimumGain,
+            config.noiseMultiplier * e.relativeNoise
+        )
+
+        if (e.productiveWorkers == e.trialWorkers && gain >= requiredGain) {
+            return FluxTrialDecision.KEEP
+        }
+
+        return if (deadlineReached) {
+            FluxTrialDecision.ROLLBACK
+        } else {
+            FluxTrialDecision.OBSERVE
+        }
+    }
+}
+
+Important:
+
+This is an initial experimental decision rule.
+
+Its thresholds must be compared against alternatives.
+
+Do not treat KEEP as evidence that a configuration should permanently be remembered.
+
+Do not allow OBSERVE to extend indefinitely.
+
+The scheduler must invoke a deadline evaluation even if no further payload arrives.
+
+========================================================
+07. RAPID EXPLORATION PLANNER
+========================================================
+
+package com.flux.engine
+
+object FluxDiscoveryPlanner {
+
+    private const val MIB = 1_048_576L
+
+    fun nextCandidate(
+        currentWorkers: Int,
+        allowedMaximum: Int,
+        remainingBytes: Long,
+        minimumWorkPerWorker: Long = MIB
+    ): Int {
+
+        require(currentWorkers in 1..16)
+        require(allowedMaximum in 1..16)
+        require(remainingBytes >= 0L)
+        require(minimumWorkPerWorker > 0L)
+
+        if (currentWorkers >= allowedMaximum) {
+            return allowedMaximum
+        }
+
+        val workLimitedMaximum = minOf(
+            remainingBytes / minimumWorkPerWorker,
+            allowedMaximum.toLong()
+        ).toInt()
+
+        if (workLimitedMaximum <= currentWorkers) {
+            return currentWorkers
+        }
+
+        val candidate = when {
+            currentWorkers < 2 -> 2
+            currentWorkers < 4 -> 4
+            currentWorkers < 8 -> 8
+            currentWorkers < 12 -> 12
+            else -> 16
+        }
+
+        return minOf(candidate, workLimitedMaximum, allowedMaximum)
+    }
+}
+
+This is one candidate ladder.
+
+Compare against conservative and more aggressive alternatives through deterministic simulation.
+
+Do not derive allowedMaximum from user configuration alone.
+
+Use global, per-host, transport and storage constraints.
+
+A reduced allowedMaximum must be enforced safely.
+
+Do not destroy active leases merely because the target is reduced.
+
+========================================================
+08. EXPECTED COMPLETION BENEFIT MODEL
+========================================================
+
+A larger configuration should not be explored merely because more workers are permitted.
+
+Use a model accounting for ongoing useful progress during worker startup.
+
+Definitions:
+
+R = Remaining bytes.
+A = Current useful bytes per second.
+B = Predicted improved useful bytes per second.
+L = Additional worker startup seconds.
+C = Other nonoverlapping exploration cost.
+
+If current workers continue at A during startup:
+
+BytesRemainingAfterStartup = max(0, R - A * L)
+
+T_current = R / A
+
+T_candidate =
+min(L, T_current)
++ BytesRemainingAfterStartup / B
++ C
+
+ExpectedSavings = T_current - T_candidate
+
+Explore only if expected savings justify uncertainty, risk and resource cost.
+
+Reference Kotlin:
+
+package com.flux.engine
+
+object FluxExplorationBenefit {
+
+    fun expectedSavingsSeconds(
+        remainingBytes: Long,
+        currentRate: Double,
+        predictedRate: Double,
+        startupSeconds: Double,
+        additionalCostSeconds: Double
+    ): Double {
+
+        require(remainingBytes >= 0L)
+        require(currentRate.isFinite() && currentRate > 0.0)
+        require(predictedRate.isFinite() && predictedRate > 0.0)
+        require(startupSeconds.isFinite() && startupSeconds >= 0.0)
+        require(additionalCostSeconds.isFinite() && additionalCostSeconds >= 0.0)
+
+        val remaining = remainingBytes.toDouble()
+
+        val withoutChange = remaining / currentRate
+
+        if (!withoutChange.isFinite()) {
+            return 0.0
+        }
+
+        if (startupSeconds >= withoutChange) {
+            return -additionalCostSeconds
+        }
+
+        val afterStartup = maxOf(0.0, remaining - currentRate * startupSeconds)
+
+        val withChange =
+            startupSeconds + afterStartup / predictedRate + additionalCostSeconds
+
+        if (!withChange.isFinite()) {
+            return 0.0
+        }
+
+        return withoutChange - withChange
+    }
+}
+
+Do not invent predictedRate.
+
+Use bounded estimates from prior observations, permitted experimental trials or conservative models.
+
+When prediction confidence is low, evaluate a bounded exploration budget rather than assuming unlimited benefit.
+
+========================================================
+09. REFERENCE REGRESSION TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FluxTrialPolicyTest {
+
+    private val base = FluxTrialEvidence(
+        baselineBytesPerSecond = 20_000_000.0,
+        trialBytesPerSecond = 35_000_000.0,
+        baselineWorkers = 4,
+        trialWorkers = 8,
+        productiveWorkers = 8,
+        elapsedNs = 2_000_000_000L,
+        relativeNoise = 0.02,
+        pressure = false,
+        serverBackoff = false
+    )
+
+    @Test
+    fun acceptsProductiveImprovement() {
+        assertEquals(FluxTrialDecision.KEEP, FluxTrialPolicy.evaluate(base))
+    }
+
+    @Test
+    fun doesNotEvaluateUnproductiveWorkersTooEarly() {
+        assertEquals(
+            FluxTrialDecision.OBSERVE,
+            FluxTrialPolicy.evaluate(base.copy(productiveWorkers = 4))
+        )
+    }
+
+    @Test
+    fun rejectsUnproductiveExpiredTrial() {
+        assertEquals(
+            FluxTrialDecision.ROLLBACK,
+            FluxTrialPolicy.evaluate(
+                base.copy(productiveWorkers = 4, elapsedNs = 5_000_000_000L)
+            )
+        )
+    }
+
+    @Test
+    fun rejectsSevereRegression() {
+        assertEquals(
+            FluxTrialDecision.ROLLBACK,
+            FluxTrialPolicy.evaluate(base.copy(trialBytesPerSecond = 10_000_000.0))
+        )
+    }
+
+    @Test
+    fun serverBackoffOverridesSuccessfulTrial() {
+        assertEquals(
+            FluxTrialDecision.BACKOFF,
+            FluxTrialPolicy.evaluate(base.copy(serverBackoff = true))
+        )
+    }
+
+    @Test
+    fun rejectsGainInsideHighNoiseAtDeadline() {
+        assertEquals(
+            FluxTrialDecision.ROLLBACK,
+            FluxTrialPolicy.evaluate(
+                base.copy(
+                    trialBytesPerSecond = 22_000_000.0,
+                    relativeNoise = 0.15,
+                    elapsedNs = 5_000_000_000L
+                )
+            )
+        )
+    }
+
+    @Test
+    fun invalidNumericDataCannotCreateSuccess() {
+        assertEquals(
+            FluxTrialDecision.ROLLBACK,
+            FluxTrialPolicy.evaluate(base.copy(trialBytesPerSecond = Double.NaN))
+        )
+    }
+
+    @Test
+    fun largeTransferCanJustifyExploration() {
+        val savings = FluxExplorationBenefit.expectedSavingsSeconds(
+            remainingBytes = 2_000_000_000L,
+            currentRate = 20_000_000.0,
+            predictedRate = 40_000_000.0,
+            startupSeconds = 0.5,
+            additionalCostSeconds = 0.1
+        )
+        assertTrue(savings > 49.0)
+    }
+
+    @Test
+    fun nearlyCompletedTransferAvoidsExploration() {
+        val savings = FluxExplorationBenefit.expectedSavingsSeconds(
+            remainingBytes = 100_000L,
+            currentRate = 20_000_000.0,
+            predictedRate = 40_000_000.0,
+            startupSeconds = 0.5,
+            additionalCostSeconds = 0.1
+        )
+        assertTrue(savings < 0.0)
+    }
+}
+
+Additional mandatory tests:
+- Manual modes remain manual.
+- No trial during Retry-After.
+- Repeated backoff invalidates every obsolete trial.
+- Global limits override local policy.
+- Server pressure during SETTLE.
+- Storage pressure during DISCOVER.
+- Worker disconnect during accepted trial.
+- Worker starvation.
+- No further payload after trial activation.
+- Changing network generation.
+- Permanent small-resource behavior.
+- Repeated trial rejection does not cause oscillation.
+- Existing deterministic scheduler tests.
+
+========================================================
+10. SCHEDULER INTEGRATION INVARIANTS
+========================================================
+
+Each adaptive trial requires:
+- Trial identifier.
+- Transfer generation.
+- Network generation.
+- Baseline configuration.
+- Candidate configuration.
+- Baseline observation.
+- Trial start.
+- Settling deadline.
+- Evaluation deadline.
+- Reason for conclusion.
+
+Invalidate a trial when:
+- Resource identity changes.
+- Global server backoff occurs.
+- Network identity changes.
+- Transfer generation changes.
+- Task pauses or cancels.
+- Relevant concurrency permits are withdrawn.
+- The controller enters FINISH.
+- Storage pressure invalidates the comparison.
+
+Never restore a saved target above current limits.
+
+Produce one authoritative concurrency decision.
+
+Do not allow the watchdog, learning system, transport and scheduler to independently increase worker counts.
+
+========================================================
+11. PERFORMANCE EXPERIMENTS
+========================================================
+
+Compare:
+Existing AUTO.
+Fixed 1.
+Fixed 2.
+Fixed 4.
+Fixed 8.
+Fixed 16.
+Discovery 2-4-8-16.
+Discovery 4-8-16.
+Discovery 4-8-12-16.
+Discovery 4-6-8-12-16.
+Confidence-guided discovery.
+
+Initial laboratory workloads:
+- 500 Mbps aggregate bottleneck.
+- 100 Mbps aggregate bottleneck.
+- Per-connection limitations.
+- Per-host saturation.
+- Sudden bandwidth reduction.
+- Variable latency.
+- Expensive connection startup.
+- Retry bursts.
+- HTTP 429.
+- HTTP 503.
+- Shared HTTP/2 capacity.
+- Storage-limited workload.
+- Rapidly completed small file.
+- 10 GB simulated transfer.
+
+Measure:
+Verified elapsed completion.
+First useful write.
+Time to productive workers.
+Time to near-saturation.
+Average useful rate.
+Worker-seconds.
+Retry cost.
+Duplicate payload.
+Tail cost.
+Storage pressure.
+
+Do not assume simulated performance represents real Android network performance.
+
+========================================================
+12. ACCEPTANCE AND ROLLBACK
+========================================================
+
+Require:
+No integrity regression.
+No retry storm.
+No obsolete-trial restoration.
+No increased invalid response acceptance.
+No unbounded exploration.
+No violation of server limits.
+No manual-mode behavior regression.
+
+Measure performance against the previous implementation and relevant fixed-worker baselines.
+
+The objective is to approach the best productive fixed configuration automatically across varied conditions without unacceptable regression elsewhere.
+
+Do not fabricate a universal optimal ladder.
+
+================= END FLUX PACKAGE 04 =================

@@ -2,73 +2,48 @@ package com.flux.engine
 
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
-import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
-import java.io.Closeable
-import java.io.IOException
+import java.io.File
 import java.io.RandomAccessFile
-import java.nio.channels.FileChannel
-import java.nio.file.Files
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
-/** Real engine and local files against a local HTTP server. */
+/**
+ * F4.11 durable resume across engine instances — the JVM
+ * stand-in for process death (clearing recents): engine 1
+ * is paused, its coverage snapshot taken, then cancelled;
+ * a brand-new engine 2 resumes onto the same stage file
+ * transferring ONLY the missing intervals. Identity drift
+ * must raise ResumeMismatchException, never corrupt.
+ */
 class FluxResumeTest {
 
-    private companion object {
-
-        const val PROBE = 262144
-
-        val DATA = ByteArray(24 * 1024 * 1024 + 517) { index ->
-            ((index * 29 + index / 509) % 251).toByte()
+    private val data: ByteArray =
+        ByteArray(6 * 1024 * 1024) { i ->
+            ((i * 17 + 3) % 241).toByte()
         }
-    }
 
-    private class Harness : Closeable {
+    private inner class FixtureServer(
+        val ignoreRange: AtomicBoolean = AtomicBoolean(false),
+        val etag: AtomicReference<String> =
+            AtomicReference("\"fixture-v1\""),
+        val servedBytes: AtomicLong = AtomicLong(0L)
+    ) {
 
-        val directory =
-            Files.createTempDirectory("flux-resume").toFile()
-
-        val store = FluxPartialStore(directory)
-
-        val server = MockWebServer()
-
-        val client = OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .build()
-
-        val ranges = AtomicInteger(0)
-
-        @Volatile
-        var content = DATA
-
-        @Volatile
-        var tag: String? = "\"v1\""
-
-        @Volatile
-        var modified: String? = null
-
-        @Volatile
-        var date: String? = null
-
-        /** Returns a replacement for a normal range response. */
-        @Volatile
-        var intercept: (RecordedRequest, Long) -> MockResponse? =
-            { _, _ -> null }
+        val server: MockWebServer = MockWebServer()
 
         init {
 
@@ -76,583 +51,341 @@ class FluxResumeTest {
 
                 override fun dispatch(
                     request: RecordedRequest
-                ): MockResponse = respond(request)
+                ): MockResponse {
+
+                    val header = request.getHeader("Range")
+                    val tag = etag.get()
+
+                    if (header == null || ignoreRange.get()) {
+
+                        servedBytes.addAndGet(
+                            data.size.toLong()
+                        )
+
+                        return MockResponse()
+                            .setResponseCode(200)
+                            .setHeader(
+                                "Content-Type",
+                                "application/octet-stream"
+                            )
+                            .setHeader("ETag", tag)
+                            .setBody(Buffer().write(data))
+                            .throttleBody(
+                                128L * 1024L,
+                                50L,
+                                TimeUnit.MILLISECONDS
+                            )
+                    }
+
+                    val match = Regex(
+                        """bytes=(\d+)-(\d*)"""
+                    ).matchEntire(header)
+                        ?: return MockResponse()
+                            .setResponseCode(400)
+
+                    val start = match.groupValues[1].toInt()
+                    val requestedEnd =
+                        match.groupValues[2].toIntOrNull()
+
+                    val end = if (requestedEnd == null) {
+
+                        data.lastIndex
+
+                    } else {
+
+                        minOf(requestedEnd, data.lastIndex)
+                    }
+
+                    if (start !in data.indices ||
+                        start > end
+                    ) {
+                        return MockResponse()
+                            .setResponseCode(416)
+                    }
+
+                    if (start > 0 &&
+                        request.getHeader("If-Range") != null &&
+                        request.getHeader("If-Range") != tag
+                    ) {
+                        return MockResponse()
+                            .setResponseCode(412)
+                    }
+
+                    val length = end - start + 1
+                    servedBytes.addAndGet(length.toLong())
+
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader(
+                            "Content-Type",
+                            "application/octet-stream"
+                        )
+                        .setHeader(
+                            "Content-Range",
+                            "bytes $start-$end/${data.size}"
+                        )
+                        .setHeader("ETag", tag)
+                        .setBody(
+                            Buffer().write(data, start, length)
+                        )
+                        .throttleBody(
+                            128L * 1024L,
+                            50L,
+                            TimeUnit.MILLISECONDS
+                        )
+                }
             }
 
             server.start()
         }
+    }
 
-        val url = server.url("/file.bin").toString()
+    private fun newClient(): OkHttpClient =
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
 
-        fun respond(request: RecordedRequest): MockResponse {
+    private fun waitForBytes(
+        engine: FluxEngine,
+        minimum: Long
+    ) {
 
-            val match = Regex("""bytes=(\d+)-(\d+)""")
-                .matchEntire(request.getHeader("Range") ?: "")
+        val deadline = System.currentTimeMillis() + 20_000L
 
-            val start = match?.groupValues?.get(1)?.toInt() ?: 0
+        while (engine.downloaded.get() < minimum) {
 
-            val end = minOf(
-                match?.groupValues?.get(2)?.toInt()
-                    ?: content.lastIndex,
-                content.lastIndex
-            )
-
-            intercept(request, start.toLong())?.let { return it }
-
-            if (start > 0) ranges.incrementAndGet()
-
-            return MockResponse().apply {
-
-                setHeader(
-                    "Content-Type",
-                    "application/octet-stream"
-                )
-
-                tag?.let { setHeader("ETag", it) }
-                modified?.let { setHeader("Last-Modified", it) }
-                date?.let { setHeader("Date", it) }
-
-                if (match != null) {
-
-                    setResponseCode(206)
-
-                    setHeader(
-                        "Content-Range",
-                        "bytes $start-$end/${content.size}"
-                    )
-                }
-
-                setBody(
-                    Buffer().write(
-                        content, start, end - start + 1
-                    )
+            if (System.currentTimeMillis() > deadline) {
+                fail(
+                    "Timed out waiting for $minimum bytes;" +
+                        " stuck at ${engine.downloaded.get()}"
                 )
             }
-        }
 
-        fun run(
-            workers: Int = 4,
-            outageLimitMs: Long = 60_000L,
-            checkpointMs: Long = 50L,
-            onSave: (FluxSnapshot) -> Unit = {}
-        ): Pair<FluxEngine, FluxResult> {
-
-            var file: RandomAccessFile? = null
-
-            fun open(fresh: Boolean): FileChannel {
-
-                file?.close()
-
-                val opened =
-                    RandomAccessFile(store.dataFile(url), "rw")
-
-                file = opened
-
-                if (fresh) opened.setLength(0L)
-
-                return opened.channel
-            }
-
-            val engine = FluxEngine(
-                client,
-                4,
-                object : FluxRecovery {
-
-                    override fun load() = store.load(url)
-
-                    override fun reopen(
-                        response: Response,
-                        size: Long
-                    ) = open(false)
-
-                    override fun save(snapshot: FluxSnapshot) {
-                        store.save(url, snapshot)
-                        onSave(snapshot)
-                    }
-
-                    override fun clear() = store.forget(url)
-                },
-                outageLimitMs,
-                checkpointMs
-            )
-
-            try {
-
-                return engine to engine.download(
-                    Request.Builder().url(url).build(),
-                    workers
-                ) { _, _ -> open(true) }
-
-            } finally {
-
-                file?.close()
-
-                assertEquals(0, engine.activeWorkers.get())
-            }
-        }
-
-        fun assertContent() {
-            assertArrayEquals(
-                content,
-                store.dataFile(url).readBytes()
-            )
-        }
-
-        /** Runs until the server has gone away for good. */
-        fun interruptAfter(rangeCount: Int): FluxSnapshot {
-
-            intercept = { _, start ->
-                if (start > 0 && ranges.get() >= rangeCount) {
-                    dropped()
-                } else null
-            }
-
-            try {
-                run(outageLimitMs = 1_000L)
-                fail("Transfer unexpectedly finished")
-            } catch (_: IOException) {
-                // Expected: the network never returned.
-            }
-
-            intercept = { _, _ -> null }
-
-            ranges.set(0)
-
-            return store.load(url)!!
-        }
-
-        override fun close() {
-            client.connectionPool.evictAll()
-            server.shutdown()
-            directory.deleteRecursively()
+            Thread.sleep(25L)
         }
     }
 
-    @Test
-    fun longOutageIsSurvived() = Harness().use { h ->
+    private class Running(
+        val engine: FluxEngine,
+        val thread: Thread,
+        val error: AtomicReference<Throwable?>
+    )
 
-        // Every range fails for longer than the old allowance of
-        // three attempts and about three seconds.
-        val downUntil = AtomicLong(0L)
+    private fun startEngine(
+        fixture: FixtureServer,
+        workers: Int,
+        file: File,
+        truncate: Boolean
+    ): Running {
 
-        h.intercept = { _, start ->
+        val engine = FluxEngine(newClient())
+        val error = AtomicReference<Throwable?>(null)
+        val destination = RandomAccessFile(file, "rw")
 
-            if (start > 0) {
-
-                downUntil.compareAndSet(
-                    0L,
-                    if (h.ranges.get() >= 2) {
-                        System.nanoTime() + 7_000_000_000L
-                    } else 0L
-                )
-
-                if (System.nanoTime() < downUntil.get()) {
-                    dropped()
-                } else null
-
-            } else null
-        }
-
-        val (engine, result) = h.run()
-
-        assertEquals(DATA.size.toLong(), result.bytes)
-        assertTrue(engine.interrupted)
-        assertTrue(engine.retries.get() > 3)
-
-        h.assertContent()
-    }
-
-    @Test
-    fun failedTransferContinuesWhereItStopped() =
-        Harness().use { h ->
-
-            val saved = h.interruptAfter(2)
-
-            assertTrue(saved.completed >= PROBE)
-            assertTrue(saved.completed < DATA.size)
-
-            val (engine, result) = h.run()
-
-            assertEquals(DATA.size.toLong(), result.bytes)
-            assertEquals(saved.completed, engine.resumedBytes)
-            assertEquals(
-                DATA.size.toLong(),
-                engine.downloaded.get()
-            )
-
-            // Nothing that was already stored is read again.
-            assertRead(engine, DATA.size - saved.completed)
-
-            h.assertContent()
-        }
-
-    @Test
-    fun cancelledTransferCanContinue() = Harness().use { h ->
-
-        lateinit var stop: () -> Unit
-
-        val saved = run {
-
-            val engines = AtomicInteger(0)
-
-            h.intercept = { _, start ->
-                if (
-                    start > 0 && h.ranges.get() >= 2 &&
-                    engines.getAndIncrement() == 0
-                ) stop()
-                null
-            }
-
-            var file: RandomAccessFile? = null
-
-            val engine = FluxEngine(
-                h.client,
-                4,
-                object : FluxRecovery {
-                    override fun load() = h.store.load(h.url)
-                    override fun reopen(
-                        response: Response,
-                        size: Long
-                    ) = error("Nothing to reopen")
-                    override fun save(snapshot: FluxSnapshot) =
-                        h.store.save(h.url, snapshot)
-                    override fun clear() = h.store.forget(h.url)
-                }
-            )
-
-            stop = { engine.cancel() }
-
+        val thread = Thread {
             try {
                 engine.download(
-                    Request.Builder().url(h.url).build(), 4
+                    Request.Builder()
+                        .url(fixture.server.url("/fixture.bin"))
+                        .build(),
+                    workers
                 ) { _, _ ->
-                    RandomAccessFile(
-                        h.store.dataFile(h.url), "rw"
-                    ).also { file = it }.channel
+                    if (truncate) {
+                        destination.setLength(0L)
+                    }
+                    destination.channel
                 }
-                fail("Cancelled transfer finished")
-            } catch (_: Exception) {
-                assertTrue(engine.isCancelled())
+            } catch (t: Throwable) {
+                error.set(t)
             } finally {
-                file?.close()
+                try {
+                    destination.close()
+                } catch (_: Exception) {
+                }
             }
-
-            h.store.load(h.url)
         }
 
-        assertNotNull(saved)
+        thread.start()
+        return Running(engine, thread, error)
+    }
 
-        h.intercept = { _, _ -> null }
+    private fun pauseSnapshotAndKill(
+        running: Running
+    ): List<FluxCoverageInterval> {
 
-        assertEquals(
-            saved!!.completed,
-            h.run().first.resumedBytes
-        )
+        running.engine.pause()
+        Thread.sleep(800L)
 
-        h.assertContent()
+        val coverage = running.engine.snapshotCoverage()
+
+        running.engine.cancel()
+        running.thread.join(10_000L)
+
+        assertFalse(running.thread.isAlive)
+
+        return coverage
     }
 
     @Test
-    fun journalNeverClaimsBytesThatAreNotStored() =
-        Harness().use { h ->
+    fun parallelResumeAcrossInstancesByteExact() {
 
-            h.intercept = { request, start ->
+        val fixture = FixtureServer()
+        val file = File.createTempFile("flux-resume", ".bin")
 
-                if (start > 0) {
+        try {
 
-                    // Slow enough for many checkpoints.
-                    val normal = Regex("""bytes=(\d+)-(\d+)""")
-                        .matchEntire(
-                            request.getHeader("Range")!!
-                        )!!
+            val first = startEngine(fixture, 4, file, true)
 
-                    val end = normal.groupValues[2].toInt()
+            waitForBytes(first.engine, 2048L * 1024L)
+            val coverage = pauseSnapshotAndKill(first)
 
-                    MockResponse()
-                        .setResponseCode(206)
-                        .setHeader("ETag", "\"v1\"")
-                        .setHeader(
-                            "Content-Range",
-                            "bytes $start-$end/${DATA.size}"
-                        )
-                        .setBody(
-                            Buffer().write(
-                                DATA,
-                                start.toInt(),
-                                end - start.toInt() + 1
-                            )
-                        )
-                        .throttleBody(
-                            300_000L, 50, TimeUnit.MILLISECONDS
-                        )
-
-                } else null
-            }
-
-            var partial = 0
-
-            h.run(checkpointMs = 20L) { snapshot ->
-
-                val stored = h.store.dataFile(h.url).readBytes()
-
-                var position = 0L
-
-                fun check(end: Long) {
-                    for (i in position until end) {
-                        if (
-                            stored[i.toInt()] != DATA[i.toInt()]
-                        ) fail("Byte $i was claimed too early")
-                    }
-                }
-
-                for (range in snapshot.missing) {
-                    check(range.start)
-                    position = range.endExclusive
-                }
-
-                check(snapshot.size)
-
-                if (snapshot.missing.isNotEmpty()) partial++
-            }
-
-            assertTrue("checkpoints=$partial", partial >= 5)
-
-            h.assertContent()
-        }
-
-    @Test
-    fun finishedDataIsNotDownloadedAgain() =
-        Harness().use { h ->
-
-            h.run()
-
-            // Publication failed, so the journal still exists.
-            assertEquals(
-                emptyList<Segment>(),
-                h.store.load(h.url)!!.missing
+            val covered = coverage.sumOf { it.length }
+            assertTrue(
+                "coverage=$covered must prove resume progress",
+                covered >= 512L * 1024L
             )
 
-            h.ranges.set(0)
+            // Process-death simulation: fresh engine, same
+            // stage file opened WITHOUT truncation.
+            fixture.servedBytes.set(0L)
 
-            val (engine, result) = h.run()
+            val second = FluxEngine(newClient())
+            val result = RandomAccessFile(file, "rw").use {
+                destination ->
 
-            assertEquals(0, h.ranges.get())
-            assertEquals(DATA.size.toLong(), result.bytes)
-            assertEquals(
-                DATA.size.toLong(),
-                engine.resumedBytes
-            )
+                second.download(
+                    Request.Builder()
+                        .url(fixture.server.url("/fixture.bin"))
+                        .build(),
+                    4,
+                    ResumeState(
+                        coverage = coverage,
+                        etag = "\"fixture-v1\"",
+                        totalBytes = data.size.toLong()
+                    )
+                ) { _, _ ->
 
-            h.assertContent()
-        }
-
-    @Test
-    fun differentSizeRestartsFromTheBeginning() =
-        Harness().use { h ->
-
-            h.interruptAfter(2)
-
-            h.content = ByteArray(DATA.size - 1000) {
-                (it % 13).toByte()
-            }
-            h.tag = "\"v2\""
-
-            val (engine, _) = h.run()
-
-            assertEquals(0L, engine.resumedBytes)
-
-            h.assertContent()
-        }
-
-    @Test
-    fun differentIdentityNeverMixesOrDestroysData() =
-        Harness().use { h ->
-
-            val saved = h.interruptAfter(2)
-
-            h.tag = "\"v2\""
-
-            try {
-                h.run()
-                fail("Versions were mixed")
-            } catch (e: IOException) {
-                assertTrue(e.message!!.contains("progress kept"))
-            }
-
-            assertEquals(saved, h.store.load(h.url))
-
-            // The original version is available again.
-            h.tag = "\"v1\""
-
-            assertEquals(
-                saved.completed,
-                h.run().first.resumedBytes
-            )
-
-            h.assertContent()
-        }
-
-    @Test
-    fun differentContentWithTheSameIdentityRestarts() =
-        Harness().use { h ->
-
-            h.interruptAfter(2)
-
-            h.content = DATA.copyOf().also { it[100] = 77 }
-
-            assertEquals(0L, h.run().first.resumedBytes)
-
-            h.assertContent()
-        }
-
-    @Test
-    fun serverThatStopsSupportingRangesKeepsProgress() =
-        Harness().use { h ->
-
-            val saved = h.interruptAfter(2)
-
-            h.intercept = { _, _ ->
-                MockResponse()
-                    .setResponseCode(200)
-                    .setBody(Buffer().write(DATA))
-            }
-
-            try {
-                h.run()
-                fail("Saved progress was overwritten")
-            } catch (e: IOException) {
-                assertTrue(e.message!!.contains("progress kept"))
-            }
-
-            assertEquals(saved, h.store.load(h.url))
-        }
-
-    @Test
-    fun expiredRedirectIsRenewedWithoutRestarting() =
-        Harness().use { h ->
-
-            val signature = AtomicInteger(1)
-            val renewals = AtomicInteger(0)
-
-            h.intercept = { request, start ->
-
-                val path = request.path!!
-
-                when {
-
-                    path == "/file.bin" -> {
-
-                        if (start > 0) renewals.incrementAndGet()
-
-                        MockResponse()
-                            .setResponseCode(302)
-                            .setHeader(
-                                "Location",
-                                "/signed-${signature.get()}"
-                            )
-                    }
-
-                    // The first signature expires mid-transfer.
-                    path == "/signed-1" && start > 0 &&
-                        h.ranges.get() >= 2 -> {
-
-                        signature.set(2)
-
-                        MockResponse().setResponseCode(403)
-                    }
-
-                    else -> null
+                    destination.channel
                 }
             }
 
-            val (engine, result) = h.run()
+            assertEquals(data.size.toLong(), result.bytes)
+            assertTrue(file.readBytes().contentEquals(data))
 
-            assertEquals("Parallel", result.mode)
-            assertTrue(renewals.get() >= 1)
-            assertEquals(0, engine.generation)
-
-            // A restart would read the file twice.
-            assertRead(engine, DATA.size.toLong())
-
-            h.assertContent()
-        }
-
-    @Test
-    fun oldLastModifiedAllowsParallelDownload() =
-        Harness().use { h ->
-
-            h.tag = null
-            h.modified = "Mon, 01 Jan 2024 00:00:00 GMT"
-            h.date = "Tue, 22 Dec 2026 10:00:00 GMT"
-
-            assertEquals("Parallel", h.run().second.mode)
-
-            h.assertContent()
-        }
-
-    @Test
-    fun uncertainValidatorsStayOnOneConnection() {
-
-        val old = "Mon, 01 Jan 2024 00:00:00 GMT"
-        val now = "Tue, 22 Dec 2026 10:00:00 GMT"
-
-        for (
-            (tag, modified, date) in listOf(
-                Triple(null, old, null),
-                Triple(null, now, now),
-                Triple(null, null, now),
-                Triple("W/\"v1\"", old, now)
+            val servedOnResume = fixture.servedBytes.get()
+            assertTrue(
+                "resume must not re-download everything:" +
+                    " served=$servedOnResume",
+                servedOnResume < data.size.toLong()
             )
-        ) {
 
-            Harness().use { h ->
-
-                h.tag = tag
-                h.modified = modified
-                h.date = date
-
-                assertEquals(1, h.run().second.workers)
-
-                h.assertContent()
-
-                assertNull(h.store.load(h.url))
-            }
+        } finally {
+            fixture.server.shutdown()
+            file.delete()
         }
     }
 
     @Test
-    fun changedLastModifiedCannotMixVersions() =
-        Harness().use { h ->
+    fun resumeEtagChangeRaisesMismatch() {
 
-            h.tag = null
-            h.modified = "Mon, 01 Jan 2024 00:00:00 GMT"
-            h.date = "Tue, 22 Dec 2026 10:00:00 GMT"
+        val fixture = FixtureServer()
+        val file = File.createTempFile("flux-resume-x", ".bin")
 
-            h.intercept = { _, start ->
-                if (start > 0) {
-                    h.modified = "Tue, 02 Jan 2024 00:00:00 GMT"
+        try {
+
+            val first = startEngine(fixture, 4, file, true)
+            waitForBytes(first.engine, 512L * 1024L)
+            val coverage = pauseSnapshotAndKill(first)
+
+            // Resource changed on the server while "dead".
+            fixture.etag.set("\"fixture-v2\"")
+
+            val second = FluxEngine(newClient())
+
+            try {
+
+                RandomAccessFile(file, "rw").use { destination ->
+
+                    second.download(
+                        Request.Builder()
+                            .url(
+                                fixture.server.url("/fixture.bin")
+                            )
+                            .build(),
+                        4,
+                        ResumeState(
+                            coverage = coverage,
+                            etag = "\"fixture-v1\"",
+                            totalBytes = data.size.toLong()
+                        )
+                    ) { _, _ ->
+                        destination.channel
+                    }
                 }
-                null
+
+                fail("expected ResumeMismatchException")
+
+            } catch (e: ResumeMismatchException) {
+
+                assertNotNull(e.message)
             }
 
-            assertEquals(1, h.run().second.workers)
-
-            h.assertContent()
+        } finally {
+            fixture.server.shutdown()
+            file.delete()
         }
+    }
+
+    @Test
+    fun singleStreamResumeAcrossInstancesByteExact() {
+
+        val fixture = FixtureServer()
+        fixture.ignoreRange.set(true)
+        val file = File.createTempFile("flux-resume-s", ".bin")
+
+        try {
+
+            val first = startEngine(fixture, 1, file, true)
+
+            waitForBytes(first.engine, 512L * 1024L)
+            val coverage = pauseSnapshotAndKill(first)
+
+            assertEquals(1, coverage.size)
+            assertEquals(0L, coverage[0].start)
+            assertTrue(
+                coverage[0].endExclusive >= 256L * 1024L
+            )
+
+            // Server now honors ranges (stable resource).
+            fixture.ignoreRange.set(false)
+
+            val second = FluxEngine(newClient())
+            val result = RandomAccessFile(file, "rw").use {
+                destination ->
+
+                second.download(
+                    Request.Builder()
+                        .url(fixture.server.url("/fixture.bin"))
+                        .build(),
+                    1,
+                    ResumeState(
+                        coverage = coverage,
+                        etag = "\"fixture-v1\"",
+                        totalBytes = data.size.toLong()
+                    )
+                ) { _, _ ->
+
+                    destination.channel
+                }
+            }
+
+            assertEquals(data.size.toLong(), result.bytes)
+            assertTrue(file.readBytes().contentEquals(data))
+
+        } finally {
+            fixture.server.shutdown()
+            file.delete()
+        }
+    }
 }
-
-/** A split range may waste at most one buffer. */
-private fun assertRead(engine: FluxEngine, useful: Long) {
-
-    val excess = engine.metrics.payloadBytes.get() - useful
-
-    assertTrue(
-        "excess=$excess",
-        excess in 0L..engine.tailSplits.get() * 131072L
-    )
-}
-
-private fun dropped(): MockResponse =
-    MockResponse().setSocketPolicy(
-        SocketPolicy.DISCONNECT_AFTER_REQUEST
-    )

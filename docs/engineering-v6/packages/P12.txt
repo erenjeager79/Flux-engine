@@ -1,0 +1,612 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P12  title: FLUX CONTROLLER — AUTHORITATIVE LIFECYCLE AND CONCURRENCY ARCHITECTURE (T12)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 12 ================
+
+FLUX CONTROLLER
+AUTHORITATIVE LIFECYCLE AND CONCURRENCY ARCHITECTURE
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T12
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Establish one authoritative controller responsible for every download task throughout its complete lifecycle.
+
+Separate task execution from:
+- Activities.
+- Compose screens.
+- Android configuration changes.
+- Notification presentation.
+- Individual HTTP workers.
+- Transport implementation.
+- Database observers.
+
+A UI disappearing must not automatically destroy a valid active download.
+
+An HTTP worker must not independently declare a task completed.
+
+A database observer must not independently start a duplicate transfer.
+
+========================================================
+02. SINGLE AUTHORITATIVE CONTROL PLANE
+========================================================
+
+Architecture:
+
+User action / Notification / Recovery event
+                    |
+              Task command
+                    |
+               Controller
+                    |
+          Validated state transition
+                    |
+          Transactional ownership
+                    |
+             Execution session
+                    |
+    Scheduler / Transport / Storage / Recovery
+                    |
+             Internal task events
+                    |
+               Controller
+                    |
+          Persistent observable state
+                    |
+         Notifications and Compose UI
+
+Separate:
+Control plane: Commands, lifecycle, generation, ordering and policy.
+Data plane: Network transfer, buffering, writes and verification.
+
+Do not send every received buffer through a centralized controller command queue.
+
+Avoid placing a global lock around network or disk I/O.
+
+========================================================
+03. PUBLIC ENGINE CONTRACT
+========================================================
+
+Proposed Kotlin contract:
+
+package com.flux.engine
+
+import kotlinx.coroutines.flow.Flow
+
+@JvmInline
+value class FluxTaskId(val value: String) {
+    init {
+        require(value.isNotBlank())
+    }
+}
+
+enum class FluxTaskState {
+    CREATED,
+    QUEUED,
+    RESOLVING,
+    DOWNLOADING,
+    PAUSING,
+    PAUSED,
+    WAITING_FOR_NETWORK,
+    WAITING_FOR_STORAGE,
+    WAITING_FOR_PERMISSION,
+    RETRY_WAIT,
+    VERIFYING,
+    PUBLISHING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+data class FluxTaskSnapshot(
+    val id: FluxTaskId,
+    val generation: Long,
+    val state: FluxTaskState,
+    val writtenBytes: Long,
+    val durableBytes: Long,
+    val totalBytes: Long?,
+    val activeWorkers: Int,
+    val usefulBytesPerSecond: Double,
+    val displayName: String?
+)
+
+data class FluxEnqueueRequest(
+    val url: String,
+    val requestedWorkers: Int,
+    val destinationId: String?
+) {
+    init {
+        require(url.isNotBlank())
+        require(requestedWorkers in setOf(0, 1, 2, 4, 8, 16))
+    }
+
+    override fun toString(): String = "FluxEnqueueRequest(redacted)"
+}
+
+interface FluxDownloadController {
+
+    suspend fun enqueue(request: FluxEnqueueRequest): FluxTaskId
+
+    suspend fun pause(id: FluxTaskId)
+    suspend fun resume(id: FluxTaskId)
+    suspend fun cancel(id: FluxTaskId)
+    suspend fun retry(id: FluxTaskId)
+    suspend fun restart(id: FluxTaskId)
+
+    suspend fun pauseAll()
+    suspend fun resumeAll()
+
+    fun observe(id: FluxTaskId): Flow<FluxTaskSnapshot?>
+    fun observeAll(): Flow<List<FluxTaskSnapshot>>
+}
+
+Extend the request model safely for approved headers, destination capabilities and appropriate retry policy.
+
+Do not introduce a second competing controller beside the existing FluxController.
+
+Migrate existing working behavior incrementally.
+
+========================================================
+04. EXPLICIT TRANSITION POLICY
+========================================================
+
+Reference pure Kotlin transition validator:
+
+package com.flux.engine
+
+object FluxStateMachine {
+
+    private val waiting = setOf(
+        FluxTaskState.WAITING_FOR_NETWORK,
+        FluxTaskState.WAITING_FOR_STORAGE,
+        FluxTaskState.WAITING_FOR_PERMISSION
+    )
+
+    fun permits(from: FluxTaskState, to: FluxTaskState): Boolean {
+
+        if (from == to) return false
+
+        return when (from) {
+
+            FluxTaskState.CREATED ->
+                to == FluxTaskState.QUEUED ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED
+
+            FluxTaskState.QUEUED ->
+                to == FluxTaskState.RESOLVING ||
+                to == FluxTaskState.PAUSED ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.RESOLVING ->
+                to == FluxTaskState.DOWNLOADING ||
+                to == FluxTaskState.VERIFYING ||
+                to == FluxTaskState.PAUSING ||
+                to == FluxTaskState.RETRY_WAIT ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.DOWNLOADING ->
+                to == FluxTaskState.PAUSING ||
+                to == FluxTaskState.RETRY_WAIT ||
+                to == FluxTaskState.VERIFYING ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.PAUSING ->
+                to == FluxTaskState.PAUSED ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.PAUSED ->
+                to == FluxTaskState.QUEUED ||
+                to == FluxTaskState.CANCELLED
+
+            FluxTaskState.WAITING_FOR_NETWORK,
+            FluxTaskState.WAITING_FOR_STORAGE,
+            FluxTaskState.WAITING_FOR_PERMISSION ->
+                to == FluxTaskState.QUEUED ||
+                to == FluxTaskState.PAUSED ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.RETRY_WAIT ->
+                to == FluxTaskState.QUEUED ||
+                to == FluxTaskState.PAUSED ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.VERIFYING ->
+                to == FluxTaskState.PUBLISHING ||
+                to == FluxTaskState.PAUSING ||
+                to == FluxTaskState.CANCELLED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.PUBLISHING ->
+                to == FluxTaskState.COMPLETED ||
+                to == FluxTaskState.FAILED ||
+                to in waiting
+
+            FluxTaskState.FAILED ->
+                to == FluxTaskState.QUEUED ||
+                to == FluxTaskState.CANCELLED
+
+            FluxTaskState.COMPLETED,
+            FluxTaskState.CANCELLED ->
+                false
+        }
+    }
+}
+
+This is an initial transition policy.
+
+The controller must distinguish:
+- Ordinary state transitions.
+- Idempotent duplicate commands.
+- Explicit restart creating a new execution generation.
+- Crash recovery reconciliation.
+- Publication-specific recovery.
+
+A valid transition is necessary but not sufficient authorization to execute a side effect.
+
+A terminal restart must use a separate explicit operation rather than silently allowing terminal state mutation.
+
+A publication retry may require a preserved phase field so that QUEUED does not force network redownload.
+
+========================================================
+05. GENERATION-BASED EXECUTION
+========================================================
+
+Every running execution has a token.
+
+package com.flux.engine
+
+data class FluxExecutionToken(
+    val taskId: FluxTaskId,
+    val generation: Long
+) {
+    init {
+        require(generation > 0L)
+    }
+}
+
+Every asynchronous callback involving mutable task state must identify the execution token.
+
+This includes:
+HTTP responses.
+Retry timers.
+Worker completions.
+Delayed scheduler actions.
+Storage callbacks.
+Verification results.
+Publication results.
+Notification actions where appropriate.
+
+Before accepting a result:
+Verify task identity.
+Verify generation.
+Verify relevant lease identity.
+Verify current state.
+Verify operation authorization.
+
+Generation validation alone does not prevent a racing writer that has already entered a blocking write.
+
+Coordinate execution invalidation with writer shutdown.
+
+========================================================
+06. REFERENCE EXECUTION REGISTRY
+========================================================
+
+Use an in-memory execution registry in addition to persistent transactional ownership.
+
+Reference pure Kotlin:
+
+package com.flux.engine
+
+import java.util.concurrent.ConcurrentHashMap
+
+class FluxExecutionRegistry {
+
+    private val active = ConcurrentHashMap<FluxTaskId, FluxExecutionToken>()
+
+    fun register(token: FluxExecutionToken): Boolean {
+        return active.putIfAbsent(token.taskId, token) == null
+    }
+
+    fun owns(token: FluxExecutionToken): Boolean {
+        return active[token.taskId] == token
+    }
+
+    fun release(token: FluxExecutionToken): Boolean {
+        return active.remove(token.taskId, token)
+    }
+
+    fun activeCount(): Int = active.size
+}
+
+This registry is not a complete controller.
+
+It protects against duplicate concurrent registration within one process.
+
+Room transactional ownership must protect persisted execution transitions.
+
+Do not rely on this registry across process death.
+
+Do not perform a check-then-write sequence without additional coordinated generation and lease protection.
+
+========================================================
+07. COMMAND SERIALIZATION
+========================================================
+
+Evaluate:
+Per-task coroutine actor.
+Per-task Mutex with short protected transitions.
+Single serialized command processor plus separate task execution jobs.
+
+Select the simplest design that satisfies correctness.
+
+Requirements:
+- Commands for a single task are ordered.
+- Duplicate resume commands cannot start duplicates.
+- Repeated pause commands are idempotent.
+- Cancel takes precedence over future retries.
+- Restart invalidates obsolete work.
+- Slow operations do not block unrelated tasks.
+- Active execution is never held inside a database transaction for the entire download.
+
+Do not hold a mutex while waiting for a worker whose cleanup requires that same mutex.
+
+Do not use runBlocking as a routine bridge on Android main threads.
+
+========================================================
+08. STRUCTURED CONCURRENCY
+========================================================
+
+Use an application-owned execution scope appropriate to Android lifecycle and background execution ownership.
+
+Use per-transfer structured execution.
+
+A failure in one independent task must not cancel all unrelated downloads.
+
+A fatal failure within one segmented transfer must coordinate all associated workers.
+
+Distinguish transient worker failure from a fatal task-level resource-identity failure.
+
+Do not introduce untracked GlobalScope jobs.
+
+Do not swallow CancellationException.
+
+Do not assume cancelling a coroutine automatically interrupts a synchronous OkHttp call.
+
+Explicitly coordinate:
+Coroutine cancellation.
+Call.cancel().
+Worker termination.
+Response closure.
+Storage completion.
+Buffer release.
+Lease reconciliation.
+
+========================================================
+09. PAUSE PROTOCOL
+========================================================
+
+For an active download:
+
+1. Accept pause command.
+2. Transition to PAUSING.
+3. Stop new lease allocation.
+4. Stop new retry activation.
+5. Cancel or cooperatively finish outstanding reads.
+6. Allow already issued writes to reconcile safely.
+7. Join relevant execution workers.
+8. Reconcile exact committed intervals.
+9. Establish required filesystem durability.
+10. Persist matching checkpoint transactionally.
+11. Release active execution ownership.
+12. Transition to PAUSED.
+
+Do not report PAUSED before safe quiescence.
+
+If checkpoint persistence fails:
+Do not pretend all recent progress is recoverable.
+Preserve the last proven durable checkpoint.
+Report and classify the storage failure.
+
+========================================================
+10. CANCEL PROTOCOL
+========================================================
+
+1. Record durable cancellation intent when needed.
+2. Prevent further activation.
+3. Invalidate obsolete execution authorization.
+4. Cancel outstanding network calls.
+5. Stop all writers.
+6. Await worker cleanup.
+7. Reconcile ownership.
+8. Remove owned pending publication resources safely.
+9. Remove partial files according to cancellation policy.
+10. Confirm cleanup or persist cleanup obligation.
+11. Publish CANCELLED.
+
+Never delete a file while an old writer can still modify it.
+
+Never delete unrelated user files.
+
+Cancellation during final external publication must respect the defined publication commit boundary.
+
+Do not report a completed publication as cancelled merely because a late cancel command arrived.
+
+========================================================
+11. RESUME PROTOCOL
+========================================================
+
+Resume is not equivalent to starting another download.
+
+1. Validate task eligibility.
+2. Acquire authoritative execution ownership.
+3. Load durable recovery metadata.
+4. Inspect actual partial file.
+5. Revalidate resource identity.
+6. Recover exact missing intervals.
+7. Obtain current network and storage permits.
+8. Create a new execution session.
+9. Continue only compatible missing intervals.
+10. Preserve earlier durable coverage.
+
+If identity cannot be established:
+Do not append untrusted bytes.
+Initiate a safe restart under explicit policy.
+
+========================================================
+12. SIMULTANEOUS DOWNLOAD FAIRNESS
+========================================================
+
+Default simultaneous files: 1.
+
+Provide configurable simultaneous downloads with global and per-host resource budgets.
+
+Avoid:
+Task A receiving 16 workers.
+Task B receiving 16 workers.
+Task C receiving 16 workers.
+when global memory or connection capacity cannot support 48 active workers.
+
+Evaluate weighted fair allocation.
+
+Baseline policy:
+Provide each eligible task a useful minimum permit where resources permit.
+Distribute additional permits using:
+Priority.
+Available work.
+Productive scaling evidence.
+Remaining work.
+Server restrictions.
+Storage pressure.
+
+Prevent permanent starvation.
+
+Do not revoke in-flight ownership unsafely.
+
+========================================================
+13. REFERENCE REGRESSION TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FluxControllerPolicyTest {
+
+    @Test
+    fun cannotCompleteDirectlyFromDownloading() {
+        assertFalse(
+            FluxStateMachine.permits(
+                FluxTaskState.DOWNLOADING,
+                FluxTaskState.COMPLETED
+            )
+        )
+    }
+
+    @Test
+    fun activePauseRequiresQuiescence() {
+        assertFalse(
+            FluxStateMachine.permits(
+                FluxTaskState.DOWNLOADING,
+                FluxTaskState.PAUSED
+            )
+        )
+        assertTrue(
+            FluxStateMachine.permits(
+                FluxTaskState.DOWNLOADING,
+                FluxTaskState.PAUSING
+            )
+        )
+    }
+
+    @Test
+    fun completedCannotSilentlyRestart() {
+        for (state in FluxTaskState.values()) {
+            assertFalse(
+                FluxStateMachine.permits(FluxTaskState.COMPLETED, state)
+            )
+        }
+    }
+
+    @Test
+    fun duplicateExecutionRejected() {
+
+        val registry = FluxExecutionRegistry()
+
+        val first = FluxExecutionToken(FluxTaskId("task-A"), 1L)
+        val second = first.copy(generation = 2L)
+
+        assertTrue(registry.register(first))
+        assertFalse(registry.register(second))
+        assertTrue(registry.release(first))
+        assertTrue(registry.register(second))
+    }
+
+    @Test
+    fun staleCleanupCannotRemoveNewExecution() {
+
+        val registry = FluxExecutionRegistry()
+
+        val first = FluxExecutionToken(FluxTaskId("task-A"), 1L)
+        val second = first.copy(generation = 2L)
+
+        registry.register(first)
+        registry.release(first)
+        registry.register(second)
+
+        assertFalse(registry.release(first))
+        assertTrue(registry.owns(second))
+    }
+}
+
+Extend with actual concurrent registration tests.
+
+========================================================
+14. MANDATORY STRESS SCENARIOS
+========================================================
+
+100 simultaneous resume commands for one task.
+Pause during worker reassignment.
+Cancel during partial positional write.
+Cancel during verification.
+Cancel immediately before publication commitment.
+Restart while stale retry timers exist.
+Rotation during active transfer.
+Activity destruction.
+Service recreation.
+Repeated network transitions.
+Task deletion while observing state.
+Multiple simultaneous tasks sharing a host.
+
+Ensure no:
+Duplicate execution.
+Deadlocks.
+Stale generation writes.
+Leaked HTTP calls.
+Leaked jobs.
+Invalid transitions.
+Lost durable coverage.
+Premature completion.
+
+================= END FLUX PACKAGE 12 =================

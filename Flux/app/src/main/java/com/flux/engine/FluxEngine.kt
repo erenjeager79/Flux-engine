@@ -65,7 +65,21 @@ object FluxSplitter {
 data class FluxResult(
     val bytes: Long,
     val workers: Int,
-    val mode: String
+    val mode: String,
+    // F1.2 (P09 SS04): dominant productive workers by attributed
+    // byte share, and that share (0.0..1.0). Learning credits
+    // these, never the requested/target/peak counts above.
+    val dominantWorkers: Int = 1,
+    val dominantShare: Double = 1.0,
+    // F1.3: protocol actually negotiated on the wire for this
+    // transfer (OkHttp Protocol name), "" when unattributable.
+    val negotiatedProtocol: String = "",
+    // F2.4 (P03, N-15): startup critical-path trace, elapsed ms
+    // from download initiation. -1 = milestone not reached
+    // (single-stream transfers never go parallel).
+    val startupProbeMs: Long = -1L,
+    val startupFirstWorkerMs: Long = -1L,
+    val startupEightWorkersMs: Long = -1L
 )
 
 private data class ChunkTask(
@@ -104,17 +118,102 @@ private class Link(
     }
 }
 
+/**
+ * F4.11 owner-device feedback: cooperative pause signal.
+ * Deliberately NOT an IOException: the worker retry path
+ * must never classify a pause as a transfer failure.
+ * Lease progress already committed to the scheduler is
+ * retained, so resume re-requests only the remainder.
+ */
+private class PausedSignal : Exception("Paused")
+
+/**
+ * F4.11 durable resume identity + coverage, persisted by
+ * the UI layer across process death (see
+ * FluxTransferSessionStore). [etag] must be the strong
+ * validator captured from the original response; coverage
+ * must lie within [0, totalBytes]. Both are revalidated
+ * against the server before any staged byte is trusted.
+ */
+data class ResumeState(
+    val coverage: List<FluxCoverageInterval>,
+    val etag: String?,
+    val totalBytes: Long,
+
+    // Round 10: companion validator for servers that send
+    // no strong ETag (common for 20-50 GB files). Resume
+    // identity then rests on exact weak-ETag match and/or
+    // Last-Modified match + total size + honored range,
+    // and is restricted to a sequential prefix (single
+    // stream). Parallel resume still requires strong ETag.
+    val lastModified: String? = null
+)
+
+/**
+ * Resume identity/range validation failed (validator or
+ * size changed, range not honored). The caller discards
+ * staged bytes and restarts the download fresh — staged
+ * bytes are never silently reinterpreted.
+ */
+class ResumeMismatchException(message: String) :
+    IOException(message)
+
 class FluxEngine(
     private val client: OkHttpClient,
     private val learnedWorkers: Int = 4,
+    // Experiments. The app leaves them off: none has shown a gain.
+    // F3.2 (P03): experimental header-gated parallel activation.
+    // OFF by default: sequential probe-then-parallel behavior is
+    // unchanged unless a caller explicitly opts in.
+    private val headerGatedActivation: Boolean = false,
+    // F3.3 (P04): Adaptive V2 multiphase controller. OFF by
+    // default: legacy scheduler trial logic is unchanged
+    // unless a caller explicitly opts in.
+    private val adaptiveV2: Boolean = false,
+    // F3.4 (P05): Range V2 duration-targeted allocation. OFF
+    // by default: legacy chunk sizing is unchanged unless a
+    // caller explicitly opts in.
+    private val rangeV2: Boolean = false,
+    // F3.5 (P06): predictive tail planning, single helper.
+    // OFF by default: legacy midpoint split is unchanged
+    // unless a caller explicitly opts in (active mode).
+    private val tailPlanV2: Boolean = false,
+    // F3.6 (P08): storage-pressure gate on write latency.
+    // OFF by default: positional-write timing is sampled but
+    // never throttles assignments unless opted in.
+    private val storageGate: Boolean = false,
+
+    // Saved progress. The app always supplies this.
     private val recovery: FluxRecovery? = null,
-    private val outageLimitMs: Long = 600_000L,
-    private val checkpointMs: Long = 10_000L
+    private val outageLimitMs: Long = FluxNetworkLoss.MAX_NETWORK_WAIT_MS,
+    private val checkpointMs: Long = 10_000L,
+    private val maximumAuto: Int = 16
 ) {
+
+    init {
+        // The journal cannot describe a prefix that is still
+        // arriving beside the parallel ranges.
+        require(!headerGatedActivation || recovery == null)
+    }
 
     val controller = FluxController()
 
     val metrics = FluxMetrics()
+
+    /** F3.8 (P16 SS13): redacted textual diagnostics snapshot. */
+    fun diagnosticsText(): String =
+        FluxDiagnostics.render(
+            FluxDiagnostics.snapshot(
+                metrics,
+                scheduler,
+                workerHistogram.dominant()
+            )
+        )
+
+    // F1.2: per-transfer productive-concurrency histogram.
+    // Engine instances are single-use (startedOnce), so this is
+    // naturally scoped to one transfer.
+    private val workerHistogram = FluxWorkerHistogram()
 
     private val watchdog = FluxWatchdog(metrics)
 
@@ -167,6 +266,13 @@ class FluxEngine(
 
         private const val BATCH_NANOS = 200_000_000L
 
+        // Checks before a pasted link may continue a file.
+        private const val SAMPLE = 65536
+        private const val RANDOM_SAMPLES = 6
+
+        // Journal prefix for servers without a strong validator.
+        private const val WEAK = "weak "
+
         private val EXPIRED_LINK = setOf(401, 403, 404, 410)
 
         private val RANGE_PATTERN =
@@ -186,6 +292,12 @@ class FluxEngine(
 
     @Volatile
     var mode = "Connecting"
+        private set
+
+    // F1.3: actual negotiated protocol name (e.g. "HTTP_2")
+    // captured from processed responses; "" until one is seen.
+    @Volatile
+    var negotiatedProtocol: String = ""
         private set
 
     @Volatile
@@ -218,11 +330,164 @@ class FluxEngine(
 
     fun isCancelled(): Boolean = cancelled.get()
 
+    // F4.11: cooperative transport-level pause/resume for
+    // the live generation. Parallel workers abort the
+    // in-flight lease transfer (PausedSignal) and park in
+    // awaitResume(); scheduler lease bounds already reflect
+    // committed bytes, so resume re-requests only the
+    // remainder. Single-stream copies park in place with
+    // the stage channel open. Process-death durability
+    // remains the Room protocol layer (F4.x), unchanged.
+    private val pauseGate = Object()
+
+    @Volatile
+    private var pausedByUser = false
+
+    // The phone has no network at all: wait without a time limit.
+    @Volatile
+    private var held = false
+
+    private val pauseRequested: Boolean
+        get() = pausedByUser || held
+
+    /** True while the finished file is checked and published. */
+    @Volatile
+    var publishing = false
+        private set
+
+    @Volatile
+    private var saveSoon: (() -> Unit)? = null
+
+    // F4.11: scheduler start offset (probe prefix length)
+    // for coverage snapshots; -1 until parallel() runs.
+    @Volatile
+    private var parallelStart = -1L
+
+    // Kept after parallel() ends, unlike [scheduler].
+    @Volatile
+    private var lastSchedule: FluxScheduler? = null
+
+    fun pause() {
+
+        // Speed measurements from this run are no longer fair.
+        interrupted = true
+
+        pausedByUser = true
+
+        saveSoon?.invoke()
+    }
+
+    fun resume() {
+
+        pausedByUser = false
+
+        released()
+    }
+
+    fun isPaused(): Boolean = pausedByUser
+
+    /**
+     * Follows the phone's network. While there is none, workers wait
+     * like in a pause, so an outage of many hours needs no retries.
+     */
+    fun holdForNetwork(waiting: Boolean) {
+
+        if (held == waiting) return
+
+        held = waiting
+
+        if (waiting) {
+            interrupted = true
+            saveSoon?.invoke()
+        } else {
+            released()
+        }
+    }
+
+    fun isHeld(): Boolean = held
+
+    private fun released() {
+
+        if (pauseRequested) return
+
+        // Before the workers wake, so the wait is not an outage.
+        scheduler?.resumed()
+
+        synchronized(pauseGate) { pauseGate.notifyAll() }
+    }
+
+    private fun awaitResume() {
+        synchronized(pauseGate) {
+            while (pauseRequested && !cancelled.get()) {
+                try {
+                    pauseGate.wait(200L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
+            }
+        }
+        checkRunning()
+    }
+
+    private fun throwIfPaused() {
+        if (pauseRequested) {
+            throw PausedSignal()
+        }
+    }
+
+    /**
+     * Ranges that were really written. It stays exact after the
+     * transfer stops: a failed parallel download has holes, so the
+     * byte counter alone must never be read as "0 to N is present".
+     */
+    fun snapshotCoverage(): List<FluxCoverageInterval> {
+
+        val schedule = lastSchedule
+
+        if (schedule == null) {
+
+            val done = downloaded.get()
+
+            return if (done > 0L) {
+                listOf(FluxCoverageInterval(0L, done))
+            } else {
+                emptyList()
+            }
+        }
+
+        val covered = mutableListOf<FluxCoverageInterval>()
+
+        // In gated mode the prefix is still arriving.
+        var from = if (headerGatedActivation) parallelStart else 0L
+
+        for (gap in schedule.missing()) {
+
+            if (gap.start > from) {
+                covered.add(FluxCoverageInterval(from, gap.start))
+            }
+
+            from = gap.endExclusive
+        }
+
+        if (from < total) {
+            covered.add(FluxCoverageInterval(from, total))
+        }
+
+        return covered
+    }
+
     fun cancel() {
 
         if (!controller.cancel()) return
 
         cancelled.set(true)
+
+        // Wake parked workers so cancellation is prompt
+        // even while paused (F4.11 pause support).
+        synchronized(pauseGate) {
+            pauseGate.notifyAll()
+        }
 
         scheduler?.stop()
 
@@ -272,11 +537,22 @@ class FluxEngine(
 
         metrics.observeWorkers(active)
 
+        workerHistogram.onSample(
+            active,
+            metrics.elapsed(),
+            downloaded.get()
+        )
+
         val rangeRequest =
             request.header("Range") != null
 
         val parallelRequest =
             request.header("If-Range") != null
+
+        // F2.4: 8th concurrently-active parallel worker.
+        if (parallelRequest && active >= 8) {
+            metrics.markEighthActive()
+        }
 
         if (rangeRequest) {
             metrics.rangeRequests.incrementAndGet()
@@ -300,7 +576,13 @@ class FluxEngine(
                 workerCall.remove()
             }
 
-            activeWorkers.decrementAndGet()
+            val stopped = activeWorkers.decrementAndGet()
+
+            workerHistogram.onSample(
+                stopped,
+                metrics.elapsed(),
+                downloaded.get()
+            )
 
             synchronized(lock) {
                 calls.remove(call)
@@ -310,17 +592,11 @@ class FluxEngine(
 
     private fun httpError(response: Response): Nothing {
 
-        if (
-            response.code in setOf(
-                408, 429, 500, 502, 503, 504
-            )
-        ) {
-            throw FluxHttpException(
-                response.code,
-                response.header("Retry-After")
-            )
-        }
-
+        // F1.7: every HTTP status is the same typed exception;
+        // retryable() alone decides by status. (Splitting
+        // non-retryable statuses into plain IOException made
+        // retryable() blind-retry them: it returns true for
+        // otherwise-unclassified IOExceptions.)
         val host = response.request.url.host
 
         val reason = when (response.code) {
@@ -349,7 +625,9 @@ class FluxEngine(
             ""
         }
 
-        throw IOException(
+        throw FluxHttpException(
+            response.code,
+            retry,
             "HTTP ${response.code}: $reason | $host$suffix"
         )
     }
@@ -440,9 +718,28 @@ class FluxEngine(
         offset: Long
     ) {
 
+        // F3.1 (P08 SS05): reject invalid parameters and any
+        // offset/length overflow before touching storage.
+        if (offset < 0L || count < 0) {
+            throw StorageWriteException(
+                "Invalid write parameters"
+            )
+        }
+
+        if (offset > Long.MAX_VALUE - count) {
+            throw StorageWriteException(
+                "Write offset overflow"
+            )
+        }
+
         val data = ByteBuffer.wrap(buffer, 0, count)
 
         var position = offset
+
+        // Zero-progress writes are tolerated briefly (some
+        // channels return 0 transiently), then fail closed:
+        // spinning forever on a stuck channel is not progress.
+        var zeroWrites = 0
 
         while (data.hasRemaining()) {
 
@@ -454,9 +751,26 @@ class FluxEngine(
                 throw StorageWriteException(e.message ?: "Storage write failed")
             }
 
-            if (written <= 0) {
-                throw StorageWriteException("Storage write failed")
+            if (written < 0) {
+                throw StorageWriteException(
+                    "Invalid positional write result"
+                )
             }
+
+            if (written == 0) {
+
+                zeroWrites++
+
+                if (zeroWrites >= 3) {
+                    throw StorageWriteException(
+                        "Storage made no write progress"
+                    )
+                }
+
+                continue
+            }
+
+            zeroWrites = 0
 
             position += written
         }
@@ -494,6 +808,13 @@ class FluxEngine(
             while (true) {
 
                 checkRunning()
+
+                // F4.11: single-stream pause parks in place;
+                // the stage channel and stream position are
+                // preserved exactly across resume.
+                if (pauseRequested) {
+                    awaitResume()
+                }
 
                 val count = source.read(buffer)
 
@@ -554,6 +875,8 @@ class FluxEngine(
 
         validateType(response)
 
+        negotiatedProtocol = response.protocol.name
+
         val length = response.body
             ?.contentLength()
             ?: error("Missing response body")
@@ -564,17 +887,158 @@ class FluxEngine(
 
         val channel = open(response, length)
 
-        val bytes = copy(response, channel, 0L, length)
+        // A repeated attempt overwrites the file from the start.
+        downloaded.set(0L)
+
+        val identity = weakIdentity(response)
+
+        val bytes = saving(channel, length, identity, 0L) { saved ->
+            copy(response, channel, 0L, length, saved)
+        }
 
         if (channel.size() != bytes) {
             throw IOException("Stored size mismatch")
         }
 
-        channel.force(false)
+        flush(channel)
 
         checkRunning()
 
-        return FluxResult(bytes, 1, reason)
+        val dominant = dominantWorkers()
+
+        return FluxResult(
+            bytes,
+            1,
+            reason,
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol
+        )
+    }
+
+    /**
+     * F1.2: flushes the histogram and resolves attribution.
+     * No samples at all means the transfer ran outside the
+     * parallel machinery (single-stream by construction):
+     * dominant 1 at full share. Samples with zero attributed
+     * bytes (e.g. zero-byte resource) report absent dominance.
+     */
+    private fun dominantWorkers(): Pair<Int, Double> {
+
+        workerHistogram.finish(
+            metrics.elapsed(),
+            downloaded.get()
+        )
+
+        workerHistogram.dominant()?.let { return it }
+
+        return if (workerHistogram.sampled) {
+            1 to 0.0
+        } else {
+            1 to 1.0
+        }
+    }
+
+    /** Describes a file whose server offers no strong validator. */
+    private fun weakIdentity(response: Response): String? {
+
+        if (strongValidator(response) != null) return null
+
+        val tag = response.header("ETag")
+        val modified = response.header("Last-Modified")
+
+        if (tag == null && modified == null) return null
+
+        return WEAK + (tag ?: "-") + "\t" + (modified ?: "-")
+    }
+
+    /** Saves the progress of a sequential copy while it runs. */
+    private fun <T> saving(
+        channel: FileChannel,
+        size: Long,
+        identity: String?,
+        offset: Long,
+        block: ((Long) -> Unit) -> T
+    ): T {
+
+        if (recovery == null || identity == null || size <= 0L) {
+            return block {}
+        }
+
+        var written = offset
+        var due = System.nanoTime() + checkpointMs * 1_000_000L
+
+        fun save(): IOException? = checkpoint(
+            channel,
+            size,
+            identity,
+            if (written < size) {
+                listOf(Segment(written, size))
+            } else {
+                emptyList()
+            }
+        )
+
+        try {
+            return block { received ->
+
+                written = offset + received
+
+                if (System.nanoTime() - due >= 0L) {
+                    save()?.let { throw it }
+                    due = maxOf(
+                        System.nanoTime() + checkpointMs * 1_000_000L,
+                        nextFlush
+                    )
+                }
+            }
+        } finally {
+            save()
+        }
+    }
+
+    /**
+     * Continues a sequential download. Without a strong validator
+     * the size, the server's tag or date and the first 256 KiB must
+     * all match. Otherwise the saved bytes are left alone.
+     */
+    private fun continueWeak(
+        request: Request,
+        saved: FluxSnapshot
+    ): FluxResult {
+
+        val (tag, modified) =
+            saved.validator.removePrefix(WEAK).split('\t')
+
+        var opened: FileChannel? = null
+
+        resumedBytes = saved.completed
+
+        try {
+            return resumeDownload(
+                request,
+                1,
+                { response, size ->
+                    opened ?: checkNotNull(recovery)
+                        .reopen(response, size)
+                        .also { opened = it }
+                },
+                ResumeState(
+                    listOf(
+                        FluxCoverageInterval(0L, saved.completed)
+                    ).filter { it.length > 0L },
+                    tag.takeIf { it != "-" },
+                    saved.size,
+                    modified.takeIf { it != "-" }
+                ),
+                saved.validator
+            )
+        } catch (e: ResumeMismatchException) {
+            throw IOException(
+                "${e.message}; progress kept",
+                e
+            )
+        }
     }
 
     private fun single(
@@ -583,9 +1047,28 @@ class FluxEngine(
         reason: String
     ): FluxResult {
 
+        var restarted = false
+
         return withHttpRetry {
-            execute(request) { response ->
-                singleResponse(response, open, reason)
+
+            // After an outage, continue instead of starting again.
+            val saved = if (restarted) {
+                recovery?.load()?.takeIf {
+                    it.validator.startsWith(WEAK) &&
+                        it.completed > 0L
+                }
+            } else {
+                null
+            }
+
+            restarted = true
+
+            if (saved != null) {
+                continueWeak(request, saved)
+            } else {
+                execute(request) { response ->
+                    singleResponse(response, open, reason)
+                }
             }
         }
     }
@@ -605,12 +1088,18 @@ class FluxEngine(
 
         checkRunning()
 
+        // F4.11: abort before opening a request while
+        // paused; the lease is re-transferred on resume.
+        throwIfPaused()
+
         val bounds = schedule.bounds(lease)
 
         val start = bounds.first
         val end = bounds.second
 
         if (start >= end) return
+
+        lease.call = null
 
         val rangeRequest = request.newBuilder()
             .url(address)
@@ -633,10 +1122,13 @@ class FluxEngine(
                 206 -> Unit
 
                 else ->
-                    throw FluxHttpException(
-                        response.code,
-                        response.header("Retry-After")
-                    )
+                    // F1.7: route through the central classifier.
+                    // Retryable statuses become FluxHttpException
+                    // (with Retry-After); 401/403/404/... become
+                    // typed non-retryable reasons instead of a
+                    // bare FluxHttpException saved only by the
+                    // retryable() recheck.
+                    httpError(response)
             }
 
             validateType(response)
@@ -692,6 +1184,12 @@ class FluxEngine(
                 )
             }
 
+            // HTTP/2 streams share one connection, so ending one of
+            // them cannot improve anything.
+            if (response.protocol != Protocol.HTTP_2) {
+                lease.call = workerCall.get()
+            }
+
             body.byteStream().use { source ->
 
                 // The source returns about 8 KiB per read, so
@@ -720,6 +1218,11 @@ class FluxEngine(
                 while (true) {
 
                     checkRunning()
+
+                    // F4.11: committed bytes already advanced
+                    // the lease bounds; aborting here keeps
+                    // the remainder for resume re-request.
+                    throwIfPaused()
 
                     val current = schedule.bounds(lease)
 
@@ -786,6 +1289,8 @@ class FluxEngine(
                     // belongs to another worker.
                     if (!commit()) break
                 }
+
+                lease.call = null
             }
         }
     }
@@ -810,7 +1315,15 @@ class FluxEngine(
 
         val amount = reservation.second
 
+        // F3.5: bytes past a shortened range are never useful.
+        if (count > amount) {
+            metrics.discardedPayloadBytes
+                .addAndGet((count - amount).toLong())
+        }
+
         if (amount <= 0) return false
+
+        val writeStartNs = System.nanoTime()
 
         try {
 
@@ -825,12 +1338,20 @@ class FluxEngine(
             throw FluxStorageException(e)
         }
 
+        schedule.storageWriteSample(
+            System.nanoTime() - writeStartNs,
+            amount
+        )
+
         val successful =
             downloaded.addAndGet(amount.toLong())
 
         metrics.progress(successful, size)
 
         schedule.committed(lease, amount, successful)
+
+        // F2.4: first parallel bytes committed.
+        metrics.markFirstProductive()
 
         workerLimit = schedule.workerTarget()
 
@@ -839,30 +1360,84 @@ class FluxEngine(
         return amount == count
     }
 
+    /** Longest and total time spent flushing, for diagnostics. */
+    @Volatile
+    var flushes = 0
+        private set
+
+    @Volatile
+    var flushMillis = 0L
+        private set
+
+    @Volatile
+    private var nextFlush = System.nanoTime()
+
+    @Volatile
+    private var flushFailure: IOException? = null
+
+    /**
+     * Flushes the file. After one failure the system may drop the
+     * unwritten pages and report success next time, so every later
+     * flush of this transfer fails too.
+     */
+    private fun flush(channel: FileChannel) {
+
+        flushFailure?.let { throw FluxStorageException(it) }
+
+        val started = System.nanoTime()
+
+        try {
+            channel.force(false)
+        } catch (e: IOException) {
+            flushFailure = e
+            throw FluxStorageException(e)
+        }
+
+        val ended = System.nanoTime()
+
+        flushes++
+        flushMillis += (ended - started) / 1_000_000L
+
+        // Slow storage is flushed less often, so that flushing takes
+        // at most about 5% of the time.
+        nextFlush = ended +
+            ((ended - started) * 20L).coerceAtMost(60_000_000_000L)
+    }
+
     /**
      * Records progress. The snapshot is taken before the flush, so
-     * the journal never claims bytes that are not on disk.
+     * the journal never claims bytes that are not on disk. Returns
+     * the storage error if the flush failed.
      */
+    @Synchronized
     private fun checkpoint(
-        schedule: FluxScheduler,
         channel: FileChannel,
         size: Long,
-        validator: String
-    ) {
+        validator: String,
+        missing: List<Segment>
+    ): IOException? {
 
-        val target = recovery ?: return
+        val target = recovery ?: return null
 
-        runCatching {
+        // Paused or waiting: there is nothing new to protect.
+        if (missing == lastSaved) return null
 
-            val missing = schedule.missing()
-
-            channel.force(false)
-
-            target.save(
-                FluxSnapshot(size, validator, missing)
-            )
+        try {
+            flush(channel)
+        } catch (e: IOException) {
+            return e
         }
+
+        // A journal that cannot be written only costs repeated data.
+        runCatching {
+            target.save(FluxSnapshot(size, validator, missing))
+            lastSaved = missing
+        }
+
+        return null
     }
+
+    private var lastSaved: List<Segment>? = null
 
     /** Decides whether a failed range is attempted again. */
     private fun mayRetry(
@@ -877,8 +1452,13 @@ class FluxEngine(
             resumedBytes > 0L || schedule.hasProgress()
 
         if (!proven) {
-            return retryable(e) &&
-                attempts < MAX_CHUNK_RETRIES
+            return retryable(e) && (
+                attempts < MAX_CHUNK_RETRIES ||
+                    (
+                        FluxNetworkLoss.isNetworkLoss(e) &&
+                            schedule.idleMillis() < outageLimitMs
+                        )
+                )
         }
 
         return when {
@@ -943,7 +1523,14 @@ class FluxEngine(
         initialWorkers: Int,
         maxWorkers: Int,
         adaptive: Boolean,
-        ranges: List<Segment>?
+        ranges: List<Segment>? = null,
+
+        // F3.2: true when the prefix stream is still transferring
+        // concurrently (header-gated). The final coverage check
+        // below must then be skipped: downloaded lags size until
+        // the prefix completes. download() re-checks coverage
+        // after joining both phases, so safety is unchanged.
+        gatedPrefixPending: Boolean = false
     ): Int {
 
         val link = Link(original, request.url)
@@ -956,11 +1543,19 @@ class FluxEngine(
             initialWorkers,
             maxWorkers,
             adaptive,
+            adaptiveV2 = adaptiveV2,
+            rangeV2 = rangeV2,
+            tailPlanMode = if (tailPlanV2) 2 else 0,
+            storageGate = storageGate,
             ranges = ranges,
             fastStart = adaptive
         )
 
+        parallelStart = firstLength
+
         scheduler = schedule
+
+        lastSchedule = schedule
 
         if (isCancelled()) {
             schedule.stop()
@@ -979,17 +1574,31 @@ class FluxEngine(
         val futures =
             mutableListOf<java.util.concurrent.Future<Unit>>()
 
+        val connections = FluxSlowConnections()
+
         val monitor =
             Executors.newSingleThreadScheduledExecutor()
 
         monitor.scheduleWithFixedDelay(
             {
-                if (!isCancelled()) {
+                // F4.11: a user pause is not a stall; the
+                // watchdog stays silent while paused.
+                if (!isCancelled() && !pauseRequested) {
 
                     watchdog.inspect(
                         downloaded.get(),
                         size
                     )
+
+                    val slow = connections.inspect(
+                        System.nanoTime() / 1_000_000L,
+                        schedule.workers(),
+                        schedule.recentlyLimited()
+                    )
+
+                    if (slow != null) {
+                        schedule.replaceConnection(slow)
+                    }
                 }
             },
             500L,
@@ -1004,14 +1613,39 @@ class FluxEngine(
 
         if (recovery != null) {
 
+            // Workers need a moment to stop writing.
+            saveSoon = {
+                runCatching {
+                    checkpoints.schedule(
+                        {
+                            checkpoint(
+                                channel,
+                                size,
+                                validator,
+                                schedule.missing()
+                            )
+                        },
+                        400L,
+                        TimeUnit.MILLISECONDS
+                    )
+                }
+            }
+
             checkpoints.scheduleWithFixedDelay(
                 {
-                    checkpoint(
-                        schedule,
-                        channel,
-                        size,
-                        validator
-                    )
+                    if (System.nanoTime() - nextFlush >= 0L) {
+                        checkpoint(
+                            channel,
+                            size,
+                            validator,
+                            schedule.missing()
+                        )?.let {
+                            if (failure.compareAndSet(null, it)) {
+                                schedule.stop()
+                                stopGroup()
+                            }
+                        }
+                    }
                 },
                 checkpointMs,
                 checkpointMs,
@@ -1033,11 +1667,25 @@ class FluxEngine(
 
                             checkRunning()
 
+                            // F4.11: park idle workers before
+                            // claiming new leases while paused.
+                            if (pauseRequested) {
+                                awaitResume()
+                            }
+
                             if (failure.get() != null) break
 
                             val lease =
                                 schedule.acquire(worker)
                                     ?: break
+
+                            // Round 12: network-loss parks
+                            // for THIS lease; attempts (the
+                            // bounded retry budget) are not
+                            // consumed while the radio/DNS
+                            // is down.
+                            var networkWaits = 0
+                            var networkWaitMs = 0L
 
                             while (true) {
 
@@ -1065,6 +1713,18 @@ class FluxEngine(
 
                                     break
 
+                                } catch (e: PausedSignal) {
+
+                                    // F4.11: park until resume
+                                    // (or cancellation, which
+                                    // awaitResume rethrows as
+                                    // CancellationException).
+                                    // The inner loop then
+                                    // re-transfers the same
+                                    // lease; bounds reflect
+                                    // only uncommitted bytes.
+                                    awaitResume()
+
                                 } catch (e: IOException) {
 
                                     checkRunning()
@@ -1072,6 +1732,16 @@ class FluxEngine(
                                     if (failure.get() != null) {
                                         return@Callable Unit
                                     }
+
+                                    // Not a failure of the server.
+                                    if (lease.replacing) {
+                                        lease.replacing = false
+                                        metrics.rescued
+                                            .incrementAndGet()
+                                        continue
+                                    }
+
+                                    schedule.failed()
 
                                     if (
                                         !mayRetry(
@@ -1184,7 +1854,7 @@ class FluxEngine(
 
             failure.get()?.let { throw it }
 
-            if (downloaded.get() != size) {
+            if (!gatedPrefixPending && downloaded.get() != size) {
                 throw IOException(
                     "Incomplete range coverage"
                 )
@@ -1206,9 +1876,16 @@ class FluxEngine(
 
             schedule.stop()
 
-            stopGroup()
+            // F3.2: in gated mode the prefix stream is still
+            // transferring on the calling thread when workers
+            // finish; stopGroup() would cancel its call.
+            if (!gatedPrefixPending) {
+                stopGroup()
+            }
 
             pool.shutdown()
+
+            saveSoon = null
 
             checkpoints.shutdown()
 
@@ -1232,7 +1909,9 @@ class FluxEngine(
             }
 
             // No writer is left. Save the exact final state.
-            checkpoint(schedule, channel, size, validator)
+            checkpoint(
+                channel, size, validator, schedule.missing()
+            )
 
             scheduler = null
 
@@ -1246,6 +1925,16 @@ class FluxEngine(
             }
         }
     }
+
+    /** Most connections that Intelligent Auto may reach. */
+    private fun autoCap(size: Long, http2: Boolean): Int = minOf(
+        maximumAuto.coerceAtLeast(2),
+        when {
+            http2 || size < 64_000_000L -> 4
+            size >= FluxRangePolicy.LARGE_FILE -> 16
+            else -> 8
+        }
+    )
 
     private fun waitRetry(delay: Long) {
 
@@ -1270,11 +1959,17 @@ class FluxEngine(
         }
     }
 
+    /** Same limits as [mayRetry], for requests outside a range. */
     private fun <T> withHttpRetry(
         operation: () -> T
     ): T {
 
         var attempt = 0
+        var networkWaits = 0
+        var lossStarted = 0L
+        var furthest = -1L
+        var received = 0L
+        var fruitless = 0
 
         while (true) {
 
@@ -1282,26 +1977,593 @@ class FluxEngine(
 
             try {
                 return operation()
-            } catch (e: FluxHttpException) {
+            } catch (e: IOException) {
 
-                if (!retryable(e) || attempt >= 3) {
+                checkRunning()
+
+                if (
+                    FluxNetworkLoss.isNetworkLoss(e) ||
+                    FluxNetworkLoss.isBroken(e)
+                ) {
+
+                    // New data ends one outage and starts another.
+                    // Receiving the same bytes again does not.
+                    val payload = metrics.payloadBytes.get()
+
+                    if (downloaded.get() > furthest) {
+                        furthest = downloaded.get()
+                        lossStarted = System.nanoTime()
+                        networkWaits = 0
+                        fruitless = 0
+                    } else if (
+                        payload > received &&
+                        ++fruitless >= MAX_CHUNK_RETRIES
+                    ) {
+                        // The server answers but never gets further.
+                        throw e
+                    }
+
+                    received = payload
+
+                    val waited =
+                        (System.nanoTime() - lossStarted) / 1_000_000L
+
+                    if (waited >= outageLimitMs) throw e
+
+                    interrupted = true
+                    mode = "Waiting for network"
+
+                    waitRetry(
+                        FluxRetry.recoveryDelay(
+                            networkWaits++,
+                            NETWORK_BACKOFF_LIMIT
+                        )
+                    )
+
+                    if (pauseRequested) {
+                        awaitResume()
+                        lossStarted = System.nanoTime()
+                    }
+
+                } else if (
+                    e is FluxHttpException &&
+                    retryable(e) &&
+                    attempt < MAX_CHUNK_RETRIES
+                ) {
+
+                    val delay = FluxRetry.delay(e.retryAfter, attempt)
+
+                    retries.incrementAndGet()
+
+                    mode = "Server retry: ${attempt + 1}"
+
+                    attempt++
+
+                    waitRetry(delay)
+
+                } else {
                     throw e
                 }
-
-                val delay = FluxRetry.delay(
-                    e.retryAfter,
-                    attempt
-                )
-
-                retries.incrementAndGet()
-
-                mode = "Server retry: ${attempt + 1}"
-
-                attempt++
-
-                waitRetry(delay)
             }
         }
+    }
+
+    /**
+     * F4.11: complement of normalized coverage within
+     * [0, total). Input must be sorted/merged (normalize
+     * first) and clamped to total by the caller.
+     */
+    private fun gapsOf(
+        covered: List<FluxCoverageInterval>,
+        total: Long
+    ): List<FluxCoverageInterval> {
+
+        val gaps = mutableListOf<FluxCoverageInterval>()
+        var current = 0L
+
+        for (interval in covered) {
+
+            if (interval.start > current) {
+
+                gaps.add(
+                    FluxCoverageInterval(current, interval.start)
+                )
+            }
+
+            current = maxOf(current, interval.endExclusive)
+
+            if (current >= total) break
+        }
+
+        if (current < total) {
+
+            gaps.add(FluxCoverageInterval(current, total))
+        }
+
+        return gaps
+    }
+
+    /**
+     * F4.11 durable resume (parallel + single-stream):
+     * revalidate identity (strong ETag + total size) with a
+     * probe, then transfer ONLY the missing intervals onto
+     * the existing stage channel. Any drift raises
+     * [ResumeMismatchException]; staged bytes are never
+     * silently reinterpreted as another resource.
+     */
+    private fun resumeDownload(
+        baseRequest: Request,
+        requestedWorkers: Int,
+        open: (Response, Long) -> FileChannel,
+        resume: ResumeState,
+        // Set by the journal path, which also compares the start.
+        identity: String? = null
+    ): FluxResult {
+
+        val weakEtag = resume.etag
+        val strongEtag = weakEtag?.takeIf {
+            STRONG_ETAG.matches(it)
+        }
+        val lastModified = resume.lastModified
+
+        if (strongEtag == null &&
+            weakEtag == null &&
+            lastModified == null
+        ) {
+
+            throw ResumeMismatchException(
+                "No persisted validator"
+            )
+        }
+
+        val covered = try {
+
+            FluxCoverage.normalize(resume.coverage)
+
+        } catch (e: Exception) {
+
+            throw ResumeMismatchException(
+                "Invalid persisted coverage"
+            )
+        }
+
+        for (interval in covered) {
+
+            if (interval.endExclusive > resume.totalBytes) {
+
+                throw ResumeMismatchException(
+                    "Persisted coverage exceeds size"
+                )
+            }
+        }
+
+        if (strongEtag == null) {
+
+            // Round 10: without a strong validator only a
+            // sequential prefix may continue (single-stream
+            // semantics). Gaps would require parallel range
+            // assembly whose identity cannot be proven.
+            val isPrefix = covered.isEmpty() ||
+                (covered.size == 1 &&
+                    covered[0].start == 0L)
+
+            if (!isPrefix) {
+
+                throw ResumeMismatchException(
+                    "Validator-free resume requires " +
+                    "sequential prefix"
+                )
+            }
+        }
+
+        mode = "Checking server capabilities"
+
+        val probe = baseRequest.newBuilder()
+            .header("Range", "bytes=0-${PROBE - 1}")
+            .build()
+
+        var size = -1L
+        var resolved = baseRequest
+        var channel: FileChannel? = null
+
+        withHttpRetry {
+
+            execute<FluxResult?>(probe) { response ->
+
+                if (response.code == 200) {
+
+                    throw ResumeMismatchException(
+                        "Server ignored resume range"
+                    )
+                }
+
+                if (response.code != 206) {
+                    httpError(response)
+                }
+
+                validateType(response)
+
+                negotiatedProtocol = response.protocol.name
+
+                val range = parseRange(response)
+                    ?: throw ResumeMismatchException(
+                        "Invalid resume probe"
+                    )
+
+                size = range.third
+
+                val responseEtag =
+                    response.header("ETag")
+
+                if (strongEtag != null) {
+
+                    if (responseEtag != strongEtag) {
+
+                        throw ResumeMismatchException(
+                            "Resource validator changed"
+                        )
+                    }
+
+                } else if (weakEtag != null) {
+
+                    if (responseEtag != weakEtag) {
+
+                        throw ResumeMismatchException(
+                            "Resource validator changed"
+                        )
+                    }
+                }
+
+                val responseModified =
+                    response.header("Last-Modified")
+
+                if (lastModified != null &&
+                    responseModified != null &&
+                    responseModified != lastModified
+                ) {
+
+                    throw ResumeMismatchException(
+                        "Resource timestamp changed"
+                    )
+                }
+
+                if (size != resume.totalBytes) {
+
+                    throw ResumeMismatchException(
+                        "Resource size changed"
+                    )
+                }
+
+                total = size
+
+                resolved = baseRequest.newBuilder()
+                    .url(response.request.url)
+                    .build()
+
+                // Open once for caller metadata capture;
+                // the probe body is discarded — covered
+                // bytes already exist in the stage file.
+                channel = open(response, size)
+
+                if (
+                    identity != null &&
+                    covered.isNotEmpty() &&
+                    !sameStart(
+                        response,
+                        checkNotNull(channel),
+                        minOf(PROBE, size),
+                        covered[0].endExclusive
+                    )
+                ) {
+                    throw ResumeMismatchException(
+                        "The server file is different"
+                    )
+                }
+
+                null
+            }
+        }
+
+        val destination = channel
+            ?: throw IOException("Resume channel missing")
+
+        val coveredBytes = covered.sumOf { it.length }
+        val gaps = gapsOf(covered, size)
+
+        downloaded.set(coveredBytes)
+        metrics.progress(coveredBytes, size)
+
+        // Round 10: validator-free resume is single-stream
+        // only (sequential prefix continuation).
+        // Appending is only correct after one unbroken prefix.
+        // With holes, one worker must fill the exact gaps.
+        val prefix = covered.isEmpty() ||
+            (covered.size == 1 && covered[0].start == 0L)
+
+        val singleMode = strongEtag == null ||
+            (prefix && requestedWorkers == 1)
+
+        if (singleMode) {
+
+            return singleResume(
+                resolved,
+                open,
+                strongEtag,
+                weakEtag,
+                lastModified,
+                size,
+                coveredBytes,
+                destination,
+                identity
+            )
+        }
+
+        val maxWorkers = if (requestedWorkers == 0) {
+
+            autoCap(size, negotiatedProtocol == Protocol.HTTP_2.name)
+
+        } else {
+
+            requestedWorkers.coerceIn(1, 16)
+        }
+
+        workerLimit = maxWorkers
+        mode = "Parallel: $maxWorkers workers (resuming)"
+
+        val usedWorkers = try {
+
+            parallel(
+                resolved,
+                baseRequest.url,
+                0L,
+                size,
+                // Non-null: singleMode==false implies a
+                // strong validator (see singleMode above).
+                strongEtag!!,
+                destination,
+                minOf(learnedWorkers.coerceIn(2, 8), maxWorkers),
+                maxWorkers,
+                requestedWorkers == 0,
+                gaps.map { Segment(it.start, it.endExclusive) }
+            )
+
+        } catch (e: RangeRejected) {
+
+            throw ResumeMismatchException(
+                "Range rejected on resume"
+            )
+        }
+
+        checkRunning()
+
+        if (downloaded.get() != size) {
+
+            throw IOException("Incomplete resume coverage")
+        }
+
+        if (destination.size() != size) {
+
+            throw IOException("Final storage mismatch")
+        }
+
+        flush(destination)
+
+        checkRunning()
+
+        val dominant = dominantWorkers()
+
+        return FluxResult(
+            size,
+            usedWorkers,
+            "Parallel (resumed)",
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol,
+            metrics.probeCompleteMs(),
+            metrics.firstProductiveMs(),
+            metrics.eighthActiveMs()
+        )
+    }
+
+    /**
+     * F4.11 single-stream resume: continue the sequential
+     * prefix with Range + If-Range; any identity drift is a
+     * [ResumeMismatchException] for the caller's fresh
+     * restart. Full coverage returns immediately through
+     * the already-opened probe channel.
+     */
+    private fun singleResume(
+        request: Request,
+        open: (Response, Long) -> FileChannel,
+        strongEtag: String?,
+        weakEtag: String?,
+        lastModified: String?,
+        size: Long,
+        offset: Long,
+        probeChannel: FileChannel,
+        identity: String?
+    ): FluxResult {
+
+        val reason = "Single stream (resumed)"
+
+        if (offset >= size) {
+
+            if (probeChannel.size() != size) {
+
+                throw IOException("Stored size mismatch")
+            }
+
+            flush(probeChannel)
+
+            checkRunning()
+
+            val dominant = dominantWorkers()
+
+            return FluxResult(
+                size,
+                1,
+                reason,
+                dominant.first,
+                dominant.second,
+                negotiatedProtocol
+            )
+        }
+
+        val rangeBuilder = request.newBuilder()
+            .header("Range", "bytes=$offset-")
+
+        // If-Range requires a strong-comparison validator:
+        // strong ETag preferred, Last-Modified fallback.
+        // Weak ETags are never sent (servers must ignore
+        // them for If-Range); identity is still checked
+        // against the response below.
+        val ifRangeValue = strongEtag ?: lastModified
+
+        if (ifRangeValue != null) {
+
+            rangeBuilder.header("If-Range", ifRangeValue)
+        }
+
+        val rangeRequest = rangeBuilder.build()
+
+        return execute(rangeRequest) { response ->
+
+            when (response.code) {
+
+                206 -> Unit
+
+                200, 412, 416 -> throw ResumeMismatchException(
+                    "Range not honored on resume"
+                )
+
+                else -> httpError(response)
+            }
+
+            validateType(response)
+
+            negotiatedProtocol = response.protocol.name
+
+            val responseEtag = response.header("ETag")
+
+            if (strongEtag != null) {
+
+                if (responseEtag != strongEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+
+            } else if (weakEtag != null) {
+
+                if (responseEtag != weakEtag) {
+
+                    throw ResumeMismatchException(
+                        "Resource validator changed"
+                    )
+                }
+            }
+
+            val responseModified =
+                response.header("Last-Modified")
+
+            if (lastModified != null &&
+                responseModified != null &&
+                responseModified != lastModified
+            ) {
+
+                throw ResumeMismatchException(
+                    "Resource timestamp changed"
+                )
+            }
+
+            val range = parseRange(response)
+                ?: throw ResumeMismatchException(
+                    "Invalid resume range"
+                )
+
+            if (range.first != offset || range.third != size) {
+
+                throw ResumeMismatchException(
+                    "Unexpected resume range"
+                )
+            }
+
+            val channel = open(response, size)
+
+            saving(channel, size, identity, offset) { saved ->
+                copy(
+                    response,
+                    channel,
+                    offset,
+                    size - offset,
+                    saved
+                )
+            }
+
+            if (channel.size() != size) {
+
+                throw IOException("Stored size mismatch")
+            }
+
+            flush(channel)
+
+            checkRunning()
+
+            val dominant = dominantWorkers()
+
+            FluxResult(
+                size,
+                1,
+                reason,
+                dominant.first,
+                dominant.second,
+                negotiatedProtocol
+            )
+        }
+    }
+
+    /** Compares the server's first bytes with the saved ones. */
+    private fun sameStart(
+        response: Response,
+        channel: FileChannel,
+        expected: Long,
+        available: Long
+    ): Boolean {
+
+        val head = response.body?.bytes()
+            ?: throw IOException("Missing response body")
+
+        if (head.size.toLong() != expected) {
+            throw IOException("Incomplete segment")
+        }
+
+        val length = minOf(expected, available).toInt()
+
+        val stored = readStored(channel, 0L, length) ?: return false
+
+        return head.copyOf(length).contentEquals(stored)
+    }
+
+    private fun readStored(
+        channel: FileChannel,
+        offset: Long,
+        length: Int
+    ): ByteArray? {
+
+        val stored = ByteBuffer.allocate(length)
+
+        while (stored.hasRemaining()) {
+
+            val count = channel.read(
+                stored,
+                offset + stored.position()
+            )
+
+            if (count < 0) return null
+        }
+
+        return stored.array()
     }
 
     /**
@@ -1314,29 +2576,17 @@ class FluxEngine(
         firstLength: Int
     ): FileChannel? {
 
-        val head = response.body?.bytes()
-            ?: throw IOException("Missing response body")
-
-        if (head.size != firstLength) {
-            throw IOException("Incomplete segment")
-        }
-
         val channel = checkNotNull(recovery)
             .reopen(response, snapshot.size)
 
-        val stored = ByteBuffer.allocate(firstLength)
-
-        while (stored.hasRemaining()) {
-
-            val count = channel.read(
-                stored,
-                stored.position().toLong()
+        if (
+            !sameStart(
+                response,
+                channel,
+                firstLength.toLong(),
+                firstLength.toLong()
             )
-
-            if (count < 0) return null
-        }
-
-        if (!head.contentEquals(stored.array())) return null
+        ) return null
 
         resumedBytes = snapshot.completed
 
@@ -1345,14 +2595,144 @@ class FluxEngine(
         return channel
     }
 
+    /** Explains why a new link cannot continue [saved], if so. */
+    private fun relinkConflict(
+        saved: FluxSnapshot,
+        size: Long,
+        validator: String
+    ): String? {
+
+        fun isTag(value: String) = value.startsWith("\"")
+
+        return when {
+
+            size != saved.size ->
+                "The new link has a file of a different size"
+
+            // Another kind of validator proves nothing either way.
+            saved.validator != validator &&
+                isTag(saved.validator) == isTag(validator) ->
+                "The new link has a different file version"
+
+            saved.missing.any { it.start < PROBE } ->
+                "Too little is saved to compare the new link"
+
+            else -> null
+        }
+    }
+
+    /**
+     * Compares the end of the saved data and random positions with
+     * the server. [resume] has already compared the start.
+     */
+    private fun compareSamples(
+        request: Request,
+        channel: FileChannel,
+        saved: FluxSnapshot,
+        validator: String
+    ) {
+
+        mode = "Comparing the new link"
+
+        var from = 0L
+
+        // The first part is at least as long as the probe.
+        val stored = saved.missing
+            .map { gap ->
+                Segment(from, gap.start).also { from = gap.endExclusive }
+            }
+            .plus(Segment(from, saved.size))
+            .filter { it.length >= SAMPLE }
+
+        val points = mutableListOf(
+            stored.last().endExclusive - SAMPLE
+        )
+
+        repeat(RANDOM_SAMPLES) {
+
+            var offset = kotlin.random.Random
+                .nextLong(stored.sumOf { it.length - SAMPLE + 1 })
+
+            for (part in stored) {
+
+                val choices = part.length - SAMPLE + 1
+
+                if (offset < choices) {
+                    points.add(part.start + offset)
+                    break
+                }
+
+                offset -= choices
+            }
+        }
+
+        for (point in points) {
+
+            val last = point + SAMPLE - 1
+
+            val bytes = withHttpRetry {
+                execute(
+                    request.newBuilder()
+                        .header("Range", "bytes=$point-$last")
+                        .build()
+                ) { response ->
+
+                    if (
+                        response.code != 206 ||
+                        parseRange(response) !=
+                        Triple(point, last, saved.size) ||
+                        strongValidator(response) != validator
+                    ) {
+                        throw IOException(
+                            "The new link cannot be compared; " +
+                                "progress kept"
+                        )
+                    }
+
+                    response.body?.bytes()
+                }
+            }
+
+            if (
+                bytes == null ||
+                !bytes.contentEquals(
+                    readStored(channel, point, SAMPLE)
+                )
+            ) {
+                throw IOException(
+                    "The new link has a different file; progress kept"
+                )
+            }
+        }
+    }
+
     fun download(
         request: Request,
         requestedWorkers: Int,
+        // Coverage of an earlier run without a journal.
+        resume: ResumeState? = null,
+        openNew: (Response, Long) -> FileChannel
+    ): FluxResult =
+        transfer(request, requestedWorkers, resume, openNew)
+            .also { publishing = true }
+
+    private fun transfer(
+        request: Request,
+        requestedWorkers: Int,
+        resume: ResumeState?,
         openNew: (Response, Long) -> FileChannel
     ): FluxResult {
 
         // Saved progress is forgotten before it is overwritten.
         val open = { response: Response, length: Long ->
+
+            // A pasted link may continue a file, never replace it.
+            if (recovery?.relinked == true) {
+                throw IOException(
+                    "The new link has a different file; progress kept"
+                )
+            }
+
             recovery?.clear()
             openNew(response, length)
         }
@@ -1373,8 +2753,41 @@ class FluxEngine(
 
         val saved = recovery?.load()
 
-        // With recovery available, one worker can also resume.
-        if (requestedWorkers == 1 && recovery == null) {
+        if (saved != null && saved.validator.startsWith(WEAK)) {
+
+            if (recovery?.relinked == true) {
+                throw IOException(
+                    "This server gave no reliable file version, so a " +
+                        "new link cannot be verified; progress kept"
+                )
+            }
+
+            return continueWeak(baseRequest, saved)
+        }
+
+        // F4.11 durable resume: identity is revalidated
+        // against the persisted session before any staged
+        // byte is trusted (see resumeDownload).
+        if (resume != null) {
+
+            return resumeDownload(
+                baseRequest,
+                requestedWorkers,
+                open,
+                resume
+            )
+        }
+
+        if (
+            recovery == null &&
+            (
+                requestedWorkers == 1 ||
+                (
+                    requestedWorkers == 0 &&
+                    learnedWorkers == 1
+                )
+            )
+        ) {
             return single(
                 baseRequest,
                 open,
@@ -1399,8 +2812,20 @@ class FluxEngine(
         var isAdaptive = false
 
         var ranges: List<Segment>? = null
+        var relinkedFrom: FluxSnapshot? = null
 
         var fallbackReason = "Single stream fallback"
+
+        // F3.2: header-gated parallel phase started from inside
+        // the probe block (after headers validate, before the
+        // prefix body finishes). Null when the flag is off or
+        // the planner grants no additional workers.
+        var gatedThread: Thread? = null
+
+        val gatedOutcome =
+            java.util.concurrent.atomic.AtomicReference<
+                Result<Int>?
+            >(null)
 
         val immediate = withHttpRetry {
             execute<FluxResult?>(probe) { response ->
@@ -1425,6 +2850,7 @@ class FluxEngine(
 
             if (response.code in listOf(400, 403, 405, 416, 501)) {
                 fallbackReason = "Single: range rejected"
+                metrics.discardMilestones()
                 return@execute null
             }
 
@@ -1433,6 +2859,8 @@ class FluxEngine(
             }
 
             validateType(response)
+
+            negotiatedProtocol = response.protocol.name
 
             val range = parseRange(response)
                 ?: return@execute null
@@ -1462,16 +2890,21 @@ class FluxEngine(
                     size
                 )
 
-                destination.force(false)
+                flush(destination)
 
                 if (destination.size() != size) {
                     throw IOException("Storage mismatch")
                 }
 
+                val dominant = dominantWorkers()
+
                 return@execute FluxResult(
                     bytes,
                     1,
-                    mode
+                    mode,
+                    dominant.first,
+                    dominant.second,
+                    negotiatedProtocol
                 )
             }
 
@@ -1486,12 +2919,20 @@ class FluxEngine(
                 }
 
                 fallbackReason = "Single: no strong ETag"
+                metrics.discardMilestones()
                 return@execute null
             }
 
+            // A pasted link must describe the same file.
+            if (recovery?.relinked == true && saved != null) {
+
+                relinkConflict(saved, size, tag)?.let {
+                    throw IOException("$it; progress kept")
+                }
+
             // Same size but another identity is ambiguous: mirrors
             // can disagree. Never discard hours of work on a guess.
-            if (
+            } else if (
                 saved != null &&
                 saved.size == size &&
                 saved.validator != tag
@@ -1513,16 +2954,8 @@ class FluxEngine(
 
             if (requestedWorkers == 0) {
                 isAdaptive = true
-                val autoCap = when {
-                    size < 16_000_000L -> 4L
-                    isH2 -> 4L
-                    size < 64_000_000L -> 4L
-                    size >= FluxRangePolicy.LARGE_FILE -> 16L
-                    else -> 8L
-                }
-
                 maxWorkers = minOf(
-                    autoCap,
+                    autoCap(size, isH2).toLong(),
                     available
                 ).toInt()
 
@@ -1578,9 +3011,18 @@ class FluxEngine(
 
                 if (channel != null) {
 
+                    relinkedFrom = matching
+                        .takeIf { recovery?.relinked == true }
+
                     ranges = matching.missing
 
                     return@execute null
+                }
+
+                if (recovery?.relinked == true) {
+                    throw IOException(
+                        "The new link has a different file; progress kept"
+                    )
                 }
             }
 
@@ -1594,6 +3036,59 @@ class FluxEngine(
                 ranges = listOf(Segment(0L, size))
 
             } else {
+            // F3.2: headers are validated (206, Content-Range,
+            // strong ETag, total size). The prefix stays
+            // exclusively owned by this probe stream; additional
+            // workers may start on the remaining interval now
+            // instead of after the prefix body completes.
+            if (headerGatedActivation) {
+
+                val plan = BurstActivationPlanner.plan(
+                    size,
+                    firstLength,
+                    maxWorkers,
+                    MIN_SEGMENT
+                )
+
+                if (plan.additionalWorkerBudget >= 1) {
+
+                    val thread = Thread {
+
+                        try {
+
+                            gatedOutcome.set(
+                                Result.success(
+                                    parallel(
+                                        resolved,
+                                        baseRequest.url,
+                                        firstLength,
+                                        size,
+                                        validator,
+                                        destination,
+                                        initialWorkers,
+                                        maxWorkers,
+                                        isAdaptive,
+                                        gatedPrefixPending = true
+                                    )
+                                )
+                            )
+
+                        } catch (t: Throwable) {
+
+                            gatedOutcome.set(
+                                Result.failure(t)
+                            )
+                        }
+                    }
+
+                    gatedThread = thread
+                    thread.start()
+                }
+            }
+
+            var prefixSwallowed = false
+
+            try {
 
                 copy(
                     response,
@@ -1601,6 +3096,62 @@ class FluxEngine(
                     0L,
                     firstLength
                 )
+
+            } catch (t: Throwable) {
+
+                // Prefix failed: stop gated workers WITHOUT
+                // cancelling the whole engine (the tail fallback
+                // must stay viable), wait for their cleanup.
+                // A collateral "Canceled" prefix failure caused
+                // by a gated worker's RangeRejected is swallowed
+                // so the tail's single-stream fallback handles
+                // it; other worker failures surface as root cause.
+                // A genuine prefix failure propagates as before.
+                gatedThread?.let { thread ->
+
+                    scheduler?.stop()
+                    stopGroup()
+                    thread.join()
+
+                    val failure = gatedOutcome.get()
+                        ?.exceptionOrNull()
+
+                    if (
+                        failure is RangeRejected &&
+                        t.message != "Cancelled"
+                    ) {
+
+                        // Collateral prefix failure from the
+                        // workers' rejection: let the tail's
+                        // single-stream fallback handle it.
+                        metrics.discardMilestones()
+                        prefixSwallowed = true
+
+                    } else if (isCancelled()) {
+
+                        // User cancellation surfaces as
+                        // CancellationException (F1.7 contract),
+                        // whatever the collateral symptom was
+                        // ("Canceled", short read, or worker error).
+                        throw CancellationException("Cancelled")
+
+                    } else if (
+                        failure != null &&
+                        t.message == "Canceled"
+                    ) {
+
+                        throw failure
+                    }
+                }
+
+                if (!prefixSwallowed) throw t
+            }
+
+            // F2.4: probe body fully transferred (or, when
+            // swallowed, discarded with the abandoned attempt).
+            if (!prefixSwallowed) {
+                metrics.markProbeComplete()
+            }
             }
 
             null
@@ -1623,6 +3174,10 @@ class FluxEngine(
 
         checkRunning()
 
+        relinkedFrom?.let {
+            compareSamples(resolved, destination, it, validator)
+        }
+
         val usedWorkers = if (ranges?.isEmpty() == true) {
 
             // Only verification and publication were interrupted.
@@ -1630,18 +3185,38 @@ class FluxEngine(
 
         } else try {
 
-            parallel(
-                resolved,
-                baseRequest.url,
-                firstLength,
-                size,
-                validator,
-                destination,
-                initialWorkers,
-                maxWorkers,
-                isAdaptive,
-                ranges
-            )
+            val thread = gatedThread
+
+            if (thread != null) {
+
+                // F3.2: prefix already transferred concurrently;
+                // join the gated parallel phase and surface its
+                // outcome (RangeRejected handled below exactly
+                // like the sequential path).
+                thread.join()
+
+                val outcome = gatedOutcome.get()
+                    ?: throw IOException(
+                        "Parallel activation lost"
+                    )
+
+                outcome.getOrThrow()
+
+            } else {
+
+                parallel(
+                    resolved,
+                    baseRequest.url,
+                    firstLength,
+                    size,
+                    validator,
+                    destination,
+                    initialWorkers,
+                    maxWorkers,
+                    isAdaptive,
+                    ranges
+                )
+            }
 
         } catch (e: RangeRejected) {
 
@@ -1664,6 +3239,7 @@ class FluxEngine(
                 abortGroup = false
             }
 
+            lastSchedule = null
             downloaded.set(0)
             resumedBytes = 0L
             generation++
@@ -1681,11 +3257,16 @@ class FluxEngine(
             throw IOException("Incomplete parallel download")
         }
 
+        // The byte counter alone cannot prove there are no holes.
+        if (lastSchedule?.missing().orEmpty().isNotEmpty()) {
+            throw IOException("Incomplete range coverage")
+        }
+
         if (destination.size() != size) {
             throw IOException("Final storage mismatch")
         }
 
-        destination.force(false)
+        flush(destination)
 
         // The download is complete either way. Without this record
         // a failed publication would only repeat the last seconds.
@@ -1697,10 +3278,18 @@ class FluxEngine(
 
         checkRunning()
 
+        val dominant = dominantWorkers()
+
         return FluxResult(
             size,
             usedWorkers,
-            if (isAdaptive) "Adaptive" else "Parallel"
+            if (isAdaptive) "Adaptive" else "Parallel",
+            dominant.first,
+            dominant.second,
+            negotiatedProtocol,
+            metrics.probeCompleteMs(),
+            metrics.firstProductiveMs(),
+            metrics.eighthActiveMs()
         )
     }
 }

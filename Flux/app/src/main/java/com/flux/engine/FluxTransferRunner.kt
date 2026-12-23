@@ -1,0 +1,1062 @@
+package com.flux.engine
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.MediaStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import okhttp3.ConnectionPool
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.channels.FileChannel
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+/**
+ * Runs one download from Start to the published file.
+ *
+ * It belongs to the app and not to a screen: start, resume, restart
+ * by Android, a new link and the queue all use [start], so every one
+ * of them recovers saved progress in the same way.
+ */
+class FluxTransferRunner private constructor(
+    private val app: Context
+) {
+
+    companion object {
+
+        private const val RESERVE = 16L * 1024 * 1024
+
+        // Smaller rejected files are removed without asking.
+        private const val VALUABLE = 64L * 1024 * 1024
+
+        private const val USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) " +
+                "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                "Chrome/126.0.0.0 Mobile Safari/537.36"
+
+        private var instance: FluxTransferRunner? = null
+
+        /** Lets tests send requests to a local server. */
+        internal var configure: (OkHttpClient.Builder) -> Unit = {}
+
+        /** Acts as if Android had ended the app. */
+        internal fun forget() {
+            instance = null
+        }
+
+        @Synchronized
+        fun get(context: Context): FluxTransferRunner {
+
+            val app = context.applicationContext
+
+            return instance?.takeIf { it.app === app }
+                ?: FluxTransferRunner(app).also { instance = it }
+        }
+
+        fun parse(link: String): HttpUrl? =
+            link.toHttpUrlOrNull()?.takeIf {
+                it.isHttps &&
+                    it.username.isEmpty() && it.password.isEmpty()
+            }
+
+        fun size(bytes: Long): String =
+            if (bytes >= 1_000_000_000L) {
+                String.format(Locale.US, "%.2f GB", bytes / 1e9)
+            } else {
+                String.format(Locale.US, "%.1f MB", bytes / 1e6)
+            }
+    }
+
+    /** How a download ended. */
+    data class Outcome(
+        val url: String,
+        val published: Boolean,
+        val discarded: Boolean,
+        val stopped: Boolean,
+        val message: String,
+        val details: String,
+        val name: String,
+        val report: String,
+        val sha256: String = "",
+        val average: Double = 0.0,
+        val seconds: Double = 0.0
+    ) {
+        /** The next queued download may start. */
+        val drains: Boolean
+            get() = published || discarded
+    }
+
+    interface Screen {
+        fun onEnded(outcome: Outcome)
+    }
+
+    private class Job(
+        val order: FluxOrder,
+        val url: HttpUrl,
+        val task: FluxEngine,
+        val decision: FluxDecision,
+        val network: String,
+        val stats: FluxTransportStats,
+        var destination: Uri?
+    ) {
+        val started = SystemClock.elapsedRealtime()
+        var channel: FileChannel? = null
+        var response: Response? = null
+        var size = -1L
+
+        @Volatile
+        var named = FluxNaming.Named(
+            FluxFileNameResolver.resolve(
+                null, url.toString(), url.toString(), null
+            ),
+            "application/octet-stream"
+        )
+
+        @Volatile
+        var discard = false
+
+        @Volatile
+        var status = "Connecting..."
+    }
+
+    val storage = FluxStorage(app)
+
+    val partials: FluxPartialStore
+        get() = storage.partials
+
+    val learning = FluxLearning(app)
+
+    val records = File(app.noBackupFilesDir, "transfer-session")
+
+    val orders = FluxOrderStore(records)
+
+    private val main = Handler(Looper.getMainLooper())
+
+    private val controller: FluxTaskController
+        get() = FluxTaskRegistry.controller
+
+    @Volatile
+    private var job: Job? = null
+
+    /** Told on the main thread when a download ends. */
+    @Volatile
+    var screen: Screen? = null
+
+    /** Lets the service react at once instead of at its next poll. */
+    @Volatile
+    var onActivity: (() -> Unit)? = null
+
+    @Volatile
+    var lastOutcome: Outcome? = null
+        private set
+
+    // Changed only on the device's settings store.
+    @Volatile
+    private var maximumAutoWorkers = 16
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
+        // The default keeps only 5 idle connections, fewer than the
+        // number of workers.
+        .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
+        .also(configure)
+        .build()
+
+    private val h1Client by lazy {
+        client.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
+            .build()
+    }
+
+    private val maintenance = lazy {
+        try {
+            storage.maintain(oldSession())
+        } catch (e: Exception) {
+            journal("MAINTENANCE_FAILED", e.javaClass.simpleName)
+        }
+    }
+
+    init {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                maximumAutoWorkers = FluxSettingsStore
+                    .create(app).settings.first().maximumAutoWorkers
+            } catch (_: Exception) {
+                journal("SETTINGS_READ_FAILED", "ceiling=default16")
+            }
+        }
+    }
+
+    // ---- What a screen or the service may show ----
+
+    val activeOrder: FluxOrder?
+        get() = job?.takeIf { controller.active === it.task }?.order
+
+    val displayName: String?
+        get() = job?.named?.name ?: lastOutcome?.name
+
+    val status: String
+        get() = job?.status ?: "Ready"
+
+    /** Newest unfinished download that can continue. */
+    fun unfinished(): List<FluxPartialStore.Entry> {
+        val active = activeOrder?.url
+        return partials.entries().filter { it.url != active }
+    }
+
+    /** Settings of the last attempt for [entry], if remembered. */
+    fun orderFor(entry: FluxPartialStore.Entry): FluxOrder {
+
+        val last = orders.load()?.order?.takeIf { it.url == entry.url }
+
+        return (last ?: FluxOrder(entry.url)).copy(link = entry.link)
+    }
+
+    // ---- Unfinished file of the older app ----
+
+    /**
+     * An unfinished download from app versions that saved progress
+     * without flushing the data first, and sometimes listed parts
+     * that never arrived. It cannot be continued safely, so it is
+     * downloaded again. Its file stays until the user deletes it.
+     */
+    fun oldSession(): FluxTransferSession? =
+        FluxTransferSessionStore.load(records)
+            ?: FluxTransferSessionStore.load(
+                records, FluxTransferSessionStore.RETIRED_NAME
+            )
+
+    fun deleteOldSession() {
+
+        val old = oldSession() ?: return
+
+        File(partials.directory, old.stageFileName).delete()
+
+        old.destinationUri?.let {
+            runCatching { storage.discard(Uri.parse(it)) }
+        }
+
+        FluxTransferSessionStore.clear(records)
+        File(records, FluxTransferSessionStore.RETIRED_NAME).delete()
+    }
+
+    // ---- Commands ----
+
+    /** Starts or continues [order]. Returns a reason if it cannot. */
+    fun start(order: FluxOrder): String? {
+
+        if (controller.active != null) return "A download is running"
+
+        val url = parse(order.link) ?: return "Invalid HTTPS URL"
+
+        if (
+            order.expectedHash.isNotEmpty() &&
+            !FluxGuard.validHash(order.expectedHash)
+        ) return "Invalid SHA-256: expected 64 hex characters"
+
+        if (!partials.acquire(order.url)) {
+            return "The previous attempt is still stopping. Try again."
+        }
+
+        val network = learning.network()
+
+        val decision = learning.decide(
+            url.host,
+            network,
+            order.transport,
+            order.workers,
+            maximumAutoWorkers
+        )
+
+        val stats = FluxTransportStats()
+
+        lateinit var current: Job
+
+        val task = controller.start(
+            FluxTaskConfig(
+                client = (
+                    if (decision.transport == 1) h1Client else client
+                    ).newBuilder().eventListener(stats).build(),
+                learnedWorkers = decision.workers,
+                maximumAutoWorkers = maximumAutoWorkers,
+                recovery = object : FluxRecovery {
+
+                    override val relinked = order.relinked
+
+                    override fun load() = partials.load(order.url)
+
+                    override fun reopen(
+                        response: Response,
+                        size: Long
+                    ) = open(current, response, size, false)
+
+                    override fun save(snapshot: FluxSnapshot) =
+                        partials.save(
+                            order.url,
+                            snapshot,
+                            FluxPartialStore.Place(
+                                order.link.takeIf { it != order.url },
+                                current.destination?.toString()
+                            )
+                        )
+
+                    override fun clear() = partials.forget(order.url)
+                }
+            )
+        )
+
+        current = Job(
+            order,
+            url,
+            task,
+            decision,
+            network,
+            stats,
+            partials.entry(order.url)
+                ?.place?.destination?.let { Uri.parse(it) }
+        )
+
+        job = current
+        lastOutcome = null
+
+        runCatching { orders.save(order, true) }
+
+        // No longer offered first, but still listed.
+        FluxTransferSessionStore.retire(records)
+
+        journal(
+            "TRANSFER_START",
+            "host=${url.host} relinked=${order.relinked} " +
+                "saved=${partials.load(order.url)?.completed ?: 0L}"
+        )
+
+        // The service only learns the file name, never the address.
+        try {
+            app.startForegroundService(
+                FluxTransferService.startIntent(app, current.named.name)
+            )
+        } catch (e: Exception) {
+            journal("SERVICE_START_FAILED", e.javaClass.simpleName)
+        }
+
+        Thread({ run(current) }, "flux-transfer").start()
+
+        return null
+    }
+
+    fun pause() {
+        controller.active?.pause()
+        job?.let { runCatching { orders.save(it.order, false) } }
+        onActivity?.invoke()
+    }
+
+    fun resume() {
+        controller.active?.resume()
+        job?.let { runCatching { orders.save(it.order, true) } }
+        onActivity?.invoke()
+    }
+
+    /** Stops the download. Progress is kept unless [discard]. */
+    fun stop(discard: Boolean) {
+
+        job?.discard = discard
+
+        controller.cancelActive()
+    }
+
+    /** Continues after Android ended and restarted the app. */
+    fun continueInterrupted(): Boolean {
+
+        if (controller.active != null) return false
+
+        val stored = orders.load()?.takeIf { it.running }
+            ?: return false
+
+        val entry = partials.entry(stored.order.url)
+
+        return start(
+            entry?.let { orderFor(it) } ?: stored.order
+        ) == null
+    }
+
+    /** Deletes an unfinished download. The user must have agreed. */
+    fun delete(url: String): Boolean {
+
+        if (!partials.acquire(url)) return false
+
+        return try {
+            partials.discard(url)
+            true
+        } catch (_: IOException) {
+            false
+        } finally {
+            partials.release(url)
+        }
+    }
+
+    /** Runs start-up cleaning once. Do not call on the main thread. */
+    fun maintain() = maintenance.value
+
+    /** Corrects a network callback that was missed. */
+    fun refreshNetwork() {
+
+        val current = job ?: return
+
+        current.task.holdForNetwork(
+            !FluxNetworkMonitor.snapshotOf(
+                app.getSystemService(ConnectivityManager::class.java)
+            ).available
+        )
+    }
+
+    fun journal(event: String, detail: String = "") {
+        FluxLifecycleJournal.append(records, event, detail)
+    }
+
+    // ---- One download ----
+
+    private fun run(job: Job) {
+
+        maintain()
+
+        val monitor = FluxNetworkMonitor(app, FluxNetworkAuthority()) {
+            available ->
+            job.task.holdForNetwork(!available)
+            if (available) onActivity?.invoke()
+        }
+
+        var outcome = Outcome(
+            job.order.url, false, false, false,
+            "Download failed", "", job.named.name, ""
+        )
+
+        try {
+
+            monitor.start()
+
+            val request = Request.Builder()
+                .url(job.url)
+                .header("Accept-Encoding", "identity")
+                .header("Accept", "*/*")
+                .header("User-Agent", USER_AGENT)
+                .build()
+
+            val result = job.task.download(
+                request, job.order.workers
+            ) { response, size ->
+                open(job, response, size, true)
+            }
+
+            job.status = "Checking and saving..."
+
+            outcome = publish(job, result)
+
+        } catch (e: Exception) {
+
+            outcome = failed(job, e)
+
+        } finally {
+
+            monitor.stop()
+
+            job.channel?.let { runCatching { it.close() } }
+
+            partials.release(job.order.url)
+
+            controller.finish(job.task)
+
+            if (this.job === job) this.job = null
+
+            lastOutcome = outcome
+
+            val ended = outcome
+
+            main.post {
+
+                val visible = screen
+
+                if (visible != null) {
+                    visible.onEnded(ended)
+                } else if (ended.drains) {
+                    startNextQueued()
+                }
+
+                onActivity?.invoke()
+            }
+        }
+    }
+
+    /** Used when no screen exists. A visible screen does this itself. */
+    private fun startNextQueued() {
+
+        if (controller.active != null) return
+
+        val queue = FluxTransferQueueStore.load(records)
+        val next = queue.firstOrNull() ?: return
+
+        if (
+            start(
+                FluxOrder(next.url, expectedHash = next.expectedHash)
+            ) == null
+        ) {
+            runCatching {
+                FluxTransferQueueStore.save(records, queue.drop(1))
+            }
+        }
+    }
+
+    private fun strategy(): FluxStorageStrategy {
+
+        val direct = FluxDirectDestination.isCapable(app)
+
+        return FluxStoragePlanner.choose(
+            FluxStorageCapabilities(
+                applicationOwned = true,
+                pendingVisibilitySupported = direct,
+                randomAccessVerified = direct,
+                truncationVerified = direct,
+                reopeningVerified = direct,
+                durabilitySupported = direct,
+                recoveryReferencePersistable = direct,
+                destinationReadbackSupported = direct
+            )
+        )
+    }
+
+    private fun open(
+        job: Job,
+        response: Response,
+        size: Long,
+        fresh: Boolean
+    ): FileChannel {
+
+        job.channel?.close()
+        job.channel = null
+
+        job.response = response
+        job.size = size
+
+        job.named = FluxNaming.fromHeaders(
+            response.header("Content-Disposition"),
+            response.header("Content-Type"),
+            response.request.url.toString(),
+            job.url.toString()
+        )
+
+        if (fresh) {
+            // Only a new response starts at the first byte.
+            job.named = FluxNaming.corrected(
+                job.named,
+                runCatching {
+                    response.peekBody(512L).bytes()
+                }.getOrNull()
+            )
+        }
+
+        // A continued file stays where its first bytes are.
+        val direct = when {
+            job.destination != null -> true
+            fresh -> strategy() ==
+                FluxStorageStrategy.DIRECT_PENDING_DESTINATION
+            else -> false
+        }
+
+        // Truncating first means replaced data is not counted twice.
+        val channel = if (direct) {
+
+            val uri = job.destination
+                ?: storage.createDestination(
+                    job.named.name, job.named.mime
+                ).also { job.destination = it }
+
+            // An earlier private copy is being replaced.
+            if (fresh) partials.dataFile(job.order.url).delete()
+
+            storage.openDestination(uri, fresh)
+
+        } else {
+            storage.openPrivate(job.order.url, fresh)
+        }
+
+        job.channel = channel
+
+        if (size > 0L) {
+
+            val saved = if (fresh) {
+                0L
+            } else {
+                partials.load(job.order.url)?.completed ?: 0L
+            }
+
+            requireSpace(
+                if (direct) {
+                    FluxStorageStrategy.DIRECT_PENDING_DESTINATION
+                } else {
+                    FluxStorageStrategy.PRIVATE_STAGE
+                },
+                size - saved.coerceIn(0L, size),
+                size
+            )
+        }
+
+        job.status = if (direct) {
+            "Downloading to Downloads/Flux"
+        } else {
+            "Downloading to private storage first"
+        }
+
+        journal(
+            "OPEN",
+            "direct=$direct fresh=$fresh total=$size"
+        )
+
+        return channel
+    }
+
+    private fun requireSpace(
+        strategy: FluxStorageStrategy,
+        remaining: Long,
+        size: Long
+    ) {
+
+        val free = storage.freeBytes()
+
+        if (
+            FluxSpaceGate.decide(
+                strategy,
+                free.takeIf { it > 0L },
+                remaining,
+                size,
+                RESERVE
+            ) == FluxSpaceDecision.INSUFFICIENT
+        ) {
+            val needed = FluxSpaceGate.requiredBytes(
+                strategy, remaining, size, RESERVE
+            )
+            throw IOException(
+                "Not enough free space: needs about " +
+                    "${size(needed)}, only ${size(free)} free. " +
+                    "Free up space, then try again."
+            )
+        }
+    }
+
+    private fun head(input: InputStream): ByteArray {
+
+        val bytes = ByteArray(512)
+        var length = 0
+
+        while (length < bytes.size) {
+            val count = input.read(bytes, length, bytes.size - length)
+            if (count <= 0) break
+            length += count
+        }
+
+        return bytes.copyOf(length)
+    }
+
+    private fun stored(job: Job): InputStream =
+        job.destination?.let {
+            app.contentResolver.openInputStream(it)
+                ?: throw IOException("Cannot read the downloaded file")
+        } ?: FileInputStream(partials.dataFile(job.order.url))
+
+    private fun checkRunning(job: Job) {
+        if (job.task.isCancelled()) throw IOException("Cancelled")
+    }
+
+    /**
+     * Checks the stored file and makes it visible. The engine has
+     * already proven that no range is missing.
+     */
+    private fun publish(job: Job, result: FluxResult): Outcome {
+
+        val transferred = SystemClock.elapsedRealtime()
+
+        val channel = checkNotNull(job.channel)
+
+        // A failed flush or close means the data may not be stored.
+        channel.force(true)
+
+        val length = channel.size()
+
+        channel.close()
+        job.channel = null
+
+        if (
+            length != result.bytes ||
+            (job.size > 0L && length != job.size)
+        ) throw IOException("Stored file has the wrong size")
+
+        checkRunning(job)
+
+        job.named = FluxNaming.corrected(
+            job.named, stored(job).use { head(it) }
+        )
+
+        val direct = job.destination
+
+        val uri = direct ?: storage.createDestination(
+            job.named.name, job.named.mime
+        )
+
+        try {
+
+            val integrity = if (direct != null) {
+                verify(job, result, null)
+            } else {
+                storage.openDestination(uri, true).use { copy ->
+                    verify(
+                        job,
+                        result,
+                        java.nio.channels.Channels.newOutputStream(copy)
+                    ).also { copy.force(true) }
+                }
+            }
+
+            val size = app.contentResolver
+                .openFileDescriptor(uri, "r")
+                ?.use { it.statSize }
+
+            if (size != result.bytes) {
+                throw IOException("Published file has the wrong size")
+            }
+
+            checkRunning(job)
+
+            job.task.beginPublish()
+
+            val name = makeVisible(uri, job.named)
+
+            return published(job, result, integrity, name, transferred)
+
+        } catch (e: Exception) {
+
+            // The copy can be made again. Direct data cannot.
+            if (direct == null) {
+                runCatching {
+                    app.contentResolver.delete(uri, null, null)
+                }
+            }
+
+            throw e
+        }
+    }
+
+    private fun verify(
+        job: Job,
+        result: FluxResult,
+        output: java.io.OutputStream?
+    ): IntegrityResult {
+
+        val integrity = stored(job).use {
+            FluxGuard.verify(
+                it,
+                job.named.name,
+                FluxGuard.publicationExpectedSize(
+                    job.size, result.bytes
+                ),
+                job.order.expectedHash,
+                output
+            ) { job.task.isCancelled() }
+        }
+
+        val stated = job.response
+            ?.let { FluxServerChecksum.sha256(it::header) }
+
+        if (stated != null && stated != integrity.sha256) {
+            throw IOException(
+                "The file does not match the server's checksum. " +
+                    "It was not saved. Delete it and download again."
+            )
+        }
+
+        return integrity
+    }
+
+    private fun makeVisible(uri: Uri, named: FluxNaming.Named): String {
+
+        fun update(name: String): Boolean = try {
+            app.contentResolver.update(
+                uri,
+                ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, named.mime)
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                },
+                null,
+                null
+            ) == 1
+        } catch (_: IllegalStateException) {
+            // Another file already has this name.
+            false
+        }
+
+        if (
+            !update(named.name) &&
+            !update(FluxStorage.unique(named.name))
+        ) throw IOException("Cannot save to Downloads")
+
+        return app.contentResolver.query(
+            uri,
+            arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+            null, null, null
+        )?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        } ?: named.name
+    }
+
+    private fun published(
+        job: Job,
+        result: FluxResult,
+        integrity: IntegrityResult,
+        name: String,
+        transferred: Long
+    ): Outcome {
+
+        val task = job.task
+
+        runCatching {
+            // The saved file is now the user's: only forget it.
+            if (job.destination != null) {
+                partials.forget(job.order.url)
+            } else {
+                partials.discard(job.order.url)
+            }
+        }
+
+        orders.clear()
+
+        runCatching {
+            FluxDownloadHistoryStore.append(
+                records,
+                FluxHistoryEntry(
+                    url = job.order.url,
+                    displayName = name,
+                    bytes = result.bytes,
+                    sha256 = integrity.sha256,
+                    completedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+
+        task.finish()
+
+        val now = SystemClock.elapsedRealtime()
+
+        fun average(until: Long) = FluxSessionSpeed.average(
+            result.bytes,
+            task.resumedBytes,
+            (until - job.started).coerceAtLeast(1L)
+        )
+
+        val transport = FluxProtocolAttribution
+            .learningTransport(result.negotiatedProtocol)
+
+        // A resumed or interrupted run does not measure how well a
+        // number of connections performs.
+        if (task.resumedBytes == 0L && !task.interrupted) {
+            runCatching {
+                learning.record(
+                    job.url.host,
+                    job.network,
+                    if (transport >= 1) {
+                        transport
+                    } else {
+                        job.decision.transport
+                    },
+                    result.dominantWorkers.coerceIn(1, 16),
+                    result.bytes,
+                    average(transferred),
+                    task.retries.get(),
+                    (transferred - job.started).coerceAtLeast(1L),
+                    transport >= 1 && result.dominantShare >= 0.50
+                )
+            }
+        }
+
+        journal("PUBLISHED", "bytes=${result.bytes}")
+
+        fun stamp(ms: Long) = if (ms < 0L) "--" else "$ms ms"
+
+        return Outcome(
+            url = job.order.url,
+            published = true,
+            discarded = false,
+            stopped = false,
+            message = if (job.order.expectedHash.isNotEmpty()) {
+                "Completed • SHA-256 matched"
+            } else {
+                "Completed • Size checked"
+            },
+            details = "Downloads/Flux/$name",
+            name = name,
+            report = common(job) +
+                "\nTransfer average: " +
+                "${size(average(transferred).toLong())}/s" +
+                "\nPeak connections target: ${result.workers}" +
+                "\nMost used connections: ${result.dominantWorkers}" +
+                "\nTail splits: ${task.tailSplits.get()}" +
+                "\nRollbacks: ${task.rollbacks}" +
+                "\nRepeated bytes: ${size(
+                    (
+                        task.metrics.payloadBytes.get() -
+                            (result.bytes - task.resumedBytes)
+                        ).coerceAtLeast(0L)
+                )}" +
+                "\nFlushes: ${task.flushes} " +
+                "(${task.flushMillis} ms)" +
+                "\nStart: probe ${stamp(result.startupProbeMs)}, " +
+                "first data ${stamp(result.startupFirstWorkerMs)}, " +
+                "8 connections ${stamp(result.startupEightWorkersMs)}" +
+                "\nType: ${integrity.signature}" +
+                "\nChecking and saving: ${now - transferred} ms",
+            sha256 = integrity.sha256,
+            average = average(now),
+            seconds = (now - job.started) / 1000.0
+        )
+    }
+
+    /** Facts for Diagnostics. Never the address of the file. */
+    private fun common(job: Job): String {
+
+        val task = job.task
+
+        return "Host: ${job.url.host}" +
+            "\nNetwork: ${job.network}" +
+            "\nProtocol: ${task.negotiatedProtocol}" +
+            "\nSelection: ${job.decision.reason}" +
+            "\nMode: ${task.mode}" +
+            "\nExpected bytes: ${task.total}" +
+            "\nReceived bytes: ${task.downloaded.get()}" +
+            "\nContinued from: ${task.resumedBytes}" +
+            "\nInterrupted: ${task.interrupted}" +
+            "\nDirect saving: ${job.destination != null}" +
+            "\nRequests: ${task.metrics.rangeRequests.get()}" +
+            "\nRetries: ${task.retries.get()}" +
+            "\nStalls: ${task.metrics.stalls.get()}" +
+            "\n" + job.stats.report()
+    }
+
+    private fun failed(job: Job, e: Exception): Outcome {
+
+        val task = job.task
+        val url = job.order.url
+        val stopped = task.isCancelled()
+
+        runCatching { job.channel?.close() }
+        job.channel = null
+
+        if (
+            !stopped && !task.interrupted &&
+            (
+                e is java.net.SocketTimeoutException ||
+                    e is java.net.SocketException ||
+                    e is java.io.EOFException
+                )
+        ) {
+            runCatching {
+                val transport = FluxProtocolAttribution
+                    .learningTransport(task.negotiatedProtocol)
+
+                if (transport >= 1) {
+                    learning.failure(
+                        job.url.host,
+                        job.network,
+                        transport,
+                        job.decision.workers
+                    )
+                }
+            }
+        }
+
+        val discard = (stopped && job.discard) ||
+            (e is FluxRejectedException &&
+                task.downloaded.get() < VALUABLE)
+
+        var kept = if (discard) null else partials.load(url)
+
+        val cleaned = runCatching {
+
+            // Without a journal the bytes can never be continued.
+            if (kept == null && !unreadable(url)) {
+
+                partials.discard(url)
+
+                job.destination?.let { storage.discard(it) }
+            }
+        }
+
+        if (discard && cleaned.isFailure) kept = partials.load(url)
+
+        if (discard && cleaned.isSuccess) {
+            orders.clear()
+        } else {
+            runCatching { orders.save(job.order, false) }
+        }
+
+        journal(
+            "TRANSFER_ENDED",
+            "cause=${e.javaClass.simpleName} stopped=$stopped " +
+                "discard=$discard kept=${kept?.completed ?: 0L}"
+        )
+
+        val message = when {
+            stopped && kept != null -> "Stopped; progress saved"
+            stopped -> "Cancelled"
+            else -> e.message ?: e.javaClass.simpleName
+        }
+
+        return Outcome(
+            url = url,
+            published = false,
+            discarded = stopped && discard,
+            stopped = stopped,
+            message = message,
+            details = when {
+                cleaned.isFailure ->
+                    "Some unfinished data could not be removed"
+
+                kept == null -> "Download not completed"
+
+                kept.missing.isEmpty() ->
+                    "Fully downloaded but not saved to Downloads. " +
+                        "Tap Resume Download to try again."
+
+                else ->
+                    "${size(kept.completed)} of ${size(kept.size)} " +
+                        "saved. Tap Resume Download to continue."
+            },
+            name = job.named.name,
+            report = common(job) +
+                "\nFailure: ${e.javaClass.simpleName}" +
+                "\nReason: $message"
+        )
+    }
+
+    /** True if progress exists but its file cannot be opened now. */
+    private fun unreadable(url: String): Boolean =
+        partials.recorded().any { it.url == url } &&
+            partials.entry(url) == null
+}

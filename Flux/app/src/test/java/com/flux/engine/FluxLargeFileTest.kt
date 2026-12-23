@@ -69,96 +69,111 @@ class FluxLargeFileTest {
     fun fiftyGigabytesNeedFewRequestsAndExactCoverage() {
 
         for (workers in listOf(1, 8, 16)) {
+            checkCoverage(50L * GB, workers, 100L..800L)
+        }
+    }
 
-            val size = 50L * GB
-            val clock = AtomicLong(0L)
+    @Test
+    fun twentyAndHundredGigabytesNeedFewRequestsAndExactCoverage() {
 
-            val scheduler = FluxScheduler(
-                0L,
-                size,
-                workers,
-                workers,
-                false,
-                clock::get
-            )
+        checkCoverage(20L * GB, 8, 40L..400L)
+        checkCoverage(100L * GB, 8, 200L..1600L)
+    }
 
-            val leases = arrayOfNulls<FluxLease>(workers)
-            val covered = mutableListOf<Segment>()
+    private fun checkCoverage(
+        size: Long,
+        workers: Int,
+        expected: LongRange
+    ) {
+
+        val clock = AtomicLong(0L)
+
+        val scheduler = FluxScheduler(
+            0L,
+            size,
+            workers,
+            workers,
+            false,
+            clock::get
+        )
+
+        val leases = arrayOfNulls<FluxLease>(workers)
+        val covered = mutableListOf<Segment>()
+
+        for (worker in 0 until workers) {
+            leases[worker] = scheduler.acquire(worker)
+        }
+
+        // Each worker moves 5 MB per simulated second.
+        while (leases.any { it != null }) {
+
+            clock.addAndGet(SECOND)
 
             for (worker in 0 until workers) {
-                leases[worker] = scheduler.acquire(worker)
-            }
 
-            // Each worker moves 5 MB per simulated second.
-            while (leases.any { it != null }) {
+                val lease = leases[worker] ?: continue
 
-                clock.addAndGet(SECOND)
+                val part = scheduler.reserve(lease, 5_000_000)
 
-                for (worker in 0 until workers) {
+                scheduler.committed(lease, part.second, 0L)
 
-                    val lease = leases[worker] ?: continue
-
-                    val part = scheduler.reserve(lease, 5_000_000)
-
-                    scheduler.committed(lease, part.second, 0L)
-
-                    if (part.second > 0) {
-                        covered.add(
-                            Segment(
-                                part.first,
-                                part.first + part.second
-                            )
+                if (part.second > 0) {
+                    covered.add(
+                        Segment(
+                            part.first,
+                            part.first + part.second
                         )
-                    }
+                    )
+                }
 
-                    if (lease.remaining == 0L) {
+                if (lease.remaining == 0L) {
 
-                        scheduler.complete(lease)
+                    scheduler.complete(lease)
 
-                        leases[worker] =
-                            if (scheduler.missing().isEmpty()) {
-                                null
-                            } else if (
-                                scheduler.missing().sumOf {
-                                    it.length
-                                } < workers * 16L * MIB
-                            ) {
-                                // acquire() may wait here, which a
-                                // single-threaded test cannot do.
-                                drain(scheduler, leases, covered)
-                                null
-                            } else {
-                                scheduler.acquire(worker)
-                            }
-                    }
+                    leases[worker] =
+                        if (scheduler.missing().isEmpty()) {
+                            null
+                        } else if (
+                            scheduler.missing().sumOf {
+                                it.length
+                            } < workers * 16L * MIB
+                        ) {
+                            // acquire() may wait here, which a
+                            // single-threaded test cannot do.
+                            drain(scheduler, leases, covered, size)
+                            null
+                        } else {
+                            scheduler.acquire(worker)
+                        }
                 }
             }
-
-            var end = 0L
-
-            for (part in covered.sortedBy { it.start }) {
-                assertEquals(end, part.start)
-                end = part.endExclusive
-            }
-
-            assertEquals(size, end)
-
-            assertTrue(scheduler.missing().isEmpty())
-
-            // Before this policy: at least 5,960 requests.
-            val requests = scheduler.issued()
-
-            assertTrue(
-                "workers=$workers requests=$requests",
-                requests in 100L..800L
-            )
         }
+
+        var end = 0L
+
+        for (part in covered.sortedBy { it.start }) {
+            assertEquals(end, part.start)
+            end = part.endExclusive
+        }
+
+        assertEquals(size, end)
+
+        assertTrue(scheduler.missing().isEmpty())
+
+        // Before this policy: at least 5,960 requests.
+        val requests = scheduler.issued()
+
+        assertTrue(
+            "workers=$workers requests=$requests",
+            requests in expected
+        )
     }
 
     private fun drain(
         scheduler: FluxScheduler,
         leases: Array<FluxLease?>,
-        covered: MutableList<Segment>
+        covered: MutableList<Segment>,
+        size: Long
     ) {
 
         for (worker in leases.indices) {
@@ -175,7 +190,7 @@ class FluxLargeFileTest {
 
                     if (
                         scheduler.missing().none {
-                            it.endExclusive == 50L * GB
+                            it.endExclusive == size
                         } || scheduler.unassigned() == 0L
                     ) break
 
@@ -195,6 +210,39 @@ class FluxLargeFileTest {
 
             leases[worker] = null
         }
+    }
+
+    @Test
+    fun aServerThatRefusesConnectionsGetsFewer() {
+
+        val clock = AtomicLong(SECOND)
+
+        val scheduler = FluxScheduler(
+            0L, 3L * GB, 8, 8, false, clock::get
+        )
+
+        // Refused together, so they count once.
+        repeat(3) { scheduler.backoff(2_000L) }
+
+        assertEquals(8, scheduler.workerTarget())
+
+        // Much later: again a single refusal.
+        clock.addAndGet(60L * SECOND)
+        scheduler.backoff(2_000L)
+
+        assertEquals(8, scheduler.workerTarget())
+
+        clock.addAndGet(3L * SECOND)
+        repeat(3) { scheduler.backoff(2_000L) }
+
+        assertEquals(7, scheduler.workerTarget())
+
+        repeat(20) {
+            clock.addAndGet(3L * SECOND)
+            scheduler.backoff(2_000L)
+        }
+
+        assertEquals(1, scheduler.workerTarget())
     }
 
     @Test

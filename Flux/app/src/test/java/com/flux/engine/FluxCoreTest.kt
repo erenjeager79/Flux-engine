@@ -92,6 +92,27 @@ class FluxCoreTest {
     }
 
     @Test
+    fun oversizedRetryAfterFallsThroughToExponential() {
+
+        // Beyond Long range: must not overflow-throw or wrap;
+        // falls through to the bounded exponential base.
+        val value = FluxRetry.delay(
+            "99999999999999999999999999",
+            0
+        )
+
+        assertTrue(value in 400L..599L)
+    }
+
+    @Test
+    fun negativeAttemptIsClamped() {
+
+        val value = FluxRetry.delay(null, -5)
+
+        assertTrue(value in 400L..599L)
+    }
+
+    @Test
     fun bufferPoolReturnsCorrectSize() {
 
         val buffer = FluxBuffers.acquire()

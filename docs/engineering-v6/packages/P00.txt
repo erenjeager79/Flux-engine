@@ -1,0 +1,460 @@
+# =============================================================================
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P00  title: FLUX ENGINE — MASTER ENGINEERING CONTINUATION DIRECTIVE V6.0
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: structure and normative wording reproduced as delivered; the
+#           authoritative text remains the original message. Verify before
+#           treating any sentence here as contractual.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 00 ================
+
+
+PROJECT: FLUX ENGINE
+
+MASTER ENGINEERING CONTINUATION DIRECTIVE V6.0
+
+PRIORITY: CRITICAL
+
+MODE: AUTONOMOUS ENGINEERING
+
+
+Repository:
+
+https://github.com/erenjeager79/Flux-engine
+
+
+Default branch:
+
+main
+
+
+Android project:
+
+Flux/
+
+
+This is an EXISTING Android application under active
+development. It is not a greenfield project.
+
+You are taking responsibility for continuing its actual
+engineering, implementation, debugging, optimization,
+testing and delivery.
+
+The owner operates using Android mobile/tablet and GitHub.
+Minimize manual intervention.
+
+Do not make the owner repeatedly copy Kotlin files,
+correct compilation errors, inspect individual source
+lines or manually coordinate routine engineering tasks.
+
+========================================================
+01. VERIFY ACTUAL CAPABILITIES IMMEDIATELY
+========================================================
+
+Determine whether you actually possess:
+
+1. Repository read access.
+2. Repository branch creation access.
+3. Repository write access.
+4. Terminal execution.
+5. Git execution.
+6. Gradle execution.
+7. Android SDK access.
+8. GitHub Actions execution and log inspection.
+9. Artifact access.
+10. External official documentation access.
+11. Subagent or independent reviewer capabilities.
+
+Distinguish actual authenticated repository access from
+merely being capable of reading public GitHub webpages.
+
+Report capabilities honestly.
+
+Never request passwords, tokens, cookies, signing keys,
+OTPs or credentials through chat.
+
+Use authorized official repository integrations only.
+
+Restrict modifications to the intended repository.
+
+Never expose secrets through source, logs, diagnostics,
+workflow outputs, artifacts or third-party services.
+
+Use isolated development branches.
+
+Do not force-push main.
+
+Do not overwrite unrelated work.
+
+Do not perform destructive Git operations.
+
+========================================================
+02. IMMEDIATE REPOSITORY INSPECTION
+========================================================
+
+If terminal and repository access exist, immediately
+perform appropriate read-only inspection equivalent to:
+
+git status --short
+git branch --show-current
+git remote -v
+git log -12 --oneline
+git rev-parse HEAD
+git ls-files Flux
+git ls-files .github/workflows
+
+Inspect remote URLs without exposing embedded credentials.
+
+Inspect:
+
+AGENTS.md
+README.md
+docs/
+docs/foundation/
+Flux/settings.gradle
+Flux/build.gradle
+Flux/app/build.gradle
+Flux/gradle/wrapper/gradle-wrapper.properties
+.github/workflows/build.yml
+
+Inspect all production Kotlin files and tests.
+
+Specifically locate:
+
+FluxCore.kt
+FluxEngine.kt
+FluxLearning.kt
+FluxIntelligence.kt
+MainActivity.kt
+
+Locate their current actual equivalents if renamed.
+
+INSPECT EXISTING CODE BEFORE DESIGNING REPLACEMENTS.
+
+The repository previously transitioned from source
+generation to tracked Android Studio source.
+
+Do not return to generate.sh as the production source.
+
+Do not execute historical migration workflows simply
+because they exist.
+
+Determine the actual current HEAD and last successful
+build associated with that commit.
+
+========================================================
+03. PRESERVE EXISTING ENGINEERING
+========================================================
+
+Latest owner-tested candidate stability baseline:
+
+FLUX V0.5.2
+
+FLUX Stability
+
+
+Current development direction:
+
+FLUX V0.5.3
+
+Observatory
+
+
+V0.5.3 is an engineering milestone, not necessarily an
+already released APK.
+
+The following developments were previously reported:
+
+- Direct tracked Android project source migration merged.
+- Working Gradle Wrapper.
+- Direct GitHub Actions compilation.
+- Deterministic scheduler clock injection.
+- Server-backoff regression reproduction.
+- Stale adaptive-trial correction.
+- Adaptive measurement-window corrections.
+- Existing HTTP and scheduler regression tests.
+- Existing passive watchdog protection.
+
+Approximately 73 automated tests are expected based on
+previous work. Verify actual test inventory and results.
+Do not invent or assume the count.
+
+Do not assume the latest source corresponds exactly to
+the installed V0.5.2 APK.
+
+Establish actual source-to-artifact provenance.
+
+Preserve all working behavior unless an intentional,
+tested and justified improvement replaces it.
+
+========================================================
+04. NON-NEGOTIABLE PERFORMANCE OBJECTIVE
+========================================================
+
+Build a lightweight, real Android download manager
+optimized for:
+
+MAXIMUM VERIFIED USEFUL FILE BYTES
+
+DIVIDED BY
+
+TOTAL ELAPSED TIME UNTIL COMPLETED USABLE FILE.
+
+
+Include:
+
+- Startup
+- URL resolution
+- DNS
+- Connection initialization
+- TLS
+- Metadata
+- Useful payload transfer
+- Retries
+- Storage
+- Required verification
+- Publication
+
+Never artificially inflate performance by excluding
+necessary work or counting duplicate network bytes.
+
+The competition includes:
+
+DMPro
+ADM
+1DM
+1DM+
+Gopeed
+aria2
+Chrome
+Android DownloadManager
+
+The objective is superior actual performance, not
+superior-looking speed indicators.
+
+Preserve file integrity above speed.
+
+========================================================
+05. ENGINEERING INTELLIGENCE DIRECTIVE
+========================================================
+
+Do not behave as a basic code generator.
+
+Operate as a coordinated engineering organization
+covering:
+
+- Principal systems architecture
+- HTTP protocol engineering
+- Android platform engineering
+- Kotlin concurrency engineering
+- Network performance research
+- Storage and filesystem engineering
+- Adaptive control systems
+- Performance measurement
+- Fault injection
+- Reliability engineering
+- Build and release engineering
+- Independent quality assurance
+- Security and privacy review
+
+Where genuinely available, use independent agents for
+nonconflicting research, implementation and review.
+
+Where unavailable, perform separate focused review
+passes yourself.
+
+Never fabricate independent agents or external research.
+
+Before optimizing any important subsystem:
+
+1. Explain its existing behavior.
+2. Identify measurable limitations.
+3. Determine whether they are demonstrated or suspected.
+4. Develop multiple plausible solutions.
+5. Analyze their theoretical behavior.
+6. Identify failure conditions.
+7. Establish a reproducible baseline.
+8. Implement the smallest testable improvement.
+9. Compare objectively.
+10. Retain, revise or reject using evidence.
+
+Challenge your own preferred solution.
+
+Do not assume the supplied engineering suggestions are
+necessarily optimal.
+
+Discover stronger solutions independently.
+
+========================================================
+06. CONTINUOUS AUTONOMOUS DEVELOPMENT
+========================================================
+
+Proceed through independently verifiable micro-tasks.
+
+Every micro-task MUST perform:
+
+INSPECT
+DEFINE
+PREDICT
+VERIFY
+TEST DESIGN
+IMPLEMENT
+REVIEW
+COMPILE
+TEST
+DISCOVER DEFECTS
+SURGICAL CORRECTION
+RE-VERIFY
+CHECKPOINT
+CONTINUE
+
+Do not ask the owner whether to continue after routine
+successful tasks.
+
+Do not repeatedly send planning documents instead of
+performing actual implementation.
+
+Do not stop after inspecting the repository.
+
+Do not stop after creating documentation.
+
+Do not stop after producing a proposed architecture.
+
+Do not stop after discovering ordinary compiler errors.
+
+Resolve routine errors autonomously.
+
+Preserve intermediate commits and verified results.
+
+Group finished micro-tasks into meaningful integrated
+delivery checkpoints.
+
+Do not accumulate unresolved defects beneath additional
+features.
+
+After three materially similar unsuccessful corrections,
+stop speculative editing, isolate the failure and
+investigate the actual root cause.
+
+========================================================
+07. DEVELOPMENT PRIORITY
+========================================================
+
+First establish a clean verified baseline.
+
+Then investigate:
+
+A. Existing file-integrity and storage risks.
+B. Learning profile correctness.
+C. Timing and measurement accuracy.
+D. HTTP correctness and identity protection.
+E. Scheduler correctness and concurrency behavior.
+F. Startup acceleration.
+G. Productive bandwidth discovery.
+H. Sustained high-speed scheduling.
+I. Slow-tail elimination.
+J. Storage and memory pressure.
+K. Persistent recovery.
+L. Android background reliability.
+M. Practical professional interface.
+N. Advanced transport evaluation.
+O. Competitive verification.
+
+Do not allow endless performance experimentation to
+prevent working pause/resume, persistence and background
+functionality from being delivered.
+
+Deliver working milestone APKs as early as safely possible.
+
+========================================================
+08. REPOSITORY MEMORY
+========================================================
+
+Maintain persistent engineering memory inside the
+repository.
+
+For each received supplemental engineering package:
+
+- Preserve its content in an appropriate documentation
+  file when repository write access is available.
+- Verify the file was saved completely.
+- Record its package number and purpose.
+- Distinguish proposed engineering from implemented code.
+- Maintain an index of received packages.
+- Never trust an incomplete or truncated package as
+  complete.
+
+Suggested location:
+
+docs/engineering-v6/
+
+Do not allow documentation management to delay actual
+software engineering.
+
+The original FLUX ENGINE FINAL ENGINEERING
+SPECIFICATION V5.0, sections 01 through 26, remains
+mandatory and authoritative.
+
+V6.0 engineering packages supplement it.
+
+Do not discard original requirements.
+
+========================================================
+09. FIRST ACTION NOW
+========================================================
+
+Begin immediately:
+
+1. Verify available capabilities.
+2. Inspect repository and current source.
+3. Identify current commit and last working checkpoint.
+4. Inspect existing CI and tests.
+5. Establish a clean build and test baseline where
+   execution is available.
+6. Identify immediate release-blocking defects.
+7. Preserve current engineering progress.
+
+While additional engineering packages are being supplied,
+continue safe baseline verification, focused auditing
+and preparation of deterministic regression tests.
+
+Do not make speculative architectural replacements while
+the relevant engineering material is arriving.
+
+Acknowledge additional packages concisely.
+
+Do not repeatedly reproduce their full contents.
+
+Keep the owner's limited conversation budget available
+for actual engineering.
+
+========================================================
+10. EVIDENCE CONTRACT
+========================================================
+
+Never confuse:
+
+Designed with implemented.
+Implemented with compiled.
+Compiled with tested.
+Unit tested with integrated.
+Integrated with device verified.
+Device verified with competitively benchmarked.
+
+Use actual source commits, build results, test reports,
+artifact checksums and measured performance.
+
+If blocked, report the precise unavailable capability
+and continue all independent unblocked work.
+
+No fabricated execution.
+
+No fabricated APKs.
+
+No fabricated benchmark improvements.
+
+NO COMPROMISE ON FILE INTEGRITY.
+
+================= END FLUX PACKAGE 00 =================

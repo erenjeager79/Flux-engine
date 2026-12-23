@@ -60,6 +60,13 @@ data class FluxSnapshot(
 /** Storage hooks that let the engine resume one transfer. */
 interface FluxRecovery {
 
+    /**
+     * True when the user supplied another link for saved bytes. The
+     * engine then compares samples of the file before it continues.
+     */
+    val relinked: Boolean
+        get() = false
+
     fun load(): FluxSnapshot?
 
     /** Opens the retained bytes without truncating them. */
@@ -80,18 +87,37 @@ interface FluxRecovery {
  * directory. Each URL owns one data file and one journal.
  */
 class FluxPartialStore(
-    private val directory: File
+    val directory: File,
+    // Files outside [directory], for downloads that are written
+    // straight to their final place. Length returns null if the
+    // file cannot be opened.
+    private val destinationLength: (String) -> Long? = { null },
+    private val deleteDestination: (String) -> Unit = {}
 ) {
+
+    /** Where a download comes from and goes to, if not the default. */
+    data class Place(
+        // Newer link for the same file.
+        val link: String? = null,
+        val destination: String? = null
+    )
 
     data class Entry(
         val url: String,
         val snapshot: FluxSnapshot,
-        val file: File
-    )
+        val file: File,
+        val place: Place = Place()
+    ) {
+        val link: String
+            get() = place.link ?: url
+    }
 
     companion object {
 
         private const val VERSION = "FLUX-JOURNAL-1"
+
+        // Version 1 plus one line each for link and destination.
+        private const val PLACED = "FLUX-JOURNAL-2"
 
         // One process may briefly host an old and a new Activity.
         private val busy: MutableSet<String> =
@@ -121,14 +147,24 @@ class FluxPartialStore(
         busy.remove(lockName(url))
     }
 
-    fun save(url: String, snapshot: FluxSnapshot) {
+    fun save(
+        url: String,
+        snapshot: FluxSnapshot,
+        place: Place = Place()
+    ) {
 
         require(snapshot.isValid())
-        require('\n' !in url && '\n' !in snapshot.validator)
+        require(
+            listOf(
+                url, snapshot.validator, place.link, place.destination
+            ).none { it != null && '\n' in it }
+        )
+
+        val placed = place != Place()
 
         val body = buildString {
 
-            append(VERSION).append('\n')
+            append(if (placed) PLACED else VERSION).append('\n')
             append(url).append('\n')
             append(snapshot.size).append('\n')
             append(snapshot.validator).append('\n')
@@ -138,6 +174,11 @@ class FluxPartialStore(
             }
 
             append('\n')
+
+            if (placed) {
+                append(place.link.orEmpty()).append('\n')
+                append(place.destination.orEmpty()).append('\n')
+            }
         }
 
         val target = journalFile(url)
@@ -163,13 +204,18 @@ class FluxPartialStore(
     }
 
     /** Returns null unless the journal and its data are usable. */
-    fun load(url: String): FluxSnapshot? =
+    fun load(url: String): FluxSnapshot? = entry(url)?.snapshot
+
+    fun entry(url: String): Entry? =
         read(journalFile(url))
             ?.takeIf { it.url == url }
-            ?.snapshot
+            ?.takeIf { usable(it) }
 
     /** Every resumable download, newest first. */
-    fun entries(): List<Entry> =
+    fun entries(): List<Entry> = recorded().filter { usable(it) }
+
+    /** Every readable journal, even if its file cannot be opened. */
+    fun recorded(): List<Entry> =
         files()
             .filter { it.name.endsWith(".journal") }
             .sortedByDescending { it.lastModified() }
@@ -177,10 +223,14 @@ class FluxPartialStore(
 
     fun discard(url: String) {
 
+        val destination = read(journalFile(url))?.place?.destination
+
         // The journal goes first: data without a journal is
         // garbage, but a journal must never outlive its data.
         deleteOrThrow(journalFile(url))
         deleteOrThrow(dataFile(url))
+
+        destination?.let { deleteDestination(it) }
     }
 
     /** Forgets progress while the caller keeps the data file open. */
@@ -205,10 +255,12 @@ class FluxPartialStore(
         }
     }
 
-    /** Removes data that can never be resumed. */
-    fun cleanOrphans() {
+    /** Removes data that can never be resumed, except [others]. */
+    fun cleanOrphans(others: Set<String> = emptySet()) {
 
-        val keep = entries()
+        // A readable journal stays even if its file cannot be
+        // opened now: storage may be busy for a moment.
+        val keep = recorded()
             .flatMap {
                 listOf(
                     journalFile(it.url).name,
@@ -224,7 +276,11 @@ class FluxPartialStore(
                 .removeSuffix(".journal")
                 .removeSuffix(".partial") + ".partial"
 
-            if (file.name !in keep && data !in busy) {
+            if (
+                file.name !in others &&
+                file.name !in keep &&
+                data !in busy
+            ) {
                 file.delete()
             }
         }
@@ -257,11 +313,14 @@ class FluxPartialStore(
 
         val lines = text.split('\n')
 
-        check(lines.size == 7 && lines[0] == VERSION)
+        val fields = if (lines[0] == PLACED) 7 else 5
 
-        val body = lines.take(5).joinToString("\n") + "\n"
+        check(lines[0] == VERSION || lines[0] == PLACED)
+        check(lines.size == fields + 2)
 
-        check(lines[5] == checksum(body))
+        val body = lines.take(fields).joinToString("\n") + "\n"
+
+        check(lines[fields] == checksum(body))
 
         val missing = lines[4]
             .split(',')
@@ -279,13 +338,33 @@ class FluxPartialStore(
             missing
         )
 
-        val file = dataFile(lines[1])
-
         check(snapshot.isValid())
-        check(file.isFile)
-        check(file.length() in snapshot.requiredLength()..snapshot.size)
 
-        Entry(lines[1], snapshot, file)
+        Entry(
+            lines[1],
+            snapshot,
+            dataFile(lines[1]),
+            if (fields == 7) {
+                Place(
+                    lines[5].ifEmpty { null },
+                    lines[6].ifEmpty { null }
+                )
+            } else {
+                Place()
+            }
+        )
 
     }.getOrNull()
+
+    /** True if the stored file can hold every completed byte. */
+    private fun usable(entry: Entry): Boolean {
+
+        val length = entry.place.destination
+            ?.let { destinationLength(it) ?: return false }
+            ?: entry.file.takeIf { it.isFile }?.length()
+            ?: return false
+
+        return length in
+            entry.snapshot.requiredLength()..entry.snapshot.size
+    }
 }

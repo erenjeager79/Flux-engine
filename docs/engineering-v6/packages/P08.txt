@@ -1,0 +1,464 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P08  title: FLUX BUFFER — MEMORY, STORAGE AND BACKPRESSURE ENGINEERING (T08)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 08 ================
+
+FLUX BUFFER
+MEMORY, STORAGE AND BACKPRESSURE ENGINEERING
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T08
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Maximize useful transfer throughput while maintaining predictable application memory usage, correct writes, safe cancellation and storage responsiveness.
+
+Avoid unnecessary:
+- ByteArray allocations.
+- ByteBuffer wrapper allocations.
+- Memory copies.
+- Queue transfers.
+- Synchronization.
+- Garbage collection.
+- Context switching.
+- Unbounded write buffering.
+
+========================================================
+02. INVESTIGATE EXISTING BUFFER MANAGEMENT
+========================================================
+
+Previous implementation historically used:
+ArrayBlockingQueue.
+Approximately 20 available reusable buffers.
+Approximately 128 KiB per buffer.
+
+A poll-or-allocate design is not strictly bounded if empty-pool fallback allocates additional arrays.
+
+Inspect the current implementation.
+
+Determine actual maximum simultaneous ownership.
+
+Measure allocations per GiB transferred.
+
+Do not assume buffer allocation is a demonstrated bottleneck before measuring it.
+
+========================================================
+03. BUFFER MEMORY BUDGET
+========================================================
+
+Approximate application buffer memory:
+
+M = B * N
+
+Where:
+B = Buffer size.
+N = Simultaneously retained buffers.
+
+Examples:
+16 workers * 128 KiB = 2 MiB.
+16 workers * 256 KiB = 4 MiB.
+16 workers * 512 KiB = 8 MiB.
+
+Double buffering can approximately double this amount.
+
+These calculations exclude:
+- OkHttp and Okio buffers.
+- TLS buffers.
+- Socket buffers.
+- Android runtime overhead.
+- HTTP metadata.
+- Database structures.
+- Verification buffers.
+- UI memory.
+
+Measure actual memory pressure.
+
+========================================================
+04. REFERENCE STRICT BUFFER POOL
+========================================================
+
+package com.flux.engine
+
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.atomic.AtomicBoolean
+
+class FluxBoundedBuffers(
+    val capacity: Int,
+    val bufferBytes: Int
+) {
+
+    init {
+        require(capacity in 1..64)
+        require(bufferBytes in 16_384..524_288)
+    }
+
+    internal class Slot(val bytes: ByteArray) {
+        val view: ByteBuffer = ByteBuffer.wrap(bytes)
+    }
+
+    private val available = ArrayBlockingQueue<Slot>(capacity)
+
+    init {
+        repeat(capacity) {
+            available.add(Slot(ByteArray(bufferBytes)))
+        }
+    }
+
+    val availableCount: Int
+        get() = available.size
+
+    val allocatedBytes: Long
+        get() = capacity.toLong() * bufferBytes
+
+    fun tryAcquire(): Lease? {
+        val slot = available.poll() ?: return null
+        return Lease(slot)
+    }
+
+    inner class Lease internal constructor(
+        private val slot: Slot
+    ) : Closeable {
+
+        private val released = AtomicBoolean(false)
+
+        val bytes: ByteArray
+            get() {
+                check(!released.get())
+                return slot.bytes
+            }
+
+        fun writeView(length: Int): ByteBuffer {
+            check(!released.get())
+            require(length in 0..bufferBytes)
+
+            val view = slot.view
+            view.clear()
+            view.limit(length)
+
+            return view
+        }
+
+        override fun close() {
+            if (released.compareAndSet(false, true)) {
+                slot.view.clear()
+                check(available.offer(slot))
+            }
+        }
+    }
+}
+
+This is a proposed reference design.
+
+Lease use is restricted to one exclusive owner.
+
+A returned ByteArray or ByteBuffer must never be retained or used after lease closure.
+
+The AtomicBoolean prevents repeated lease release; it does not make concurrent buffer use safe.
+
+Do not release a buffer while a write still references it.
+
+Do not busy-spin when tryAcquire returns null.
+
+Coordinate availability through cancellable scheduling, worker permits or bounded waiting.
+
+Avoid constructing a new Lease for every network read.
+
+Prefer an appropriate lease lifetime per worker or transfer operation.
+
+Evaluate whether a simpler dedicated worker buffer is more efficient for the existing architecture.
+
+========================================================
+05. POSITIONAL WRITE CORRECTNESS
+========================================================
+
+FileChannel.write may write fewer bytes than requested.
+
+Never assume one write completes the entire buffer.
+
+Never mark bytes committed before the successful write.
+
+Proposed testable abstraction:
+
+package com.flux.engine
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+
+fun interface FluxPositionWriter {
+    fun write(buffer: ByteBuffer, position: Long): Int
+}
+
+class FluxChannelWriter(
+    private val channel: FileChannel
+) : FluxPositionWriter {
+
+    override fun write(buffer: ByteBuffer, position: Long): Int {
+        return channel.write(buffer, position)
+    }
+}
+
+object FluxWriteLoop {
+
+    fun writeFully(
+        writer: FluxPositionWriter,
+        buffer: ByteBuffer,
+        start: Long,
+        checkActive: () -> Unit,
+        committed: (Long, Int) -> Unit
+    ): Long {
+
+        require(start >= 0L)
+
+        require(buffer.remaining().toLong() <= Long.MAX_VALUE - start)
+
+        var position = start
+        var zeroWrites = 0
+
+        while (buffer.hasRemaining()) {
+
+            checkActive()
+
+            val before = buffer.position()
+            val remaining = buffer.remaining()
+
+            val written = writer.write(buffer, position)
+
+            if (
+                written < 0 ||
+                written > remaining ||
+                buffer.position() - before != written
+            ) {
+                throw IOException("Invalid positional write result")
+            }
+
+            if (written == 0) {
+                zeroWrites++
+
+                if (zeroWrites >= 3) {
+                    throw IOException("Storage made no write progress")
+                }
+
+                continue
+            }
+
+            zeroWrites = 0
+
+            committed(position, written)
+
+            position += written.toLong()
+        }
+
+        return position
+    }
+}
+
+The zero-progress threshold is a proposed initial policy.
+
+Evaluate appropriate bounded waiting and error treatment for actual storage implementations.
+
+The committed callback must not perform expensive Room transactions or network operations.
+
+Use generation-safe ownership coordination.
+
+A successful write is not necessarily durable storage.
+
+If cancellation races with an in-flight write:
+- Reconcile actual successful writes.
+- Do not release its reservation prematurely.
+- Do not permit stale publication.
+- Stop in-flight writers before file replacement.
+
+========================================================
+06. WRITE PATH ARCHITECTURE COMPETITION
+========================================================
+
+Compare three architectures.
+
+A. DIRECT WORKER POSITIONAL WRITES
+
+Network worker reads into its owned buffer.
+Network worker performs positional write.
+Worker reuses buffer.
+
+Benefits:
+Simple.
+Natural storage backpressure.
+Few memory copies.
+Low queue overhead.
+
+Risks:
+Network worker can wait on storage.
+Concurrent writes may serialize internally.
+
+B. BOUNDED STORAGE PIPELINE
+
+Network workers acquire buffers.
+Workers enqueue completed buffers.
+Storage writers consume buffers.
+Buffers return only after writes complete.
+
+Benefits:
+Possible overlap between network and storage.
+Explicit storage queue pressure.
+
+Risks:
+More memory.
+Additional coordination.
+Cancellation complexity.
+Ownership transfer complexity.
+Possible queue-induced latency.
+
+C. HYBRID LIMITED PIPELINE
+
+Use direct writes by default.
+Enable bounded overlap only when measured storage latency justifies it and correctness is established.
+
+Do not assume asynchronous storage is always faster.
+
+Benchmark before choosing.
+
+========================================================
+07. STORAGE PRESSURE SIGNALS
+========================================================
+
+Observe:
+Median positional write latency.
+P95 positional write latency.
+Maximum write delay.
+Bytes successfully written.
+Bytes waiting for storage.
+Buffer occupancy.
+Buffer acquisition wait.
+Storage synchronization duration.
+Storage free space.
+Storage-related failures.
+
+Estimate:
+
+StorageQueueSeconds = PendingStorageBytes / RecentSuccessfulWriteRate
+
+If sustained queue growth occurs:
+- Stop increasing network concurrency.
+- Investigate actual storage saturation.
+- Reduce new assignments if necessary.
+- Preserve already acquired data safely.
+- Avoid uncontrolled memory growth.
+
+Never diagnose network slowness solely from reduced payload throughput during storage pressure.
+
+========================================================
+08. BUFFER BENCHMARK MATRIX
+========================================================
+
+Compare:
+16 KiB.
+32 KiB.
+64 KiB.
+128 KiB.
+256 KiB.
+512 KiB.
+
+Test relevant workers:
+1.
+4.
+8.
+16.
+
+Measure:
+Verified completion time.
+CPU consumption.
+Allocation count.
+GC activity.
+Peak application memory.
+Write latency.
+Range throughput.
+Cancellation latency.
+Screen-off operation.
+
+Separate:
+Heap buffers.
+Direct buffers where justified.
+Reusable ByteBuffer wrappers.
+Okio interoperability.
+Direct worker storage.
+Bounded queued storage.
+
+Do not assume direct ByteBuffer improves performance when the networking layer provides ByteArray data.
+
+Avoid adding a memory copy merely to use direct buffers.
+
+========================================================
+09. STORAGE SYNCHRONIZATION
+========================================================
+
+Do not force storage synchronization after every small network buffer without evidence.
+
+Do not defer every durability operation until the entire download completes when persistent recovery is required.
+
+Separate:
+Network read size.
+Storage write size.
+HTTP range size.
+Recovery checkpoint interval.
+UI update interval.
+
+These are independent variables.
+
+Benchmark checkpoint strategies such as:
+Time-based.
+Byte-based.
+Combined time and byte thresholds.
+
+Checkpoint order:
+1. Collect eligible completed write intervals.
+2. Coordinate target checkpoint ownership.
+3. Establish required filesystem durability.
+4. Persist matching recoverable intervals transactionally.
+5. Publish checkpoint progress.
+
+Do not include writes that were not covered by the durability operation.
+
+========================================================
+10. REQUIRED REGRESSION TESTS
+========================================================
+
+Buffer pool:
+- Capacity cannot be exceeded.
+- Pool exhaustion does not allocate unlimited buffers.
+- Double close does not duplicate ownership.
+- Exception releases the buffer.
+- Cancellation releases eligible buffers.
+- In-flight writes retain ownership.
+- Repeated acquisition and release.
+- Multiple simultaneous transfer tasks.
+- No use after release.
+
+Write loop:
+- One-byte partial writes.
+- Random partial writes.
+- Zero-progress writes.
+- Storage error after partial progress.
+- Large offsets.
+- Overflow rejection.
+- Cancellation between writes.
+- No optimistic committed progress.
+
+Storage integration:
+- Low space.
+- Missing temporary file.
+- Revoked permission.
+- Interrupted publication.
+- Destination collision.
+- Process termination during checkpoint.
+
+Never publish incompletely written data.
+
+================= END FLUX PACKAGE 08 =================

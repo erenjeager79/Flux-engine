@@ -26,6 +26,9 @@ object FluxPolicy {
     fun score(profile: FluxProfile): Double {
 
         if (
+            !profile.speed.isFinite() ||
+            !profile.retries.isFinite() ||
+            profile.retries < 0.0 ||
             profile.speed <= 0.0 ||
             profile.samples <= 0
         ) {
@@ -53,7 +56,12 @@ object FluxPolicy {
     fun choose(
         profiles: List<FluxProfile>,
         requestedTransport: Int,
-        requestedWorkers: Int
+        requestedWorkers: Int,
+        // Round 12 (F5.3 wiring): persisted settings
+        // ceiling for Auto selection (SS11 ceiling
+        // semantics). Default preserves every existing
+        // call site and test.
+        maximumAutoWorkers: Int = 16
     ): FluxDecision {
 
         val allowed = profiles.filter {
@@ -89,7 +97,16 @@ object FluxPolicy {
             return FluxDecision(
                 selected.transport,
                 if (requestedWorkers == 0) {
-                    selected.workers.coerceIn(1, 8)
+                    // Round 12: was coerceIn(1, 8) — Auto
+                    // could never start above 8 workers
+                    // even with a measured 16-worker
+                    // profile. Aligned with the settings
+                    // ceiling default (maximumAutoWorkers
+                    // = 16).
+                    selected.workers.coerceIn(
+                        1,
+                        maximumAutoWorkers.coerceIn(1, 16)
+                    )
                 } else {
                     requestedWorkers
                 },
@@ -123,15 +140,26 @@ object FluxPolicy {
     }
 }
 
-class FluxMetrics {
+class FluxMetrics(
+    // F1.4: single monotonic origin for all metrics timing.
+    // Injectable for deterministic tests; production default is
+    // the monotonic nanoTime source. No wall-clock durations.
+    private val nanoTime: () -> Long = { System.nanoTime() }
+) {
 
-    private val started = System.nanoTime()
+    private val started = nanoTime()
 
     val rangeRequests = AtomicInteger(0)
     val stalls = AtomicInteger(0)
     val rescued = AtomicInteger(0)
 
     val payloadBytes = AtomicLong(0L)
+
+    // F3.5 (P06 SS10/SS14): payload read from the wire but not
+    // written because lease ownership was shortened (tail
+    // split) between read and reservation. Useful bytes are
+    // payloadBytes - discardedPayloadBytes.
+    val discardedPayloadBytes = AtomicLong(0L)
 
     val longestStall = AtomicLong(0L)
 
@@ -141,8 +169,41 @@ class FluxMetrics {
 
     private val actualPeak = AtomicInteger(0)
 
+    // F2.4 startup critical-path trace (P03 SS02, gate N-15):
+    // elapsed ms from metrics origin to three milestones.
+    // -1 means the milestone never happened (e.g. single-stream
+    // transfers never reach the parallel milestones); P03:
+    // unavailable milestones remain unavailable.
+    private val probeComplete = AtomicLong(-1)
+    private val firstProductive = AtomicLong(-1)
+    private val eighthActive = AtomicLong(-1)
+
+    fun markProbeComplete() {
+        probeComplete.compareAndSet(-1, elapsed())
+    }
+
+    fun markFirstProductive() {
+        firstProductive.compareAndSet(-1, elapsed())
+    }
+
+    fun markEighthActive() {
+        eighthActive.compareAndSet(-1, elapsed())
+    }
+
+    fun halfMs(): Long = half.get()
+
+    fun eightyFiveMs(): Long = eightyFive.get()
+
+    fun ninetyFiveMs(): Long = ninetyFive.get()
+
+    fun probeCompleteMs(): Long = probeComplete.get()
+
+    fun firstProductiveMs(): Long = firstProductive.get()
+
+    fun eighthActiveMs(): Long = eighthActive.get()
+
     fun elapsed(): Long {
-        return (System.nanoTime() - started) /
+        return (nanoTime() - started) /
             1_000_000L
     }
 
@@ -182,6 +243,22 @@ class FluxMetrics {
         }
     }
 
+    /**
+     * F1.5: discards milestone evidence from an abandoned
+     * attempt (e.g. range-rejected fallback to single-stream).
+     * Stale milestones must never contaminate the fallback
+     * attempt's measurements; later progress re-records them.
+     */
+    fun discardMilestones() {
+        half.set(-1)
+        eightyFive.set(-1)
+        ninetyFive.set(-1)
+        // F2.4: startup trace is attempt-scoped identically.
+        probeComplete.set(-1)
+        firstProductive.set(-1)
+        eighthActive.set(-1)
+    }
+
     fun recordStall(duration: Long) {
 
         stalls.incrementAndGet()
@@ -211,9 +288,13 @@ class FluxMetrics {
     }
 
     fun report(
-        usefulBytes: Long,
-        transferMs: Long
+        usefulBytes: Long
     ): String {
+
+        // F1.4: milestones and total share this metrics origin.
+        // (Previously a caller-supplied transferMs from a
+        // different clock origin was subtracted from them.)
+        val transferMs = elapsed()
 
         val p85 = eightyFive.get()
         val p95 = ninetyFive.get()
@@ -245,7 +326,7 @@ class FluxMetrics {
             "\nFinal 5%: ${duration(final5)}" +
             "\nDetected stalls: ${stalls.get()}" +
             "\nLongest stall: ${longestStall.get()} ms" +
-            "\nWatchdog cancellations: ${rescued.get()}"
+            "\nSlow connections replaced: ${rescued.get()}"
     }
 }
 

@@ -238,6 +238,9 @@ jobs:
           PY
 
       - name: Compile and execute regression tests
+        # Round 12: a hung test must fail fast with
+        # annotations, never burn a runner for 25 min.
+        timeout-minutes: 30
         run: |
           set -euo pipefail
 
@@ -334,7 +337,7 @@ jobs:
           passed = total - failed - skipped - errors
 
           accepted = (
-              total >= 63 and
+              total >= 499 and
               failed == 0 and
               errors == 0 and
               skipped == 0
@@ -381,6 +384,22 @@ jobs:
 
           print(text)
 
+          # Surface assertion failures as workflow
+          # annotations so they are readable via the
+          # Checks API even when raw logs/artifacts
+          # are unavailable.
+          for failure in failures[:10]:
+
+              clean = failure.replace(
+                  "%", "%25"
+              ).replace(
+                  "\r", " "
+              ).replace(
+                  "\n", " | "
+              )
+
+              print(f"::error::{clean[:900]}")
+
           (output / "tests.md").write_text(text)
 
           with open(
@@ -395,7 +414,42 @@ jobs:
               )
           PY
 
+      - name: Test report gate (P18/F0.3)
+        run: |
+          set -euo pipefail
+
+          python3 scripts/check_test_reports.py \
+            Flux/app/build/test-results/testDebugUnitTest \
+            --minimum 499
+
+      # The owner creates these secrets once; see
+      # docs/speed-audit/SIGNING.md. Without them the APK has a
+      # temporary signature and cannot update an older build.
+      - name: Prepare permanent signing key
+        env:
+          FLUX_KEYSTORE_BASE64: ${{ secrets.FLUX_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$FLUX_KEYSTORE_BASE64" ]; then
+
+            KEY="$RUNNER_TEMP/flux-signing.p12"
+
+            (umask 077; printf '%s' "$FLUX_KEYSTORE_BASE64" \
+              | base64 -d > "$KEY")
+
+            echo "FLUX_KEYSTORE_FILE=$KEY" >> "$GITHUB_ENV"
+
+          else
+
+            echo "::notice::Temporary signature: this APK cannot" \
+              "update an installed Flux"
+          fi
+
       - name: Assemble Android APK
+        env:
+          FLUX_KEYSTORE_PASSWORD: ${{ secrets.FLUX_KEYSTORE_PASSWORD }}
+          FLUX_KEY_ALIAS: ${{ secrets.FLUX_KEY_ALIAS }}
         run: |
           set -euo pipefail
 
@@ -504,6 +558,67 @@ jobs:
               out.write(text)
           PY
 
+      - name: APK inspection gate (P18/F0.3)
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS_VERSION=34.0.0 \
+            bash scripts/inspect-apk.sh \
+            Flux/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Assemble benchmark APK (F8.4)
+        env:
+          FLUX_KEYSTORE_PASSWORD: ${{ secrets.FLUX_KEYSTORE_PASSWORD }}
+          FLUX_KEY_ALIAS: ${{ secrets.FLUX_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+
+          cd Flux
+
+          ./gradlew \
+            :app:assembleBenchmark \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --warning-mode all
+
+          APK="app/build/outputs/apk/benchmark/app-benchmark.apk"
+
+          TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+
+          test -s "$APK"
+
+          "$TOOLS/apksigner" verify \
+            --verbose \
+            --print-certs \
+            "$APK" \
+            > "$GITHUB_WORKSPACE/output/signature-benchmark.txt"
+
+          "$TOOLS/aapt" dump badging "$APK" \
+            > "$GITHUB_WORKSPACE/output/metadata-benchmark.txt"
+
+          mkdir -p \
+            "$GITHUB_WORKSPACE/output-benchmark"
+
+          cp "$APK" \
+            "$GITHUB_WORKSPACE/output-benchmark/Flux-Engine-benchmark.apk"
+
+          printf '%s\n' "$GITHUB_SHA" \
+            > "$GITHUB_WORKSPACE/output-benchmark/BUILD-COMMIT.txt"
+
+          (
+            cd "$GITHUB_WORKSPACE/output-benchmark"
+
+            sha256sum Flux-Engine-benchmark.apk \
+              > SHA256.txt
+          )
+
+          echo "Benchmark APK assembled and verified"
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/flux-signing.p12"
+
       - name: Preserve tracked Android source
         if: always()
         run: |
@@ -531,6 +646,8 @@ jobs:
 
       - name: Extract compiler diagnostics
         if: always()
+        env:
+          BUILD_STATUS: ${{ job.status }}
         run: |
           python3 <<'PY'
           from pathlib import Path
@@ -558,7 +675,7 @@ jobs:
                   )
 
                   if re.search(
-                      r"^e: |^error: |^FAILURE:|^Caused by:|^Execution failed|^> Could not",
+                      r"^e: |^error: |^FAILURE:|^Caused by:|^Execution failed|^> Could not|What went wrong|A problem occurred|unknown property|Could not|FAILED$|Line: [0-9]",
                       line
                   ):
                       errors.append(line[:700])
@@ -569,6 +686,32 @@ jobs:
                       re.IGNORECASE
                   ):
                       warnings.append(line[:700])
+
+          # Capture the "* What went wrong" context block
+          # (configuration failures hide their message there)
+          for log in sorted(folder.glob("*.log")):
+
+              log_lines = log.read_text(
+                  errors="replace"
+              ).splitlines()
+
+              for i, raw in enumerate(log_lines):
+
+                  if "What went wrong" in raw:
+
+                      for ctx in log_lines[i + 1:i + 7]:
+
+                          clean_ctx = ctx.strip().replace(
+                              os.environ["GITHUB_WORKSPACE"] + "/",
+                              ""
+                          )
+
+                          if clean_ctx:
+                              errors.append(
+                                  "WHAT> " + clean_ctx[:700]
+                              )
+
+                      break
 
           errors = list(dict.fromkeys(errors))
           warnings = list(dict.fromkeys(warnings))
@@ -601,6 +744,21 @@ jobs:
 
           text = "\n".join(report) + "\n"
 
+          # Surface extracted errors as workflow annotations
+          # so they are readable via the Checks API even
+          # when raw logs/artifacts are unavailable.
+          # Only on failure: green runs stay annotation-clean.
+          if os.environ.get("BUILD_STATUS") != "failure":
+              errors = []
+
+          for err in errors[:30]:
+
+              clean = err.replace("%", "%25") \
+                  .replace("\r", " ") \
+                  .replace("\n", " ")
+
+              print(f"::error::{clean}")
+
           (folder / "diagnostics.md").write_text(text)
 
           with open(
@@ -614,6 +772,14 @@ jobs:
         with:
           name: FLUX-APK
           path: output/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload benchmark Android APK
+        uses: actions/upload-artifact@v5
+        with:
+          name: FLUX-Benchmark-APK
+          path: output-benchmark/
           retention-days: 90
           if-no-files-found: error
 
