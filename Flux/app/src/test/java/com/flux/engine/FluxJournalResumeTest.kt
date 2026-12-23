@@ -653,17 +653,13 @@ class FluxJournalResumeTest {
 
                 h.assertContent()
 
-                // Changed when both versions were combined. Old
-                // expectation: never saved. Such a file is now
-                // continued as one unbroken prefix.
+                // Changed in 0.8.2. Old expectation: nothing is saved
+                // without a tag and a date. Then a broken connection
+                // cost the whole file. It is continued as one unbroken
+                // prefix, after the content was compared.
                 val saved = h.store.load(h.url)
 
-                assertEquals(
-                    tag != null || modified != null,
-                    saved != null
-                )
-
-                assertTrue(saved?.missing.orEmpty().isEmpty())
+                assertTrue(saved!!.missing.isEmpty())
             }
         }
     }

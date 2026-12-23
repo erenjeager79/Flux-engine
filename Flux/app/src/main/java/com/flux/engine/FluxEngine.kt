@@ -155,8 +155,11 @@ data class ResumeState(
  * staged bytes and restarts the download fresh — staged
  * bytes are never silently reinterpreted.
  */
-class ResumeMismatchException(message: String) :
-    IOException(message)
+class ResumeMismatchException(
+    message: String,
+    // The server cannot continue any file, whatever it contains.
+    val unsupported: Boolean = false
+) : IOException(message)
 
 class FluxEngine(
     private val client: OkHttpClient,
@@ -369,8 +372,25 @@ class FluxEngine(
         private const val SAMPLE = 65536
         private const val RANDOM_SAMPLES = 6
 
-        // Journal prefix for servers without a strong validator.
+        // The bytes were received a moment ago by the same session.
+        private const val RECONNECT_SAMPLES = 1
+
+        // A connection that has delivered data and is silent for this
+        // long is replaced, if the server can continue the file.
+        private const val SILENCE_MS = 10_000L
+
+        // Journal prefix for downloads over one connection. The tag
+        // and the date follow, or "-" if the server sends none.
         private const val WEAK = "weak "
+
+        // Answers of servers that cannot send a part of a file.
+        private val NO_RANGES = setOf(200, 400, 405, 416, 501)
+
+        private const val NO_TAG = "Single: no strong ETag"
+
+        private const val START_AGAIN =
+            "To start again, delete the unfinished file first; " +
+                "progress kept"
 
         private val EXPIRED_LINK = setOf(401, 403, 404, 410)
 
@@ -979,12 +999,16 @@ class FluxEngine(
                     throw IOException("Excess segment data")
                 }
 
+                val writing = System.nanoTime()
+
                 write(
                     channel,
                     buffer,
                     count,
                     offset + received
                 )
+
+                writeNanos.addAndGet(System.nanoTime() - writing)
 
                 received += count
 
@@ -1017,7 +1041,8 @@ class FluxEngine(
     private fun singleResponse(
         response: Response,
         open: (Response, Long) -> FileChannel,
-        reason: String
+        reason: String,
+        continuable: Boolean = false
     ): FluxResult {
 
         if (response.code != 200) {
@@ -1042,6 +1067,8 @@ class FluxEngine(
         downloaded.set(0L)
 
         val identity = weakIdentity(response)
+
+        if (continuable) limitSilence(response)
 
         val bytes = saving(channel, length, identity, 0L) { saved ->
             copy(response, channel, 0L, length, saved)
@@ -1090,20 +1117,30 @@ class FluxEngine(
         }
     }
 
-    /** Describes a file whose server offers no strong validator. */
-    private fun weakIdentity(response: Response): String? {
+    /**
+     * Describes a file that arrives over one connection. Even without
+     * a tag and a date the progress is saved: the size and samples of
+     * the content are compared before it is continued.
+     */
+    private fun weakIdentity(response: Response): String =
+        WEAK + (response.header("ETag") ?: "-") + "\t" +
+            (response.header("Last-Modified") ?: "-")
 
-        if (strongValidator(response) != null) return null
+    /** Notices a dead connection sooner than the usual timeout. */
+    private fun limitSilence(response: Response) {
 
-        val tag = response.header("ETag")
-        val modified = response.header("Last-Modified")
+        val usual = client.readTimeoutMillis.toLong()
 
-        if (tag == null && modified == null) return null
-
-        return WEAK + (tag ?: "-") + "\t" + (modified ?: "-")
+        response.body?.source()?.timeout()?.timeout(
+            if (usual > 0L) minOf(usual, SILENCE_MS) else SILENCE_MS,
+            TimeUnit.MILLISECONDS
+        )
     }
 
-    /** Saves the progress of a sequential copy while it runs. */
+    /**
+     * Saves the progress of a sequential copy while it runs, beside
+     * the copy, so that a slow flush does not hold up the download.
+     */
     private fun <T> saving(
         channel: FileChannel,
         size: Long,
@@ -1116,93 +1153,151 @@ class FluxEngine(
             return block {}
         }
 
-        var written = offset
-        var due = System.nanoTime() + checkpointMs * 1_000_000L
+        // Only grows after the bytes before it were written.
+        val written = AtomicLong(offset)
 
-        fun save(): IOException? = checkpoint(
-            channel,
-            size,
-            identity,
-            if (written < size) {
-                listOf(Segment(written, size))
-            } else {
-                emptyList()
-            }
+        val failure =
+            java.util.concurrent.atomic.AtomicReference<IOException?>(
+                null
+            )
+
+        fun save(): IOException? {
+
+            val position = written.get()
+
+            return checkpoint(
+                channel,
+                size,
+                identity,
+                if (position < size) {
+                    listOf(Segment(position, size))
+                } else {
+                    emptyList()
+                }
+            )
+        }
+
+        // Never interrupted: that would close the file.
+        val saver = Executors.newSingleThreadScheduledExecutor()
+
+        saver.scheduleWithFixedDelay(
+            {
+                if (System.nanoTime() - nextFlush >= 0L) {
+                    save()?.let { failure.compareAndSet(null, it) }
+                }
+            },
+            checkpointMs,
+            checkpointMs,
+            TimeUnit.MILLISECONDS
         )
 
         try {
             return block { received ->
-
-                written = offset + received
-
-                if (System.nanoTime() - due >= 0L) {
-                    save()?.let { throw it }
-                    due = maxOf(
-                        System.nanoTime() + checkpointMs * 1_000_000L,
-                        nextFlush
-                    )
-                }
+                written.set(offset + received)
+                failure.get()?.let { throw it }
             }
         } finally {
+
+            saver.shutdown()
+
+            var interruptedHere = false
+
+            while (!saver.isTerminated) {
+                try {
+                    saver.awaitTermination(1, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    interruptedHere = true
+                }
+            }
+
+            // Nobody writes any more. Save the exact final state.
             save()
+
+            if (interruptedHere) Thread.currentThread().interrupt()
         }
     }
 
     /**
-     * Continues a sequential download. Without a strong validator
-     * the size, the server's tag or date and the first 256 KiB must
-     * all match. Otherwise the saved bytes are left alone.
+     * Continues a sequential download. The size, the server's tag or
+     * date if there is one, the start, the end of the saved part and
+     * [samples] random places must all match. Otherwise the saved
+     * bytes are left alone.
      */
     private fun continueWeak(
         request: Request,
-        saved: FluxSnapshot
+        saved: FluxSnapshot,
+        samples: Int,
+        onCompared: () -> Unit
     ): FluxResult {
 
         val (tag, modified) =
             saved.validator.removePrefix(WEAK).split('\t')
+                .map { value -> value.takeIf { it != "-" } }
 
         var opened: FileChannel? = null
 
-        resumedBytes = saved.completed
+        return resumeDownload(
+            request,
+            1,
+            { response, size ->
+                opened ?: checkNotNull(recovery)
+                    .reopen(response, size)
+                    .also { opened = it }
+            },
+            ResumeState(
+                listOf(
+                    FluxCoverageInterval(0L, saved.completed)
+                ).filter { it.length > 0L },
+                tag,
+                saved.size,
+                modified
+            ),
+            saved.validator
+        ) { resolved, channel ->
 
-        try {
-            return resumeDownload(
-                request,
-                1,
-                { response, size ->
-                    opened ?: checkNotNull(recovery)
-                        .reopen(response, size)
-                        .also { opened = it }
-                },
-                ResumeState(
-                    listOf(
-                        FluxCoverageInterval(0L, saved.completed)
-                    ).filter { it.length > 0L },
-                    tag.takeIf { it != "-" },
-                    saved.size,
-                    modified.takeIf { it != "-" }
-                ),
-                saved.validator
-            )
-        } catch (e: ResumeMismatchException) {
-            throw IOException(
-                "${e.message}; progress kept",
-                e
-            )
+            // A strong tag already proves the version.
+            val proven = tag != null && STRONG_ETAG.matches(tag) &&
+                recovery?.relinked != true
+
+            // The comparison of the start has covered shorter parts.
+            if (!proven && saved.completed > PROBE) {
+                compareSamples(resolved, channel, saved, samples) {
+                    val date = it.header("Last-Modified")
+                    (tag == null || it.header("ETag") == tag) &&
+                        (
+                            modified == null || date == null ||
+                                date == modified
+                            )
+                }
+            }
+
+            onCompared()
         }
     }
 
+    /**
+     * Downloads over one connection. After an interruption it goes on
+     * where it stopped. [earlier] is the progress of an older session.
+     */
     private fun single(
         request: Request,
         open: (Response, Long) -> FileChannel,
-        reason: String
+        reason: String,
+        earlier: FluxSnapshot? = null,
+        continuable: Boolean = false
     ): FluxResult {
 
-        var restarted = false
+        var restarted = earlier != null
+        var samples = RANDOM_SAMPLES
+
+        if (earlier == null) {
+            samples = RECONNECT_SAMPLES
+        } else {
+            resumedBytes = earlier.completed
+        }
 
         return withHttpRetry {
 
-            // After an outage, continue instead of starting again.
             val saved = if (restarted) {
                 recovery?.load()?.takeIf {
                     it.validator.startsWith(WEAK) &&
@@ -1212,17 +1307,67 @@ class FluxEngine(
                 null
             }
 
+            // Hours of work are never thrown away without a question.
+            if (
+                saved == null && restarted && recovery != null &&
+                total > 0L && downloaded.get() >= VALUABLE_BYTES
+            ) {
+                throw IOException("The saved part cannot be opened now")
+            }
+
             restarted = true
 
             if (saved != null) {
-                continueWeak(request, saved)
-            } else {
-                execute(request) { response ->
-                    singleResponse(response, open, reason)
+
+                try {
+
+                    return@withHttpRetry continueWeak(
+                        request, saved, samples
+                    ) {
+                        samples = RECONNECT_SAMPLES
+                    }
+
+                } catch (e: IOException) {
+
+                    if (!mayStartAgain(e, saved)) {
+
+                        if (e !is ResumeMismatchException) throw e
+
+                        throw IOException(
+                            if (e.unsupported) {
+                                "${e.message}. $START_AGAIN"
+                            } else {
+                                "${e.message}; progress kept"
+                            },
+                            e
+                        )
+                    }
                 }
+
+                downloaded.set(0L)
+                resumedBytes = 0L
+            }
+
+            execute(request) { response ->
+                singleResponse(response, open, reason, continuable)
             }
         }
     }
+
+    /**
+     * True if the server cannot continue and so little is saved that
+     * downloading it again is no loss.
+     */
+    private fun mayStartAgain(
+        e: IOException,
+        saved: FluxSnapshot
+    ): Boolean =
+        saved.completed < VALUABLE_BYTES &&
+            recovery?.relinked != true &&
+            (
+                e is ResumeMismatchException && e.unsupported ||
+                    e is FluxHttpException && e.status == 403
+                )
 
 
     private fun transferLease(
@@ -1599,6 +1744,26 @@ class FluxEngine(
     }
 
     private var lastSaved: List<Segment>? = null
+
+    /**
+     * Forgets the progress before the file is written from its start.
+     * That is only allowed if little is lost. Deleting a larger part
+     * is the user's decision.
+     */
+    @Synchronized
+    private fun forget() {
+
+        val kept = recovery?.load()
+
+        if (kept != null && kept.completed >= VALUABLE_BYTES) {
+            throw IOException(
+                "This download can only start from zero. $START_AGAIN"
+            )
+        }
+
+        recovery?.clear()
+        lastSaved = null
+    }
 
     /** Decides whether a failed range is attempted again. */
     private fun mayRetry(
@@ -2276,6 +2441,7 @@ class FluxEngine(
 
                     if (waited >= limit) throw e
 
+                    countRetry(e)
                     interrupted = true
                     mode = "Waiting for network"
 
@@ -2366,7 +2532,8 @@ class FluxEngine(
         open: (Response, Long) -> FileChannel,
         resume: ResumeState,
         // Set by the journal path, which also compares the start.
-        identity: String? = null
+        identity: String? = null,
+        compare: (Request, FileChannel) -> Unit = { _, _ -> }
     ): FluxResult {
 
         val weakEtag = resume.etag
@@ -2375,7 +2542,8 @@ class FluxEngine(
         }
         val lastModified = resume.lastModified
 
-        if (strongEtag == null &&
+        // The journal path compares the content as well.
+        if (identity == null &&
             weakEtag == null &&
             lastModified == null
         ) {
@@ -2438,6 +2606,14 @@ class FluxEngine(
         withHttpRetry {
 
             execute<FluxResult?>(probe) { response ->
+
+                if (identity != null && response.code in NO_RANGES) {
+
+                    throw ResumeMismatchException(
+                        "This server cannot continue a download",
+                        unsupported = true
+                    )
+                }
 
                 if (response.code == 200) {
 
@@ -2541,6 +2717,8 @@ class FluxEngine(
 
         downloaded.set(coveredBytes)
         metrics.progress(coveredBytes, size)
+
+        compare(resolved, destination)
 
         // Round 10: validator-free resume is single-stream
         // only (sequential prefix continuation).
@@ -2771,6 +2949,9 @@ class FluxEngine(
 
             val channel = open(response, size)
 
+            mode = reason
+            limitSilence(response)
+
             saving(channel, size, identity, offset) { saved ->
                 copy(
                     response,
@@ -2903,16 +3084,23 @@ class FluxEngine(
 
     /**
      * Compares the end of the saved data and random positions with
-     * the server. [resume] has already compared the start.
+     * the server. The start was compared before.
      */
     private fun compareSamples(
         request: Request,
         channel: FileChannel,
         saved: FluxSnapshot,
-        validator: String
+        samples: Int = RANDOM_SAMPLES,
+        sameVersion: (Response) -> Boolean
     ) {
 
-        mode = "Comparing the new link"
+        val source = if (recovery?.relinked == true) {
+            "The new link"
+        } else {
+            "The server"
+        }
+
+        mode = "Comparing the saved part"
 
         var from = 0L
 
@@ -2928,7 +3116,7 @@ class FluxEngine(
             stored.last().endExclusive - SAMPLE
         )
 
-        repeat(RANDOM_SAMPLES) {
+        repeat(samples) {
 
             var offset = kotlin.random.Random
                 .nextLong(stored.sumOf { it.length - SAMPLE + 1 })
@@ -2957,14 +3145,18 @@ class FluxEngine(
                         .build()
                 ) { response ->
 
+                    if (response.code !in setOf(200, 206)) {
+                        httpError(response)
+                    }
+
                     if (
                         response.code != 206 ||
                         parseRange(response) !=
                         Triple(point, last, saved.size) ||
-                        strongValidator(response) != validator
+                        !sameVersion(response)
                     ) {
                         throw IOException(
-                            "The new link cannot be compared; " +
+                            "$source cannot be compared; " +
                                 "progress kept"
                         )
                     }
@@ -2980,7 +3172,7 @@ class FluxEngine(
                 )
             ) {
                 throw IOException(
-                    "The new link has a different file; progress kept"
+                    "$source has a different file; progress kept"
                 )
             }
         }
@@ -3013,7 +3205,7 @@ class FluxEngine(
                 )
             }
 
-            recovery?.clear()
+            forget()
             openNew(response, length)
         }
 
@@ -3037,14 +3229,19 @@ class FluxEngine(
         val saved = recovery?.load()
         if (saved != null && saved.validator.startsWith(WEAK)) {
 
-            if (recovery?.relinked == true) {
+            if (
+                recovery?.relinked == true &&
+                saved.missing.any { it.start < PROBE }
+            ) {
                 throw IOException(
-                    "This server gave no reliable file version, so a " +
-                        "new link cannot be verified; progress kept"
+                    "Too little is saved to compare the new link; " +
+                        "progress kept"
                 )
             }
 
-            return continueWeak(baseRequest, saved)
+            return single(
+                baseRequest, open, "Single stream", earlier = saved
+            )
         }
 
         // F4.11 durable resume: identity is revalidated
@@ -3200,7 +3397,7 @@ class FluxEngine(
                     )
                 }
 
-                fallbackReason = "Single: no strong ETag"
+                fallbackReason = NO_TAG
                 metrics.discardMilestones()
                 return@execute null
             }
@@ -3465,14 +3662,18 @@ class FluxEngine(
             return single(
                 baseRequest,
                 open,
-                fallbackReason
+                fallbackReason,
+                // The first answer was a correct part of the file.
+                continuable = fallbackReason == NO_TAG
             )
         }
 
         checkRunning()
 
         relinkedFrom?.let {
-            compareSamples(resolved, destination, it, validator)
+            compareSamples(resolved, destination, it) { response ->
+                strongValidator(response) == validator
+            }
         }
 
         val usedWorkers = if (ranges?.isEmpty() == true) {

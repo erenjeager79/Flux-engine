@@ -127,3 +127,31 @@ A fixed number in the settings now also respects a limit of the server, for file
 So Auto is steadier, **not clearly faster**. The alarm helps only when the signal is lost for minutes. Neither was measured on a phone yet.
 
 **Tests:** 534 passed locally, 0 failed. The project has 634; the others run only in the GitHub build. Two times in `FluxHostPolicyTest` changed, because the phone now stays awake for 300 s without data instead of 120 s.
+
+## Version 0.8.2
+
+A 23.5 GB download on a phone lost its connection at 16.9 GB. The server sent neither a tag nor a date for the file, so nothing had been saved, and Flux started again from zero.
+
+| Before | Now |
+|---|---|
+| No progress saved without an ETag or a date | It is always saved, beside the download |
+| Continued only with a tag or a date | The size, the start, the end of the saved part and random places are compared: six in a new session, one after a break. Any difference stops the download and keeps the data |
+| 25 s until a silent connection was given up | 10 s, if the server can continue the file |
+| A server that cannot continue: always from zero | From zero only below 64 MiB. Otherwise the data is kept, and only the user can delete it |
+| Such breaks were not counted | The speed log shows their number and reason |
+| No new link for such a file | Possible after the same comparison |
+
+All in `FluxEngine.kt`.
+
+**Limit:** samples are not a full comparison. A server that changes a file but keeps its size, its start and every compared place would not be noticed. Without a tag or a published checksum, that cannot be excluded.
+
+**Real engine, local server, 6 GB without tag and date, every byte compared:**
+
+| | 0.8.1 | 0.8.2 |
+|---|---|---|
+| Without breaks (2 runs) | 12.1–12.9 s | 12.2 s |
+| A break every 700 MB, the first two silent | not run | 47.1 s, correct, 8 retries, 3 MB extra data |
+
+**Tests:** 484 passed locally, 0 failed. The project has 644; the others run only in the GitHub build. Of the 10 new ones in `FluxOneConnectionTest`, 9 fail on 0.8.1. One original assertion changed, in `FluxJournalResumeTest.uncertainValidatorsStayOnOneConnection`: a file without tag and date is now saved.
+
+Not measured on a phone yet. These files still use one connection, so this version is safer, not faster.

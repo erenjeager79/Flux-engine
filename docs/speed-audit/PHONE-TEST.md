@@ -7,7 +7,7 @@ One page, about downloads you already want. **Nothing here needs the same file t
 1. Finish or note your unfinished Flux downloads. **Removing Flux deletes the private ones.**
 2. On the GitHub build page, download `FLUX-APK`, unzip it and open the APK.
 3. If Android says the app was not installed or conflicts with another package, the signature differs. Remove the old Flux, then install. To avoid this in future, follow `SIGNING.md` once.
-4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.8.1**. Allow notifications when Flux asks.
+4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.8.2**. Allow notifications when Flux asks.
 
 ## 2. Normal use
 
@@ -19,6 +19,7 @@ Choose one large file you want to keep, and leave the connection settings on Aut
 |---|---|
 | Start, then turn the screen off for 10 minutes | The size keeps growing |
 | With mobile data off, turn Wi-Fi off for 1 minute, then on | It shows "Waiting for network", then continues without restarting |
+| The same with a file whose speed log says "no strong ETag" | It continues from the same size, and the speed log shows the retry |
 | Tap **Change connections** during a file over 256 MB and choose 16 | The button shows 16 and the download continues. If the server allows fewer, fewer are used |
 | Choose **Auto** there again | Flux decides again |
 | Close and reopen the Flux screen | "Average since start" still covers the whole download |
