@@ -578,6 +578,42 @@ class FluxJournalResumeTest {
         }
 
     @Test
+    fun redirectThatExpiresBeforeTheFirstBlockIsRenewed() =
+        Harness().use { h ->
+
+            val signature = AtomicInteger(1)
+
+            h.intercept = { request, start ->
+
+                when {
+
+                    request.path == "/file.bin" ->
+                        MockResponse()
+                            .setResponseCode(302)
+                            .setHeader(
+                                "Location",
+                                "/signed-${signature.get()}"
+                            )
+
+                    // Only the first request was allowed.
+                    request.path == "/signed-1" && start > 0 -> {
+                        signature.set(2)
+                        MockResponse().setResponseCode(403)
+                    }
+
+                    else -> null
+                }
+            }
+
+            val (engine, result) = h.run()
+
+            assertEquals("Parallel", result.mode)
+            assertEquals(0, engine.generation)
+
+            h.assertContent()
+        }
+
+    @Test
     fun oldLastModifiedAllowsParallelDownload() =
         Harness().use { h ->
 

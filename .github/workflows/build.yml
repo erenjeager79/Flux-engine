@@ -388,17 +388,28 @@ jobs:
           # annotations so they are readable via the
           # Checks API even when raw logs/artifacts
           # are unavailable.
-          for failure in failures[:10]:
+          # GitHub shows at most ten per step, so
+          # failures are divided over nine.
+          print(
+              f"::notice::Tests: {total} total, "
+              f"{passed} passed, {failed + errors} failed, "
+              f"{skipped} skipped"
+          )
 
-              clean = failure.replace(
-                  "%", "%25"
-              ).replace(
-                  "\r", " "
-              ).replace(
-                  "\n", " | "
+          for start in range(min(9, len(failures))):
+
+              clean = "%0A".join(
+                  failure[:900].replace(
+                      "%", "%25"
+                  ).replace(
+                      "\r", " "
+                  ).replace(
+                      "\n", " | "
+                  )
+                  for failure in failures[start::9]
               )
 
-              print(f"::error::{clean[:900]}")
+              print(f"::error::{clean}")
 
           (output / "tests.md").write_text(text)
 

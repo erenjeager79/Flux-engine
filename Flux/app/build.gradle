@@ -28,6 +28,11 @@ android {
     testOptions {
         unitTests {
             includeAndroidResources = true
+
+            // Robolectric opens real files through this class.
+            all {
+                jvmArgs '--add-opens=java.base/java.io=ALL-UNNAMED'
+            }
         }
     }
 

@@ -1443,8 +1443,16 @@ class FluxEngine(
     private fun mayRetry(
         e: IOException,
         attempts: Int,
-        schedule: FluxScheduler
+        schedule: FluxScheduler,
+        redirected: Boolean
     ): Boolean {
+
+        // An expired redirect is renewed even before the first
+        // block has arrived.
+        if (
+            redirected &&
+            e is FluxHttpException && e.status in EXPIRED_LINK
+        ) return attempts < MAX_CHUNK_RETRIES
 
         // Later failures are judged more patiently than a server
         // that has never delivered a usable range.
@@ -1747,7 +1755,8 @@ class FluxEngine(
                                         !mayRetry(
                                             e,
                                             lease.attempts,
-                                            schedule
+                                            schedule,
+                                            address != link.original
                                         )
                                     ) {
                                         throw e

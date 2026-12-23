@@ -157,7 +157,7 @@ class FluxNewLinkTest {
             return store.load(key)!!
         }
 
-        fun refuses(path: String, before: FluxSnapshot): String {
+        fun refuses(path: String, before: FluxSnapshot) {
 
             val saved = store.dataFile(key).readBytes()
 
@@ -173,8 +173,6 @@ class FluxNewLinkTest {
             assertEquals(before, store.load(key))
             assertArrayEquals(saved, store.dataFile(key).readBytes())
             assertTrue(message, message.contains("progress kept"))
-
-            return message
         }
 
         override fun close() {
