@@ -14,12 +14,16 @@ package com.flux.engine
  * - Slower traffic or a broken connection is no reason to use fewer.
  *   A refusal is one: then the count that the server really serves
  *   becomes the limit, and higher counts are tried ever less often.
+ * - On mobile data the speed changes all the time. So a count that has
+ *   done well for long is not doubted at each change.
  *
  * Not thread-safe. The scheduler calls it while holding its lock.
  */
 class FluxWorkerSearch(
     initial: Int,
-    private val maximum: Int
+    private val maximum: Int,
+    // Most connections that Auto uses. The user may choose more.
+    private val automatic: Int = maximum
 ) {
 
     /** Speed that was measured with [workers] connections. */
@@ -33,6 +37,10 @@ class FluxWorkerSearch(
         private set
 
     var peak = initial
+        private set
+
+    /** The count that the user wants, or null while Auto decides. */
+    var chosen: Int? = null
         private set
 
     /** Steps that did not help and were taken back. */
@@ -106,8 +114,8 @@ class FluxWorkerSearch(
     ) {
 
         served = maxOf(served, serving)
-
         harmful = 0
+        returnToChoice(now)
 
         if (rate <= 0.0 || now <= from) return
 
@@ -138,7 +146,34 @@ class FluxWorkerSearch(
         sum[0] += rate * seconds
         sum[1] += seconds
 
-        if (before > 0) judge(now) else hold(now, worthTesting)
+        when {
+            chosen != null -> Unit
+            before > 0 -> judge(now)
+            else -> hold(now, worthTesting)
+        }
+    }
+
+    /** Uses [count] connections, or lets Auto decide if it is null. */
+    fun choose(count: Int?, now: Long) {
+
+        chosen = count?.coerceIn(1, maximum)
+
+        restart(now)
+        harmful = 0
+        failedSteps = 0
+        settledRate = 0.0
+
+        val wanted = minOf(chosen ?: target, allowed(now))
+
+        if (wanted != target) change(wanted, now)
+    }
+
+    /** A chosen count returns once the server's limit is over. */
+    private fun returnToChoice(now: Long) {
+
+        val wanted = minOf(chosen ?: return, allowed(now))
+
+        if (target < wanted) change(wanted, now)
     }
 
     private fun judge(now: Long) {
@@ -266,8 +301,10 @@ class FluxWorkerSearch(
                 )
         ) {
             settledRate = rate
-            pause = FIRST_PAUSE
-            nextTrial = minOf(nextTrial, now + FIRST_PAUSE / 2)
+            if (!proven(target) || rate > average(target) * 1.4) {
+                pause = FIRST_PAUSE
+                nextTrial = minOf(nextTrial, now + FIRST_PAUSE / 2)
+            }
         }
 
         if (!worthTesting) return
@@ -310,6 +347,27 @@ class FluxWorkerSearch(
         change(better.workers, now)
     }
 
+    /**
+     * True if [workers] were used for long, and clearly more were not
+     * faster on average. On mobile data the speed changes all the
+     * time, which is no reason to doubt this again and again.
+     */
+    private fun proven(workers: Int): Boolean {
+
+        val own = totals[workers] ?: return false
+
+        if (own[1] < PROVEN_SECONDS) return false
+
+        val more = totals.filterKeys { it >= workers * 5 / 4 }.values
+        val seconds = more.sumOf { it[1] }
+
+        return seconds >= PROVEN_SECONDS / 4 &&
+            more.sumOf { it[0] } / seconds <= own[0] / own[1] * 0.95
+    }
+
+    private fun average(workers: Int): Double =
+        totals[workers]?.let { it[0] / it[1] } ?: 0.0
+
     private fun tryMore(now: Long) {
 
         val allowed = allowed(now)
@@ -345,8 +403,12 @@ class FluxWorkerSearch(
         measureFrom = now + SETTLE
     }
 
-    private fun allowed(now: Long): Int =
-        if (now >= limitUntil) maximum else minOf(limit, maximum)
+    private fun allowed(now: Long): Int {
+
+        val most = if (chosen != null) maximum else automatic
+
+        return if (now >= limitUntil) most else minOf(limit, most)
+    }
 
     /**
      * The server refused a connection while it served [accepted]
@@ -465,6 +527,7 @@ class FluxWorkerSearch(
         private const val HARMFUL = -0.08
         private const val HARMFUL_PAUSE = 120L * SECOND
 
+        private const val PROVEN_SECONDS = 90.0
         private const val FIRST_PAUSE = 15L * SECOND
         private const val LONGEST_PAUSE = 60L * SECOND
 

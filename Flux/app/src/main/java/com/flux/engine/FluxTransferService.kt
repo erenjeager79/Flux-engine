@@ -62,6 +62,8 @@ class FluxTransferService : Service() {
             policy = FluxHostPolicy()
             startPoller()
         }
+
+        runner.onWake = ::woke
     }
 
     override fun onStartCommand(
@@ -133,7 +135,7 @@ class FluxTransferService : Service() {
         // Before stopping: this cannot wait for the last flush.
         runner.stop(discard = false)
 
-        locks.release()
+        sleep()
         stopForeground(STOP_FOREGROUND_REMOVE)
         offerToContinue(this)
         stopSelf()
@@ -142,12 +144,13 @@ class FluxTransferService : Service() {
     override fun onDestroy() {
 
         runner.onActivity = null
+        runner.onWake = null
 
         poller?.cancel()
         poller = null
         scope.cancel()
 
-        locks.release()
+        sleep()
 
         super.onDestroy()
     }
@@ -196,15 +199,7 @@ class FluxTransferService : Service() {
 
         val now = SystemClock.elapsedRealtime()
 
-        val decision = policy.decide(
-            now,
-            engine.downloaded.get(),
-            engine.isPaused(),
-            engine.isHeld(),
-            engine.publishing
-        )
-
-        locks.set(decision.awake, now)
+        val decision = decide(engine, now)
 
         val current = controller.currentToken()
 
@@ -234,6 +229,65 @@ class FluxTransferService : Service() {
         }
     }
 
+    // Together, so an old decision cannot undo a newer one.
+    @Synchronized
+    private fun decide(
+        engine: FluxEngine,
+        now: Long
+    ): FluxHostPolicy.Decision {
+
+        val decision = policy.decide(
+            now,
+            engine.downloaded.get(),
+            engine.isPaused(),
+            engine.isHeld(),
+            engine.publishing
+        )
+
+        // Set before the phone may sleep.
+        plan(decision.wakeInMs)
+        locks.set(decision.awake, now)
+
+        return decision
+    }
+
+    /** The alarm keeps the phone awake only until this returns. */
+    @Synchronized
+    private fun woke() {
+
+        val now = SystemClock.elapsedRealtime()
+
+        alarm = false
+        policy.woke(now)
+        locks.set(true, now)
+        startPoller()
+    }
+
+    // True while the alarm for the next attempt is set.
+    @Volatile
+    private var alarm = false
+
+    @Synchronized
+    private fun plan(delayMs: Long?) {
+
+        if (delayMs == null) {
+            if (alarm) FluxWakeReceiver.cancel(this)
+            alarm = false
+            return
+        }
+
+        if (alarm) return
+
+        alarm = true
+        FluxWakeReceiver.schedule(this, delayMs)
+    }
+
+    /** Nothing is downloading any more. */
+    private fun sleep() {
+        plan(null)
+        locks.release()
+    }
+
     private fun render(engine: FluxEngine?) =
         FluxNotificationPolicy.render(
             displayName = runner.displayName,
@@ -244,8 +298,7 @@ class FluxTransferService : Service() {
 
     private fun finish() {
 
-        locks.release()
-
+        sleep()
         val outcome = runner.lastOutcome
 
         // Detached first, or Android removes the result with the

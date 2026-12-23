@@ -194,4 +194,99 @@ class FluxWorkerSearchTest {
         assertTrue(test.result!!.startsWith("stopped"))
         assertFalse(test.result!!.contains("MB/s"))
     }
+
+    @Test
+    fun theChoiceOfTheUserIsKept() {
+
+        val search = FluxWorkerSearch(4, 32, 8)
+        search.run(30, ::perConnection)
+
+        // Auto itself stays below its own maximum.
+        assertEquals(8, search.target)
+
+        search.choose(24, now)
+        search.run(300) { 20e6 }
+        assertEquals(24, search.target)
+
+        search.choose(2, now)
+        search.run(300, ::perConnection)
+        assertEquals(2, search.target)
+
+        search.choose(null, now)
+        assertEquals(null, search.chosen)
+        search.run(30, ::perConnection)
+        assertEquals(8, search.target)
+
+        // More than Auto may use: back within its maximum.
+        search.choose(32, now)
+        assertEquals(32, search.target)
+        search.choose(null, now)
+        assertEquals(8, search.target)
+    }
+
+    @Test
+    fun theLimitOfTheServerAlsoAppliesToAChoice() {
+
+        val search = FluxWorkerSearch(8, 32)
+        search.run(3, ::perConnection)
+        search.choose(32, now)
+
+        // The server serves ten and refuses the others.
+        assertTrue(search.refused(now, 10))
+        assertEquals(10, search.target)
+
+        search.run(10, ::perConnection)
+        assertEquals(10, search.target)
+
+        // Later the choice is tried again.
+        search.run(10, ::perConnection)
+        assertEquals(32, search.target)
+    }
+
+    @Test
+    fun aProvenCountIsNotDoubtedAtEachChangeOfTheNetwork() {
+
+        fun steps(cost: Double): Int {
+
+            now = 0L
+
+            val search = FluxWorkerSearch(8, 32)
+            var last = search.target
+            var steps = 0
+
+            // The network changes between 15 and 45 MB/s every 30 s.
+            repeat(60) { half ->
+                search.run(30) { count ->
+                    val line = if (half % 2 == 0) 45e6 else 15e6
+                    line * (1.0 - cost * maxOf(0, count - 8))
+                }
+                if (search.target != last) steps++
+                last = search.target
+            }
+
+            assertTrue(
+                "${search.target}", search.target in 8..12 || cost == 0.0
+            )
+
+            return steps
+        }
+
+        assertTrue("${steps(0.015)}", steps(0.015) <= 12)
+    }
+
+    @Test
+    fun aMuchFasterNetworkIsStillUsed() {
+
+        val search = FluxWorkerSearch(8, 32)
+
+        // For ten minutes the line is slow, and more only disturb.
+        search.run(600) { count ->
+            15e6 * (1.0 - 0.015 * maxOf(0, count - 8))
+        }
+        assertTrue("${search.target}", search.target <= 16)
+
+        // Then every connection counts.
+        search.run(60, ::perConnection)
+        assertEquals(32, search.target)
+    }
 }

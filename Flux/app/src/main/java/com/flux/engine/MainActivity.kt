@@ -41,6 +41,7 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
     private lateinit var speed: TextView
     private lateinit var details: TextView
     private lateinit var average: TextView
+    private lateinit var changeWorkers: Button
     private lateinit var peak: TextView
     private lateinit var workers: TextView
     private lateinit var engineMode: TextView
@@ -808,12 +809,16 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
 
         engine = task
 
-        // Speeds describe the time since this screen was opened.
-        started = SystemClock.elapsedRealtime()
-        previousTime = started
+        // The average describes the whole download, also if this
+        // screen was closed for a while.
+        val now = SystemClock.elapsedRealtime()
+
+        started = runner.startedAt ?: now
+        previousTime = now
         previousBytes = task.downloaded.get()
-        sessionStartBytes = previousBytes
         restoredSeen = task.resumedBytes
+        sessionStartBytes = restoredSeen
+        changeWorkers.isEnabled = true
         peakSpeed = 0.0
         sampleGeneration = task.generation
 
@@ -843,6 +848,10 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
         clearLearning.isEnabled = enabled
         input.isEnabled = enabled
         expectedHashInput.isEnabled = enabled
+    }
+
+    private companion object {
+        const val CHANGE_WORKERS = "Change connections"
     }
 
     private var started = 0L
@@ -1149,6 +1158,13 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
             15f,
             "#97A5BC"
         )
+
+        changeWorkers = button(
+            CHANGE_WORKERS,
+            "#24395B"
+        )
+        changeWorkers.isEnabled = false
+        changeWorkers.setOnClickListener { askForWorkers() }
 
         engineMode = label(
             "Engine: Idle",
@@ -1584,8 +1600,7 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
             speed.text = rate(current)
 
             average.text =
-                "Average: " + rate(avg)
-
+                "Average since start: " + rate(avg)
             peak.text =
                 "Peak: " + rate(peakSpeed)
 
@@ -1594,6 +1609,10 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
                 task.activeWorkers.get() +
                 " / " + task.workerLimit +
                 " | Retries: " + task.retries.get()
+
+            changeWorkers.text = "$CHANGE_WORKERS (now: " +
+                (if (task.choice == 0) "Auto" else "${task.choice}") +
+                ")"
 
             engineMode.text =
                 "Engine: " + task.mode +
@@ -1777,8 +1796,52 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
 
     private var askedForNotifications = false
 
-    private fun confirmStop() {
+    /** Changes the running download only. */
+    private fun askForWorkers() {
 
+        val current = engine ?: return
+
+        val counts = intArrayOf(0, 1, 2, 4, 8, 16, 24, 32)
+
+        AlertDialog.Builder(this)
+            .setTitle("Connections for this download")
+            .setSingleChoiceItems(
+                counts.map {
+                    when (it) {
+                        0 -> "Auto (recommended)"
+                        1 -> "1 connection"
+                        else -> "$it connections"
+                    }
+                }.toTypedArray(),
+                counts.indexOf(current.choice)
+            ) { dialog, index ->
+
+                dialog.dismiss()
+
+                // It may have ended while the list was open.
+                if (engine === current) {
+
+                    val count = counts[index]
+
+                    Toast.makeText(
+                        this,
+                        when {
+                            !runner.chooseWorkers(count) ->
+                                "Not possible for this file: it is " +
+                                    "small or allows one connection"
+                            count == 0 -> "Auto chooses again"
+                            else -> "Changing to $count. The server " +
+                                "may allow fewer."
+                        },
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun confirmStop() {
         val current = engine ?: return
 
         fun stop(discard: Boolean) {
@@ -1819,9 +1882,10 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
         cancel.isEnabled = false
         pauseResume.isEnabled = false
         pauseResume.text = "Pause Download"
+        changeWorkers.isEnabled = false
+        changeWorkers.text = CHANGE_WORKERS
 
         activeQueueName = ""
-
         refreshQueueUi()
         refreshHistoryUi()
     }

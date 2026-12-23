@@ -100,3 +100,30 @@ Simulation with the real scheduler, 10 runs, same random values for both. Median
 - **One connection for files without a safe identity** (N5). The 26.9 GB phone download was such a file. None of the connection changes help there.
 - `FluxHttpTransport.kt` and `FluxBoundedBuffers.kt` are unused, but original tests cover them, so they stay.
 - Data from a phone, a real server or 1DM+.
+
+## Version 0.8.1
+
+Based on two real downloads of about 16.6 GB on one phone, with mobile data. One averaged 4.2 MB/s while the network was weak for long, the other 30.3 MB/s. The logs showed what to change.
+
+| Seen on the phone | Change | File |
+|---|---|---|
+| About 1,180 s of sleep while no data came | Stays awake for 5 minutes without data, then an alarm wakes the phone to try again: after 1 minute at first, in a long outage every 10. Android may delay it. No new permission | `FluxHostPolicy.kt`, `FluxWakeReceiver.kt`, `FluxTransferService.kt` |
+| The average started again when the screen was reopened | It counts from the start of the download | `MainActivity.kt` |
+| 37 retries without a reason | The speed log counts the reasons and the sleep, without links or names | `FluxRetryReason.kt`, `FluxSpeedLog.kt` |
+| The number of connections was fixed at the start | **Change connections**: Auto or 1–32 during the download, for files from 256 MiB that allow more than one. HTTP/2: at most 6 | `FluxEngine.kt`, `FluxCore.kt`, `MainActivity.kt` |
+| "The server refused more than 8", although it had served 32 | Only real refusals count, and only if clearly more connections never worked. Otherwise the log compares speeds | `FluxSpeedLog.kt` |
+| Auto left a good number at each change of the network | After 90 s with one number, and clearly higher ones at least 5% slower on average, only a much faster network makes it test again soon | `FluxWorkerSearch.kt` |
+
+A fixed number in the settings now also respects a limit of the server, for files from 256 MiB.
+
+**Simulated time of Auto against 0.8.0**, 32 cases, 20 runs each:
+
+| | 16.6 GB | 30 GB |
+|---|---|---|
+| All cases together | -0.06% | -0.23% |
+| Best case: each connection over 8 costs 1.5% | -2.0% | -5.1% |
+| Worst case: a path that loses packets | +0.8% | +0.8% |
+
+So Auto is steadier, **not clearly faster**. The alarm helps only when the signal is lost for minutes. Neither was measured on a phone yet.
+
+**Tests:** 534 passed locally, 0 failed. The project has 634; the others run only in the GitHub build. Two times in `FluxHostPolicyTest` changed, because the phone now stays awake for 300 s without data instead of 120 s.

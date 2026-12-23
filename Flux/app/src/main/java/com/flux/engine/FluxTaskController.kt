@@ -28,6 +28,9 @@ data class FluxTaskConfig(
     // How long a download with progress outlives an outage.
     val patientOutageMs: Long = FluxNetworkLoss.MAX_NETWORK_WAIT_MS,
     val compareWorkers: Boolean = false,
+
+    // Files of this size or more can change their number of workers.
+    val adjustableFrom: Long = Long.MAX_VALUE,
     // Experiments without a measured gain. The app never sets them.
     val headerGatedActivation: Boolean = false,
     val adaptiveV2: Boolean = false,
@@ -45,6 +48,7 @@ class FluxTaskController(
             maximumAuto = config.maximumAutoWorkers,
             patientOutageMs = config.patientOutageMs,
             compareWorkers = config.compareWorkers,
+            adjustableFrom = config.adjustableFrom,
             headerGatedActivation = config.headerGatedActivation,
             adaptiveV2 = config.adaptiveV2,
             rangeV2 = config.rangeV2,

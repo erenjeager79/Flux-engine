@@ -346,9 +346,10 @@ class FluxScheduler(
     // assignments (active leases are never revoked).
     private val storageGate: Boolean = false,
     ranges: List<Segment>? = null,
-    private val fastStart: Boolean = false
+    private val fastStart: Boolean = false,
+    // Most workers that Auto uses. The user may choose up to maximum.
+    automatic: Int = maximum
 ) {
-
     private companion object {
 
         const val SECOND = 1_000_000_000L
@@ -389,7 +390,7 @@ class FluxScheduler(
     // older trial rules below remain for callers without fastStart.
     private val search =
         if (adaptive && fastStart && !adaptiveV2) {
-            FluxWorkerSearch(initialWorkers, maximum)
+            FluxWorkerSearch(initialWorkers, maximum, automatic)
         } else {
             null
         }
@@ -808,7 +809,11 @@ class FluxScheduler(
 
         val chosen = search ?: return
 
-        target = comparison?.target ?: chosen.target
+        target = if (chosen.chosen != null) {
+            chosen.target
+        } else {
+            comparison?.target ?: chosen.target
+        }
         peak = maxOf(peak, chosen.peak)
         rollbackCount = chosen.rollbacks
 
@@ -821,6 +826,33 @@ class FluxScheduler(
             if (search != null && maximum >= workers.high) {
                 comparison = workers
             }
+        }
+    }
+
+    /**
+     * Uses [workers] from now on, or lets Auto decide again if it is
+     * null. A limit of the server still applies. False if this
+     * transfer cannot change the number.
+     */
+    fun choose(workers: Int?): Boolean {
+
+        synchronized(gate) {
+
+            val search = search ?: return false
+
+            if (workers == search.chosen) return true
+
+            comparison?.abort("the number was changed by hand")
+
+            // Speeds of the old number do not describe the new one.
+            restartMeasurement(nanoTime())
+            search.choose(workers, nanoTime())
+            follow()
+
+            // The extra connections stop here, not after their range.
+            repeat(active.size - target) { endOne() }
+
+            return true
         }
     }
 
@@ -1950,8 +1982,10 @@ class FluxScheduler(
     ): Boolean {
 
         val running = comparison ?: return false
-        val before = running.target
 
+        if (search?.chosen != null) return false
+
+        val before = running.target
         running.window(from, now, rate, secondsLeft)
 
         val chosen = running.target

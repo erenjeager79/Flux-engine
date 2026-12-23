@@ -1,5 +1,6 @@
 package com.flux.engine
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
@@ -10,6 +11,7 @@ import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -253,5 +255,62 @@ class FluxTransferServiceTest {
         assertFalse(awake())
 
         service.destroy()
+    }
+
+    private fun alarms() = Shadows.shadowOf(
+        app.getSystemService(AlarmManager::class.java)
+    ).scheduledAlarms.size
+
+    /** Without data the phone may sleep, but an alarm wakes it. */
+    @Test
+    fun aDownloadWithoutDataIsRepeatedByAnAlarm() {
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) =
+                MockResponse().setSocketPolicy(
+                    SocketPolicy.NO_RESPONSE
+                )
+        }
+
+        assertNull(
+            runner.start(FluxOrder("https://files.test/a.bin"))
+        )
+
+        val service = Robolectric.buildService(
+            FluxTransferService::class.java,
+            FluxTransferService.startIntent(app, "a.bin")
+        ).create().startCommand(0, 1)
+
+        waitFor("lock") { awake() }
+        assertEquals(0, alarms())
+
+        ShadowSystemClock.advanceBy(Duration.ofMinutes(6))
+        waitFor("sleep") { !awake() }
+        assertEquals(1, alarms())
+
+        // The alarm of Android calls the receiver.
+        FluxWakeReceiver().onReceive(app, Intent())
+        assertTrue(awake())
+
+        // It tries for a minute, then the phone sleeps again.
+        var steps = 0
+        while (awake() && steps++ < 12) {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(20))
+            repeat(40) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                Thread.sleep(20L)
+                ShadowSystemClock.advanceBy(Duration.ofMillis(20))
+            }
+        }
+        assertFalse(awake())
+        assertTrue("$steps", steps >= 2)
+        assertEquals(1, alarms())
+
+        runner.stop(false)
+        waitFor("end") { FluxTaskRegistry.controller.active == null }
+
+        service.destroy()
+        assertFalse(awake())
+        assertEquals(0, alarms())
     }
 }

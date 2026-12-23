@@ -24,7 +24,9 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val cpuMs: Long,
         // Android's thermal status: 0 is cool, 3 and more is severe.
         val heat: Int,
-        val waiting: Boolean
+        val waiting: Boolean,
+        // Total since the phone was started.
+        val sleptMs: Long = 0L
     )
 
     /** One period between two readings. */
@@ -40,7 +42,8 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val flushMs: Long,
         val cpuMs: Long,
         val heat: Int,
-        val waiting: Boolean
+        val waiting: Boolean,
+        val sleptMs: Long = 0L
     ) {
         val bytesPerSecond: Double
             get() = bytes * 1000.0 / durationMs.coerceAtLeast(1L)
@@ -53,7 +56,8 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             flushMs = flushMs + next.flushMs,
             cpuMs = cpuMs + next.cpuMs,
             heat = maxOf(heat, next.heat),
-            waiting = waiting && next.waiting
+            waiting = waiting && next.waiting,
+            sleptMs = sleptMs + next.sleptMs
         )
     }
 
@@ -61,10 +65,15 @@ class FluxSpeedLog(private val capacity: Int = 360) {
     data class Facts(
         val cores: Int,
         val measured: List<FluxWorkerSearch.Measured>,
+        // Answers in which the server itself refused a connection.
         val refusals: Int,
         val finalTarget: Int,
         val maximum: Int,
-        val comparison: String?
+        val comparison: String?,
+        val reasons: Map<String, Int> = emptyMap(),
+        val wakes: Int = 0,
+        // The number that the user chose, or 0 in Auto.
+        val chosen: Int = 0
     )
 
     private val lines = ArrayList<Line>()
@@ -96,9 +105,9 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             (reading.flushMs - before.flushMs).coerceAtLeast(0L),
             (reading.cpuMs - before.cpuMs).coerceAtLeast(0L),
             reading.heat,
-            reading.waiting
+            reading.waiting,
+            (reading.sleptMs - before.sleptMs).coerceAtLeast(0L)
         )
-
         open = open?.plus(line) ?: line
 
         if (++inOpen < merged) return
@@ -129,8 +138,13 @@ class FluxSpeedLog(private val capacity: Int = 360) {
 
         if (total < 20_000L) return "unclear (the download was too short)"
 
-        val waiting = all.filter { it.waiting }.sumOf { it.durationMs }
+        val slept = all.sumOf { it.sleptMs }
+        if (slept * 5L > total) {
+            return "weak network: no data came for minutes, so the " +
+                "phone slept ${slept * 100L / total}% of the time"
+        }
 
+        val waiting = all.filter { it.waiting }.sumOf { it.durationMs }
         if (waiting * 5L > total) {
             return "interruptions: no data for " +
                 "${waiting * 100L / total}% of the time"
@@ -161,26 +175,39 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                 "check parts, so Flux cannot use more"
         }
 
-        if (facts.refusals > 0 && facts.finalTarget < facts.maximum) {
-            return "server: it refused more than about " +
-                "${facts.finalTarget} connections"
-        }
-
+        // Counts that ran long enough to say something.
         val known = facts.measured
             .filter { it.seconds >= 5.0 }
             .sortedBy { it.workers }
 
-        if (known.size < 2) return "unclear"
+        val most = known.lastOrNull()?.workers ?: 0
 
-        val low = known[known.size - 2]
-        val high = known.last()
-        val gain = high.bytesPerSecond / low.bytesPerSecond - 1.0
+        // Not a limit if the server served clearly more for a while.
+        if (
+            facts.refusals > 0 && facts.finalTarget < facts.maximum &&
+            most <= facts.finalTarget * 5 / 4
+        ) {
+            return "server: it refused more than about " +
+                "${facts.finalTarget} connections"
+        }
 
-        val compared = "${low.workers} connections " +
-            "${speed(low.bytesPerSecond)}, " +
-            "${high.workers} connections ${speed(high.bytesPerSecond)}"
+        // The count that was used most, compared with clearly more, or
+        // with clearly fewer if there were none.
+        val main = known.maxByOrNull { it.seconds } ?: return "unclear"
+        val more = known.filter { it.workers >= main.workers * 3 / 2 }
+            .filter { it.workers > main.workers }
+        val fewer = known.filter { it.workers <= main.workers * 2 / 3 }
+
+        val low = if (more.isNotEmpty()) listOf(main) else fewer
+        val high = if (more.isNotEmpty()) more else listOf(main)
+
+        if (low.isEmpty()) return "unclear"
+
+        val gain = average(high) / average(low) - 1.0
+        val compared = "${named(low)}, ${named(high)}"
 
         return when {
+
             gain >= 0.15 ->
                 "speed of each connection (server or distance): " +
                     "more connections helped ($compared)"
@@ -193,6 +220,40 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         }
     }
 
+    private fun average(of: List<FluxWorkerSearch.Measured>): Double =
+        of.sumOf { it.bytesPerSecond * it.seconds } /
+            of.sumOf { it.seconds }
+
+    private fun named(of: List<FluxWorkerSearch.Measured>): String {
+
+        val first = of.first().workers
+        val last = of.last().workers
+
+        return (if (first == last) "$first" else "$first to $last") +
+            " connections ${speed(average(of))}"
+    }
+
+    /**
+     * How much the speed changed although the number of connections
+     * did not. A wide range points to the network or the server.
+     */
+    private fun steadiness(facts: Facts): String? {
+
+        val main = facts.measured.maxByOrNull { it.seconds }
+            ?: return null
+
+        val speeds = periods()
+            .filter { it.target == main.workers && !it.waiting }
+            .map { it.bytesPerSecond }
+            .sorted()
+
+        if (speeds.size < 10) return null
+
+        return "With ${main.workers} connections the speed was mostly " +
+            "${speed(speeds[speeds.size / 10])} to " +
+            speed(speeds[speeds.size * 9 / 10])
+    }
+
     fun text(facts: Facts): String = buildString {
 
         appendLine("Likely limit: ${verdict(facts)}")
@@ -203,7 +264,29 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             appendLine("The phone became hot. That can lower the speed.")
         }
 
+        val slept = all.sumOf { it.sleptMs }
+        if (slept >= 1_000L || facts.wakes > 0) {
+            appendLine(
+                "The phone slept ${slept / 1000L} s and was woken " +
+                    "${facts.wakes} times to try again."
+            )
+        }
+
+        if (facts.chosen > 0) {
+            appendLine("Connections chosen by hand: ${facts.chosen}")
+        }
+
         facts.comparison?.let { appendLine("Speed test: $it") }
+
+        steadiness(facts)?.let { appendLine(it) }
+
+        if (facts.reasons.isNotEmpty()) {
+            appendLine(
+                "Retries: " + facts.reasons.entries
+                    .sortedByDescending { it.value }
+                    .joinToString("; ") { "${it.value} ${it.key}" }
+            )
+        }
 
         if (facts.measured.isNotEmpty()) {
             appendLine(
@@ -218,14 +301,14 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         appendLine()
         appendLine(
             "time s | MB/s | target/active | network | retries | " +
-                "write % | flush ms | heat"
+                "write % | flush ms | heat | slept s"
         )
 
         for (line in all) {
             appendLine(
                 String.format(
                     Locale.US,
-                    "%d | %.1f | %d/%d | %s | %d | %d | %d | %d",
+                    "%d | %.1f | %d/%d | %s | %d | %d | %d | %d | %d",
                     line.untilMs / 1000L,
                     line.bytesPerSecond / 1e6,
                     line.target,
@@ -236,7 +319,8 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                         line.durationMs * line.active.coerceAtLeast(1)
                         ).coerceAtLeast(1L),
                     line.flushMs,
-                    line.heat
+                    line.heat,
+                    line.sleptMs / 1000L
                 )
             )
         }

@@ -91,4 +91,85 @@ class FluxSpeedLogTest {
         assertTrue(text.contains("40.0 | 16/16 | wifi"))
         assertFalse(text.contains("http"))
     }
+
+    /** The log of a real 16.6 GB download on mobile data. */
+    @Test
+    fun servedConnectionsAreNotCalledRefused() {
+
+        val measured = listOf(
+            Triple(4, 21.1, 3.0), Triple(8, 34.0, 343.0),
+            Triple(9, 28.2, 16.0), Triple(10, 14.3, 8.0),
+            Triple(12, 24.8, 6.0), Triple(16, 28.3, 14.0),
+            Triple(24, 31.5, 10.0), Triple(25, 28.6, 7.0),
+            Triple(31, 18.0, 6.0), Triple(32, 21.5, 35.0)
+        ).map { (count, speed, seconds) ->
+            FluxWorkerSearch.Measured(count, speed * 1e6, seconds)
+        }
+
+        val facts = FluxSpeedLog.Facts(8, measured, 4, 8, 32, null)
+        val verdict = log().verdict(facts)
+
+        assertTrue(verdict, verdict.startsWith("network, or the server"))
+        assertTrue(
+            verdict,
+            verdict.contains(
+                "8 connections 34.0 MB/s, 12 to 32 connections"
+            )
+        )
+    }
+
+    @Test
+    fun aSingleSpeedSaysNothingAboutTheLimit() {
+
+        assertEquals("unclear", log().verdict(facts(8 to 30e6)))
+        assertTrue(
+            log().verdict(facts(8 to 30e6, 9 to 60e6))
+                .startsWith("unclear")
+        )
+    }
+
+    @Test
+    fun sleepAndReasonsAreShown() {
+
+        val log = FluxSpeedLog()
+
+        for (i in 0..20) {
+
+            // The phone slept for 100 s in the tenth period.
+            val extra = if (i >= 10) 100_000L else 0L
+
+            log.add(
+                FluxSpeedLog.Reading(
+                    i * 5_000L + extra, i * 50_000_000L, 8, 8, "mobile",
+                    i, 0L, 0L, 0L, 0, false, 7_000L + extra
+                )
+            )
+        }
+
+        assertEquals(100_000L, log.periods().sumOf { it.sleptMs })
+
+        val text = log.text(
+            facts(8 to 30e6).copy(
+                reasons = mapOf(
+                    "no data in time" to 3, "server answered 503" to 9
+                ),
+                wakes = 2,
+                chosen = 16
+            )
+        )
+
+        assertTrue(text, text.startsWith("Likely limit: weak network"))
+        assertTrue(text, text.contains("slept 100 s and was woken 2 times"))
+        assertTrue(text, text.contains("chosen by hand: 16"))
+        assertTrue(
+            text,
+            text.contains(
+                "Retries: 9 server answered 503; 3 no data in time"
+            )
+        )
+        assertTrue(
+            text,
+            text.contains("With 8 connections the speed was mostly 10.0")
+        )
+    }
 }

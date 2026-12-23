@@ -3,6 +3,7 @@ package com.flux.engine
 import com.flux.engine.FluxHostPolicy.State
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -86,11 +87,11 @@ class FluxHostPolicyTest {
         assertEquals(State.WAITING, short.state)
 
         assertFalse(
-            policy.decide(121_000, 5, false, false, false).awake
+            policy.decide(301_000, 5, false, false, false).awake
         )
 
         assertTrue(
-            policy.decide(130_000, 6, false, false, false).awake
+            policy.decide(310_000, 6, false, false, false).awake
         )
     }
 
@@ -105,5 +106,71 @@ class FluxHostPolicyTest {
 
         assertTrue(checking.awake)
         assertEquals(State.PUBLISHING, checking.state)
+    }
+
+    @Test
+    fun aSleepingPhoneIsWokenToTryAgain() {
+
+        val policy = FluxHostPolicy()
+
+        assertNull(policy.decide(0, 5, false, false, false).wakeInMs)
+
+        // The network is there, but no data comes.
+        var now = 301_000L
+        val asleep = policy.decide(now, 5, false, false, false)
+
+        assertFalse(asleep.awake)
+        assertEquals(60_000L, asleep.wakeInMs)
+
+        // The alarm gives one more minute, not the full allowance.
+        now += 60_000L
+        policy.woke(now)
+
+        val tries = policy.decide(now + 500, 5, false, false, false)
+        assertTrue(tries.awake)
+        assertNull(tries.wakeInMs)
+
+        assertFalse(
+            policy.decide(now + 61_000, 5, false, false, false).awake
+        )
+
+        // Data arrives again: everything starts over.
+        now += 120_000L
+        policy.woke(now)
+        assertTrue(policy.decide(now, 6, false, false, false).awake)
+        assertTrue(
+            policy.decide(now + 299_000, 6, false, false, false).awake
+        )
+        assertEquals(
+            60_000L,
+            policy.decide(now + 301_000, 6, false, false, false).wakeInMs
+        )
+    }
+
+    @Test
+    fun longOutagesAreCheckedLessOftenAndPausesNever() {
+
+        val policy = FluxHostPolicy()
+        val delays = mutableListOf<Long>()
+        var now = 0L
+
+        repeat(15) {
+
+            val decision = policy.decide(now, 5, false, true, false)
+
+            assertFalse(decision.awake)
+
+            val delay = decision.wakeInMs!!
+            delays.add(delay)
+            now += delay
+            policy.woke(now)
+        }
+
+        assertEquals(60_000L, delays.first())
+        assertEquals(600_000L, delays.last())
+        assertEquals(delays.sorted(), delays)
+
+        assertNull(policy.decide(now, 5, true, false, false).wakeInMs)
+        assertNull(policy.decide(now, 5, false, false, true).wakeInMs)
     }
 }

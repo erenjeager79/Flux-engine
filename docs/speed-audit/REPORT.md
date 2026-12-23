@@ -1,5 +1,7 @@
 # Flux 0.7.0: PR #4 and PR #5 combined
 
+**Newer versions:** see `FINAL-SPEED-REPORT.md`.
+
 One AI did the design, the build and the review. This is **not an independent review**. The work log is in `LEDGER.md`.
 
 ## Status

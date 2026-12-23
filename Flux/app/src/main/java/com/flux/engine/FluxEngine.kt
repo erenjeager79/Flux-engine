@@ -193,9 +193,11 @@ class FluxEngine(
     private val patientOutageMs: Long = outageLimitMs,
 
     // Optional: compares 8 and 16 workers once in a large download.
-    private val compareWorkers: Boolean = false
+    private val compareWorkers: Boolean = false,
+    // From this size on, the number of workers may change during the
+    // download. Smaller files end before that could matter.
+    private val adjustableFrom: Long = Long.MAX_VALUE
 ) {
-
     init {
         // The journal cannot describe a prefix that is still
         // arriving beside the parallel ranges.
@@ -251,6 +253,70 @@ class FluxEngine(
     val comparison: String?
         get() = lastSchedule?.comparisonResult()
 
+    // What the user chose: 0 is Auto, -1 is not known yet.
+    private val chosenWorkers = AtomicInteger(-1)
+
+    /** True once the user has changed the number by hand. */
+    @Volatile
+    var changedByHand = false
+        private set
+
+    /** The number that the user chose, or 0 while Auto decides. */
+    val choice: Int
+        get() = chosenWorkers.get().coerceAtLeast(0)
+
+    /**
+     * Uses [count] connections from now on, or Auto if it is 0. Before
+     * the size is known, the choice is only remembered. False if this
+     * file does not allow a change.
+     */
+    fun chooseWorkers(count: Int): Boolean {
+
+        require(count in 0..FluxWorkerSearch.MOST)
+
+        chosenWorkers.set(count)
+        changedByHand = true
+        applyChoice()
+
+        // Without parallel ranges there is only one connection.
+        return total <= 0L || total >= adjustableFrom &&
+            (scheduler != null || downloaded.get() <= PROBE)
+    }
+
+    private fun applyChoice() {
+
+        val schedule = scheduler ?: return
+
+        if (total < adjustableFrom) return
+
+        synchronized(chosenWorkers) {
+            schedule.choose(
+                chosenWorkers.get().takeIf { it > 0 }
+                    ?.coerceAtMost(schedule.maximumWorkers)
+            )
+
+            workerLimit = schedule.workerTarget()
+        }
+    }
+
+    // Why requests had to be repeated. Never contains an address.
+    private val reasons =
+        java.util.concurrent.ConcurrentHashMap<String, AtomicInteger>()
+
+    val retryReasons: Map<String, Int>
+        get() = reasons.mapValues { it.value.get() }
+
+    /** Answers with which the server itself refused a connection. */
+    val serverRefusals: Int
+        get() = LIMITING.sumOf {
+            reasons[FluxRetryReason.http(it)]?.get() ?: 0
+        }
+
+    private fun countRetry(e: IOException) {
+        retries.incrementAndGet()
+        reasons.getOrPut(FluxRetryReason.of(e)) { AtomicInteger() }
+            .incrementAndGet()
+    }
     /**
      * Length of the beginning that parallel workers have completely
      * written. It is never written again.
@@ -297,7 +363,6 @@ class FluxEngine(
 
         // Saved progress worth protecting from an automatic restart.
         private const val VALUABLE_BYTES = 67108864L
-
         private const val BATCH_NANOS = 200_000_000L
 
         // Checks before a pasted link may continue a file.
@@ -1383,8 +1448,11 @@ class FluxEngine(
 
     private fun describe(schedule: FluxScheduler): String {
 
-        val kind = if (adaptiveRun) "Adaptive" else "Parallel"
-
+        val kind = when {
+            choice > 0 && total >= adjustableFrom -> "Chosen"
+            adaptiveRun -> "Adaptive"
+            else -> "Parallel"
+        }
         return "$kind: ${schedule.workerTarget()} workers"
     }
 
@@ -1642,9 +1710,11 @@ class FluxEngine(
         // below must then be skipped: downloaded lags size until
         // the prefix completes. download() re-checks coverage
         // after joining both phases, so safety is unchanged.
-        gatedPrefixPending: Boolean = false
-    ): Int {
+        gatedPrefixPending: Boolean = false,
 
+        // Most workers that Auto uses.
+        automatic: Int = maxWorkers
+    ): Int {
         val link = Link(original, request.url)
 
         adaptiveRun = adaptive
@@ -1660,17 +1730,16 @@ class FluxEngine(
             tailPlanMode = if (tailPlanV2) 2 else 0,
             storageGate = storageGate,
             ranges = ranges,
-            fastStart = adaptive
+            fastStart = adaptive,
+            automatic = automatic
         )
-
         parallelStart = firstLength
 
         if (compareWorkers) schedule.compare(FluxWorkerComparison())
 
         scheduler = schedule
-
         lastSchedule = schedule
-
+        applyChoice()
         if (isCancelled()) {
             schedule.stop()
             checkRunning()
@@ -1924,8 +1993,7 @@ class FluxEngine(
                                     lease.attempts++
                                     lease.recovered = 0L
 
-                                    retries.incrementAndGet()
-
+                                    countRetry(e)
                                     val outage = http == null &&
                                         schedule.idleMillis() >=
                                             OUTAGE_MS
@@ -2092,6 +2160,10 @@ class FluxEngine(
         }
     )
 
+    /** Most connections that the user may choose. */
+    private fun mostWorkers(http2: Boolean): Int =
+        if (http2) 6 else FluxWorkerSearch.MOST
+
     /** Longest wait of one worker, so that all share the probing. */
     private fun outageDelay(): Long {
 
@@ -2231,8 +2303,7 @@ class FluxEngine(
 
                     val delay = FluxRetry.delay(e.retryAfter, attempt)
 
-                    retries.incrementAndGet()
-
+                    countRetry(e)
                     mode = "Server retry: ${attempt + 1}"
 
                     attempt++
@@ -2496,18 +2567,28 @@ class FluxEngine(
             )
         }
 
-        val maxWorkers = if (requestedWorkers == 0) {
+        val http2 = negotiatedProtocol == Protocol.HTTP_2.name
+        val automatic = autoCap(size, http2)
+        val adjustable = size >= adjustableFrom
 
-            autoCap(size, negotiatedProtocol == Protocol.HTTP_2.name)
-
-        } else {
-
-            requestedWorkers.coerceIn(1, 16)
+        val maxWorkers = when {
+            adjustable -> mostWorkers(http2)
+            requestedWorkers == 0 -> automatic
+            else -> requestedWorkers.coerceIn(1, 16)
         }
 
-        workerLimit = maxWorkers
-        mode = "Parallel: $maxWorkers workers (resuming)"
+        val initialWorkers = if (adjustable && choice > 0) {
+            minOf(choice, maxWorkers)
+        } else {
+            minOf(
+                learnedWorkers.coerceIn(2, 16), maxWorkers,
+                if (requestedWorkers == 0) automatic else maxWorkers
+            )
+        }
 
+        workerLimit = if (adjustable) initialWorkers else maxWorkers
+
+        mode = "Parallel: $workerLimit workers (resuming)"
         val usedWorkers = try {
 
             parallel(
@@ -2519,10 +2600,11 @@ class FluxEngine(
                 // strong validator (see singleMode above).
                 strongEtag!!,
                 destination,
-                minOf(learnedWorkers.coerceIn(2, 16), maxWorkers),
+                initialWorkers,
                 maxWorkers,
-                requestedWorkers == 0,
-                gaps.map { Segment(it.start, it.endExclusive) }
+                adjustable || requestedWorkers == 0,
+                gaps.map { Segment(it.start, it.endExclusive) },
+                automatic = if (adjustable) automatic else maxWorkers
             )
 
         } catch (e: RangeRejected) {
@@ -2943,6 +3025,9 @@ class FluxEngine(
 
         checkRunning()
 
+        // Unless the user was faster on the screen.
+        chosenWorkers.compareAndSet(-1, requestedWorkers)
+
         val baseRequest = request.newBuilder()
             .removeHeader("Range")
             .removeHeader("If-Range")
@@ -2950,7 +3035,6 @@ class FluxEngine(
             .build()
 
         val saved = recovery?.load()
-
         if (saved != null && saved.validator.startsWith(WEAK)) {
 
             if (recovery?.relinked == true) {
@@ -3007,8 +3091,8 @@ class FluxEngine(
         var firstLength = 0L
         var initialWorkers = 1
         var maxWorkers = 1
+        var automatic = 0
         var isAdaptive = false
-
         var ranges: List<Segment>? = null
         var relinkedFrom: FluxSnapshot? = null
 
@@ -3150,7 +3234,22 @@ class FluxEngine(
             val available = (size - firstLength) / MIN_SEGMENT
             val isH2 = response.protocol == Protocol.HTTP_2
 
-            if (requestedWorkers == 0) {
+            if (size >= adjustableFrom) {
+
+                // The user may choose another number at any time, so
+                // more workers are ready than Auto uses.
+                val wanted = choice
+
+                isAdaptive = true
+                maxWorkers = mostWorkers(isH2)
+                automatic = minOf(autoCap(size, isH2), maxWorkers)
+
+                initialWorkers = if (wanted == 0) {
+                    minOf(learnedWorkers.coerceIn(2, 16), automatic)
+                } else {
+                    minOf(wanted, maxWorkers)
+                }
+            } else if (requestedWorkers == 0) {
                 isAdaptive = true
                 maxWorkers = minOf(
                     autoCap(size, isH2).toLong(),
@@ -3412,7 +3511,12 @@ class FluxEngine(
                     initialWorkers,
                     maxWorkers,
                     isAdaptive,
-                    ranges
+                    ranges,
+                    automatic = if (automatic > 0) {
+                        automatic
+                    } else {
+                        maxWorkers
+                    }
                 )
             }
 

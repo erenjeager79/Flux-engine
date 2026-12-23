@@ -55,6 +55,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync"/>
 
+        <!-- Its own alarm during a download without data. -->
+        <receiver
+            android:name="com.flux.engine.FluxWakeReceiver"
+            android:exported="false"/>
+
         <receiver
             android:name="com.flux.engine.FluxBootReceiver"
             android:enabled="true"

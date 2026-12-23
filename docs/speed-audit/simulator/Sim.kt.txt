@@ -81,7 +81,20 @@ fun simulate(s:Sc, sizeGB:Double, fixed:Int?, seed:Long, trace:Boolean=false, le
   return Res(t,sch.issued(),refused,sumW/steps,sch.workerTarget(),sb.toString())
 }
 val MB=1e6
+val LOG=doubleArrayOf(34.9,26.0,32.3,26.0,19.9,32.5,31.8,34.5,34.2,33.2,36.5,29.6,31.0,29.8,28.4,37.0,35.3,25.2,34.9,30.9,35.2,24.8,20.9,16.8,21.7,16.3,15.2,35.7,40.6,38.9,41.3,50.2,47.9,33.5,35.7,33.9,22.7,25.8,17.2,19.5,28.2,36.3,37.8,28.5,14.1,28.8,36.1,36.6,38.2,44.3,28.4,23.5,18.0,16.8,22.5,15.8,18.6,18.5,18.5,22.2,20.0,14.6,22.7,28.8,10.6,14.8,12.0,19.6,21.5,41.7,36.3,44.8,45.3,32.7,40.8,48.1,42.4,40.7,51.5,48.3,41.7,47.4,39.7,47.3,50.0,48.0,46.4,44.5,41.5,40.3,41.1,39.9,31.9,25.4,47.0,35.4,34.3,23.1,20.4,10.4,10.6,15.0,17.6,26.9,32.5,28.8,15.0)
+fun trace(t:Double,scale:Double=1.0):Double{ val x=(t/5.0)%LOG.size; val i=x.toInt(); val f=x-i; return LOG[i]*(1-f)+LOG[(i+1)%LOG.size]*f }
+// Slow random walk between 10 and 55 MB/s, like mobile data.
+fun walk(t:Double,p:Double):Double{ val v=sin(t/(37+p))+sin(t/(71+p)+p)+sin(t/(19+p/2)+2*p); return exp(ln(25*MB)+0.33*v) }
 val scenarios=listOf(
+  Sc("X phone log, per-conn 6",cap={t->trace(t)*MB},perConn={6*MB},noise=0.12),
+  Sc("Y mobile walk, per-conn 6",cap={t->walk(t,3.0)},perConn={6*MB},noise=0.2),
+  Sc("Z mobile walk, over 8 costs 1%",cap={t->walk(t,11.0)},perConn={6*MB},noise=0.2,penalty={n->1.0-0.01*max(0,n-8)}),
+  Sc("4 phone log, over 8 costs 1.5%",cap={t->trace(t)*MB},perConn={6*MB},noise=0.15,penalty={n->1.0-0.015*max(0,n-8)}),
+  Sc("5 mobile walk, over 8 costs 1.5%",cap={t->walk(t,4.0)*1.2},perConn={6*MB},noise=0.2,penalty={n->1.0-0.015*max(0,n-8)}),
+  Sc("6 slow for 200 s then line 60, per-conn 3",cap={t->if(t<200) 15*MB else 60*MB},perConn={3*MB},noise=0.2),
+  Sc("1 mobile walk, per-conn 0.75",cap={t->walk(t,5.0)},perConn={0.75*MB},noise=0.2),
+  Sc("2 mobile walk, per-conn 2",cap={t->walk(t,7.0)},perConn={2*MB},noise=0.2),
+  Sc("3 8 then slow server conns at 200 s",cap={t->walk(t,7.0)*1.5},perConn={t->if(t<200) 6*MB else 1*MB},noise=0.2),
   Sc("A per-conn 3MB/s, line 50",cap={50*MB},perConn={3*MB}),
   Sc("B per-conn 6, line 50, noise .15",cap={50*MB},perConn={6*MB},noise=0.15),
   Sc("C no per-conn limit, line 50",cap={50*MB},perConn={100*MB},noise=0.1),

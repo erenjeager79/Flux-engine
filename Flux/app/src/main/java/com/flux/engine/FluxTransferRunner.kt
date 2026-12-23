@@ -45,6 +45,8 @@ class FluxTransferRunner private constructor(
         // Smaller rejected files are removed without asking.
         private const val VALUABLE = 64L * 1024 * 1024
 
+        // Smaller files end before another number could matter.
+        private const val ADJUSTABLE = 256L * 1024 * 1024
         // An outage of one night must not end a large download.
         private const val PATIENCE_MS = 24L * 60 * 60 * 1000
         private const val LOG_SECONDS = 5L
@@ -144,6 +146,11 @@ class FluxTransferRunner private constructor(
         var kind: List<Boolean>? = null
         var validated = false
         var offline = false
+
+        // Attempts of a phone that was asleep.
+        @Volatile
+        var wakes = 0
+
         @Volatile
         var hash: FluxEarlyHash? = null
     }
@@ -174,6 +181,10 @@ class FluxTransferRunner private constructor(
     /** Lets the service react at once instead of at its next poll. */
     @Volatile
     var onActivity: (() -> Unit)? = null
+
+    /** The service holds the phone awake for the next attempt. */
+    @Volatile
+    var onWake: (() -> Unit)? = null
 
     @Volatile
     var lastOutcome: Outcome? = null
@@ -363,6 +374,7 @@ class FluxTransferRunner private constructor(
                 },
                 patientOutageMs = PATIENCE_MS,
                 compareWorkers = compareWorkers,
+                adjustableFrom = ADJUSTABLE,
                 recovery = object : FluxRecovery {
 
                     override val relinked = order.relinked
@@ -481,6 +493,41 @@ class FluxTransferRunner private constructor(
     /** Runs start-up cleaning once. Do not call on the main thread. */
     fun maintain() = maintenance.value
 
+    /** The alarm of a sleeping phone: tries again at once. */
+    fun wakeUp() {
+
+        val current = job ?: return
+
+        // First, so the service knows whether there is a network. The
+        // phone stays awake until this returns. The service is always
+        // told, because it sets the next alarm.
+        refreshNetwork()
+        onWake?.invoke()
+
+        if (controller.active !== current.task) return
+        if (current.task.isPaused()) return
+
+        current.wakes++
+        current.task.retryNow()
+    }
+
+    /**
+     * Changes the number of connections of the running download. 0 lets
+     * Auto decide. False if this file does not allow a change.
+     */
+    fun chooseWorkers(count: Int): Boolean {
+
+        val task = job?.task ?: return false
+
+        journal("WORKERS_CHOSEN", "count=$count")
+
+        return task.chooseWorkers(count)
+    }
+
+    /** When the running download started, on Android's clock. */
+    val startedAt: Long?
+        get() = job?.started
+
     /** Corrects a network callback that was missed. */
     fun refreshNetwork() {
 
@@ -565,23 +612,32 @@ class FluxTransferRunner private constructor(
                         android.os.PowerManager::class.java
                     ).currentThermalStatus
                 }.getOrDefault(0),
-                task.isPaused() || task.isHeld()
+                task.isPaused() || task.isHeld(),
+                // The second clock stands still while the phone sleeps.
+                SystemClock.elapsedRealtime() -
+                    SystemClock.uptimeMillis()
             )
         )
     }
 
-    private fun facts(task: FluxEngine) = FluxSpeedLog.Facts(
-        Runtime.getRuntime().availableProcessors(),
-        task.measured,
-        task.refusals,
-        task.workerLimit,
-        task.maximumWorkers,
-        task.comparison
-    )
+    private fun facts(job: Job) = job.task.let { task ->
+        FluxSpeedLog.Facts(
+            Runtime.getRuntime().availableProcessors(),
+            task.measured,
+            // A single 403 can also be an expired address.
+            if (task.refusals > 0) task.serverRefusals else 0,
+            task.workerLimit,
+            task.maximumWorkers,
+            task.comparison,
+            task.retryReasons,
+            job.wakes,
+            task.choice
+        )
+    }
 
     /** Speed log of the running or the last download, for copying. */
     fun speedLog(): String? = job
-        ?.let { runCatching { it.log.text(facts(it.task)) }.getOrNull() }
+        ?.let { runCatching { it.log.text(facts(it)) }.getOrNull() }
         ?: lastLog
 
     @Volatile
@@ -650,7 +706,7 @@ class FluxTransferRunner private constructor(
             job.hash?.stop()
             lastLog = runCatching {
                 record(job)
-                job.log.text(facts(job.task))
+                job.log.text(facts(job))
             }.getOrNull()
 
             job.channel?.let { runCatching { it.close() } }
@@ -1079,8 +1135,12 @@ class FluxTransferRunner private constructor(
             .learningTransport(result.negotiatedProtocol)
 
         // A resumed or interrupted run does not measure how well a
-        // number of connections performs.
-        if (task.resumedBytes == 0L && !task.interrupted) {
+        // number of connections performs. Nor does one in which the
+        // user changed the number.
+        if (
+            task.resumedBytes == 0L && !task.interrupted &&
+            !task.changedByHand
+        ) {
             runCatching {
                 learning.record(
                     job.url.host,
@@ -1160,6 +1220,9 @@ class FluxTransferRunner private constructor(
             "\nServer addresses: ${job.stats.addresses()}" +
             "\nRequests: ${task.metrics.rangeRequests.get()}" +
             "\nRetries: ${task.retries.get()}" +
+            task.retryReasons.entries
+                .sortedByDescending { it.value }
+                .joinToString("") { "\n  ${it.value} ${it.key}" } +
             "\nStalls: ${task.metrics.stalls.get()}" +
             "\n" + job.stats.report()
     }
