@@ -31,6 +31,8 @@ android {
 
             // Robolectric opens real files through this class.
             all {
+                // Many tests hold whole files of 20 to 48 MB.
+                maxHeapSize = '1g'
                 jvmArgs '--add-opens=java.base/java.io=ALL-UNNAMED'
             }
         }
