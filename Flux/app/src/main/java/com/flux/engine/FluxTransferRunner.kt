@@ -1106,12 +1106,9 @@ class FluxTransferRunner private constructor(
 
         job.channel = channel
 
-        // Otherwise the end result must be read from storage.
-        if (
-            direct && size >= VALUABLE &&
-            job.order.expectedHash.isEmpty() &&
-            FluxServerChecksum.sha256(response::header) == null
-        ) {
+        // Also when there is a checksum to compare with. Only bytes that
+        // Android has accepted are read, from the file itself.
+        if (direct && size >= VALUABLE) {
             job.hash = FluxEarlyHash(channel, {
                 job.task.finishedPrefix()
             }).start()

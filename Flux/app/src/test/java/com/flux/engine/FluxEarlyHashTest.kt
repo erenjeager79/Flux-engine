@@ -99,4 +99,31 @@ class FluxEarlyHashTest {
         }
         throw AssertionError("accepted")
     }
+
+    /** The checksum of the user is compared with the early result too. */
+    @Test
+    fun aWrongChecksumIsStillFound() {
+
+        write(0, data.size)
+        finished.set(data.size.toLong())
+
+        val hash = start()
+
+        Thread.sleep(500L)
+
+        val early = checkNotNull(hash.stop())
+        val right = verify(null).sha256
+
+        fun check(expected: String) = file.inputStream().use {
+            it.skip(early.bytes)
+            FluxGuard.verify(
+                it, "a.bin", data.size.toLong(), expected, early = early
+            ) { false }
+        }
+
+        assertEquals(right, check(right).sha256)
+
+        val failure = runCatching { check("0".repeat(64)) }
+        assertTrue("$failure", failure.isFailure)
+    }
 }

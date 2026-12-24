@@ -10,8 +10,8 @@ import java.security.MessageDigest
  * large file does not have to be read again at the end.
  *
  * It only reads the finished beginning of the file, which is never
- * written again. The result describes the file and proves nothing, so
- * it is not used when there is a checksum to compare with.
+ * written again. The bytes come from the file itself, after Android has
+ * accepted them, so the result can also be compared with a checksum.
  */
 class FluxEarlyHash(
     private val channel: FileChannel,
