@@ -389,4 +389,52 @@ class FluxWorkerSearchTest {
         search.run(30, ::perConnection)
         assertEquals(32, search.target)
     }
+
+    // ---- Slow lines and a network that becomes faster ----
+
+    @Test
+    fun aSlowLineIsNotTestedAllTheTime() {
+
+        val search = FluxWorkerSearch(4, 32)
+        var steps = 0
+        var before = search.target
+
+        repeat(300) {
+            search.run(1) { 3e6 }
+            if (search.target > before) steps++
+            before = search.target
+        }
+
+        assertTrue("$steps", steps <= 5)
+        assertTrue("${search.target}", search.target <= 8)
+    }
+
+    /** As in a real download: 2 MB/s for minutes, then 31 MB/s. */
+    @Test
+    fun oneConnectionIsNotKeptWhenTheNetworkBecomesMuchFaster() {
+
+        val search = FluxWorkerSearch(4, 32)
+
+        // Here one connection is the best.
+        search.run(400) { 2.4e6 / (1.0 + 0.25 * (it - 1)) }
+        assertTrue("${search.target}", search.target <= 2)
+
+        // Then each connection brings something again.
+        search.run(45) { minOf(it * 15e6, 66e6) }
+        assertTrue("${search.target}", search.target >= 4)
+    }
+
+    @Test
+    fun oneBadMomentDoesNotKeepOneConnectionForMinutes() {
+
+        val search = FluxWorkerSearch(1, 32)
+
+        // Exactly when it tries two, the line is slow.
+        repeat(30) {
+            search.run(1) { if (it > 1) 14e6 else 30e6 }
+        }
+
+        search.run(75) { minOf(it * 25e6, 66e6) }
+        assertTrue("${search.target}", search.target >= 2)
+    }
 }

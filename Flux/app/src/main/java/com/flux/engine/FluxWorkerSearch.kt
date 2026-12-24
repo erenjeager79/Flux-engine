@@ -119,7 +119,7 @@ class FluxWorkerSearch(
 
     private val totals = LinkedHashMap<Int, DoubleArray>()
 
-    /** Counts used for a while, with their average speeds. */
+    /** Counts used since the last great change, with their speeds. */
     fun measured(): List<Measured> = totals
         .filterValues { it[1] >= 3.0 }
         .map { (workers, sum) ->
@@ -284,6 +284,18 @@ class FluxWorkerSearch(
         target = steppedFrom
         rollbacks++
         if (more) failedSteps++ else fewerWanted = false
+
+        if (more && baseline < SLOW) {
+            // On a slow line the data of every connection that ends is
+            // lost, and it takes seconds until the line is free again.
+            pause = maxOf(pause, SLOW_PAUSE)
+        }
+
+        // One or two are rarely the best for long.
+        if (steppedFrom < FEW && baseline >= SLOW && !proven(target)) {
+            pause = minOf(pause, SLOW_PAUSE)
+        }
+
         nextTrial = maxOf(now + pause, if (more) 0L else nextTrial)
         settle(now)
     }
@@ -387,15 +399,34 @@ class FluxWorkerSearch(
                 )
         ) {
 
-            // A faster network can carry counts that lost before.
-            if (rate > settledRate) {
+            val faster = rate > settledRate
+
+            // Almost another network: old comparisons do not count.
+            val another = rate > settledRate * MUCH_FASTER &&
+                rate > average(target) * MUCH_FASTER
+
+            if (faster) {
+                // It can carry counts that lost before.
                 waiting.keys.removeAll { it > target }
+            } else if (target < FEW && !proven(target)) {
+                // One lost packet slows down half of the download.
+                // With more connections it matters less.
+                waiting.keys.removeAll { it in target + 1..FEW }
+                failedSteps = 0
+            }
+
+            if (another) {
+                failedSteps = 0
+                totals.clear()
             }
 
             settledRate = rate
-            if (!proven(target) || rate > average(target) * 1.4) {
+            if (another || !proven(target) || rate > average(target) * 1.4) {
                 pause = FIRST_PAUSE
-                nextTrial = minOf(nextTrial, now + FIRST_PAUSE / 2)
+                nextTrial = minOf(
+                    nextTrial,
+                    if (another || target < FEW) now else now + FIRST_PAUSE / 2
+                )
             }
         }
 
@@ -534,12 +565,19 @@ class FluxWorkerSearch(
             else -> target * 2
         }.coerceAtMost(allowed)
 
-        val possible = if (!waits(next, now)) {
-            next
-        } else {
+        val possible = when {
+
+            !waits(next, now) -> next
+
+            // From one or two there is nothing in between, so without
+            // this a single bad moment would keep it there for minutes.
+            target < FEW -> minOf(FEW, allowed).takeIf {
+                it > target && !waits(it, now) && !proven(target)
+            } ?: return
+
             // In between, if that has not lost as well.
-            (target + (target + 1) / 2).takeIf {
-                it < next && !waits(it, now) && target >= 4
+            else -> (target + (target + 1) / 2).takeIf {
+                it < next && !waits(it, now) && target >= FEW
             } ?: return
         }
 
@@ -716,7 +754,14 @@ class FluxWorkerSearch(
         private const val USUAL = 16
         private const val WORTHWHILE_ABOVE_USUAL = 0.05
 
+        private const val FEW = 4
+        private const val MUCH_FASTER = 2.0
+
+        // Bytes per second.
+        private const val SLOW = 5_000_000.0
+
         private const val SECOND = 1_000_000_000L
+        private const val SLOW_PAUSE = 45L * SECOND
         private const val LONGEST_PAUSE_ABOVE_USUAL = 240L * SECOND
         private const val KEPT_WINDOWS = 8
         private const val SHIFT_WINDOWS = 5

@@ -12,8 +12,12 @@ import java.util.Locale
  * another way through the network. No choice here is final:
  *
  * - Addresses are only compared while they are used at the same time.
- * - One is preferred if it was clearly faster in two comparisons, or
- *   very much faster in one. Connections over the others then move.
+ * - One is preferred if it was clearly faster in three comparisons,
+ *   very much faster in two, or many times faster in one. Connections over the others then move.
+ * - The connections of one address say little about all of them: two
+ *   slower addresses together can be faster than the best one alone.
+ *   So leaving an address is a trial. If the total speed falls, the
+ *   connections use all addresses again for some minutes.
  * - From time to time, and after every collapse of the speed, one
  *   connection tries another address again.
  * - An address that does not answer rests for some minutes.
@@ -93,13 +97,85 @@ class FluxRoutes(
     private var compareFrom = Long.MIN_VALUE
     private var lastMove = Long.MIN_VALUE
 
+    // All data so far, at moments of the last seconds.
+    private class Moment(val at: Long, val bytes: Long)
+
+    private val moments = ArrayDeque<Moment>()
+    private var received = 0L
+
+    // The address that is being left, and the total speed before.
+    private var trial: Place? = null
+    private var totalBefore = 0.0
+
+    // Leaving an address made it slower: until then all are used.
+    private var togetherUntil = Long.MIN_VALUE
+    private var together = TOGETHER_NS
+
+    /** Speed of all connections in the last [length], if known. */
+    private fun total(now: Long, length: Long): Double? {
+
+        val first = moments.firstOrNull { now - it.at <= length }
+            ?: return null
+        val seconds = (now - first.at) / 1e9
+
+        return if (seconds < 1.0) {
+            null
+        } else {
+            (received - first.bytes) / seconds
+        }
+    }
+
+    /** Ends the trial once its effect is known. */
+    private fun judge(now: Long) {
+
+        val left = trial ?: return
+
+        // Something else happened since, perhaps a pause.
+        if (now - lastMove > LONGEST_TRIAL_NS) {
+            trial = null
+            return
+        }
+
+        if (
+            now - lastMove < SETTLED_NS ||
+            flows.values.any { it.place === left && it.open > 0 }
+        ) return
+
+        val after = total(now, SETTLED_NS - START_NS) ?: return
+
+        trial = null
+
+        if (after >= totalBefore * LEAST_KEPT) return
+
+        togetherUntil = now + together
+        together = minOf(together * 2, LONGEST_TOGETHER_NS)
+
+        for (server in servers.values) {
+            server.preferred = null
+            server.other = false
+            for (place in server.places.values) {
+                place.losses = 0
+                place.slow = false
+            }
+        }
+
+        onChange?.invoke("that was slower: all addresses are used again")
+    }
+
     /** Why the preferred address changed, for the speed log. */
     @Volatile
     var onChange: ((String) -> Unit)? = null
 
+    // A server can have more than 26 addresses in a long download.
+    private fun letter(number: Int): Char = when {
+        number < 26 -> 'A' + number
+        number < 52 -> 'a' + (number - 26)
+        else -> '?'
+    }
+
     private fun place(server: Server, address: InetAddress): Place =
         server.places.getOrPut(address) {
-            Place(address, 'A' + minOf(letters++, 25))
+            Place(address, letter(letters++))
         }
 
     /**
@@ -233,6 +309,7 @@ class FluxRoutes(
 
             flow.lastData = now
             flow.place.bytes += count
+            received += count
             flow.place.works = true
 
             if (now >= flow.opened + START_NS) flow.bytes += count
@@ -259,7 +336,9 @@ class FluxRoutes(
     fun isLeaving(name: String, address: InetAddress): Boolean =
         synchronized(gate) {
             val server = servers[name] ?: return false
-            server.preferred != null && server.places[address]?.slow == true
+            val place = server.places[address] ?: return false
+            server.preferred != null && place.slow &&
+                (trial == null || trial === place)
         }
 
     private fun compare(now: Long) {
@@ -284,6 +363,8 @@ class FluxRoutes(
     private fun compare(server: Server, now: Long) {
 
         class Result(val place: Place, val each: Double, val count: Int)
+
+        if (now < togetherUntil) return
 
         val busy = flows.values
             .filter { it.server === server && it.seconds >= ENOUGH }
@@ -330,12 +411,16 @@ class FluxRoutes(
             }
 
             when {
-                result.each * VERY_MUCH < best.each -> place.losses += 2
+                // No uneven share of a line looks like this.
+                result.each * ALMOST_DEAD < best.each ->
+                    place.losses += PROVEN
+                result.each * VERY_MUCH < best.each ->
+                    place.losses += VERY_CLEAR
                 result.each * clearly < best.each -> place.losses++
                 else -> place.losses = 0
             }
 
-            place.slow = place.losses >= 2
+            place.slow = place.losses >= PROVEN
         }
 
         val before = server.preferred
@@ -375,7 +460,13 @@ class FluxRoutes(
 
             val now = nanoTime()
 
+            moments.addLast(Moment(now, received))
+            while (now - moments.first().at > KEPT_NS) moments.removeFirst()
+
+            judge(now)
+
             if (
+                now < togetherUntil ||
                 lastMove != Long.MIN_VALUE && now - lastMove < MOVE_NS
             ) return null
 
@@ -388,12 +479,21 @@ class FluxRoutes(
                         it.call != null
                 }
 
-                val slow = own.firstOrNull { it.place.slow }
+                val slow = own.firstOrNull {
+                    it.place.slow && (trial == null || trial === it.place)
+                }
 
                 if (slow != null) {
+                    if (trial == null) {
+                        trial = slow.place
+                        totalBefore = total(now, KEPT_NS / 2) ?: 0.0
+                    }
                     lastMove = now
                     return slow.call
                 }
+
+                // Its effect is not known yet.
+                if (trial != null) continue
 
                 // One of many looks for something better.
                 if (
@@ -465,6 +565,7 @@ class FluxRoutes(
 
             server.preferred = flow.place
             measured = true
+            togetherUntil = Long.MIN_VALUE
             onChange?.invoke("address ${flow.place.letter} was faster")
         }
     }
@@ -487,6 +588,10 @@ class FluxRoutes(
                 }
             }
             flows.clear()
+            moments.clear()
+            trial = null
+            togetherUntil = Long.MIN_VALUE
+            together = TOGETHER_NS
             compareFrom = Long.MIN_VALUE
             measured = false
         }
@@ -496,8 +601,18 @@ class FluxRoutes(
     fun bytes(): Map<Char, Long> = synchronized(gate) {
         servers.values.flatMap { it.places.values }
             .filter { it.bytes > 0L }
-            .associate { it.letter to it.bytes }
+            .groupBy { it.letter }
+            .mapValues { (_, places) -> places.sumOf { it.bytes } }
     }
+
+    /** IPv4 or IPv6 for each letter. */
+    fun families(): Map<Char, String> = synchronized(gate) {
+        servers.values.flatMap { it.places.values }
+            .associate { it.letter to family(it.address) }
+    }
+
+    private fun family(address: InetAddress): String =
+        if (address is Inet6Address) "IPv6" else "IPv4"
 
     /** For Diagnostics. Names no address. */
     fun report(): String? = synchronized(gate) {
@@ -518,9 +633,7 @@ class FluxRoutes(
             val seconds = place.seconds + flows.values
                 .filter { it.place === place }.sumOf { it.seconds }
 
-            val kind = if (place.address is Inet6Address) "IPv6" else "IPv4"
-
-            "${place.letter} ($kind) " + String.format(
+            "${place.letter} (${family(place.address)}) " + String.format(
                 Locale.US, "%.0f MB", place.bytes / 1e6
             ) + (
                 if (seconds >= 1.0) {
@@ -549,6 +662,19 @@ class FluxRoutes(
         const val CLEARLY = 1.5
         const val CLEARLY_ALONE = 2.0
         const val VERY_MUCH = 3.0
+
+        // Losses in a row. TCP shares a line unevenly for seconds, so
+        // one comparison proves nothing.
+        const val PROVEN = 3
+        const val VERY_CLEAR = 2
+        const val ALMOST_DEAD = 6.0
+
+        const val KEPT_NS = 10L * SECOND
+        const val SETTLED_NS = 5L * SECOND
+        const val LONGEST_TRIAL_NS = 15L * SECOND
+        const val LEAST_KEPT = 0.97
+        const val TOGETHER_NS = 120L * SECOND
+        const val LONGEST_TOGETHER_NS = 600L * SECOND
 
         const val MOVE_NS = SECOND / 2
         const val TRY_SOON_NS = 10L * SECOND

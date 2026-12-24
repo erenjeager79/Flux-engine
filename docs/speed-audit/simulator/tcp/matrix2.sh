@@ -1,0 +1,3 @@
+#!/bin/bash
+# lines: ALOSS|- client trace delay q loss seed secs caps...
+cd /tmp/net; nl -ba | xargs -P $1 -L 1 bash -c 'A=$1; shift; [ "$A" = - ] || export ALOSS=$A; ./one2.sh n$(( $0 % 97 ))x$RANDOM "$@"'

@@ -14,3 +14,9 @@ For 0.9.1:
 - `Two091.kt.txt`: Wi-Fi and mobile data together, L11–L13b.
 - `Big091Server.kt.txt`, `Big091Run.kt.txt`: the real engine with a 6 GB file from a local server. `Run` needs a function `mk(client, addressChoice)` that builds the `FluxEngine`.
 - `Audit090.kt.txt`, `Audit090More.kt.txt`: the audit of 0.9.0, for its commit only.
+
+For 0.9.2, `tcp/`: the real engine and the TCP of Linux over a weak line between two network namespaces. Needs root.
+
+- `link2.c`: the line, with queue, delay, loss, a speed that follows a trace, and a limit or loss for each of four addresses. `srv.c`: the server.
+- `Cli.kt.txt`: runs the engine. `one2.sh`: one run, `matrix2.sh`: a list of runs. The paths in them are those of the laboratory.
+- `jump.trace`: 2 MB/s, and 30 MB/s after 50 s.

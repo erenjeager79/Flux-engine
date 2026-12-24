@@ -1,5 +1,8 @@
 package com.flux.engine
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
@@ -8,7 +11,12 @@ import java.util.Locale
  *
  * It is filled by a timer and not by the threads that download.
  */
-class FluxSpeedLog(private val capacity: Int = 360) {
+class FluxSpeedLog(
+    private val capacity: Int = 360,
+    // The clock when the download started, or 0 if it is not known.
+    private val startedAt: Long = 0L,
+    private val zone: ZoneId = ZoneId.systemDefault()
+) {
 
     /** Totals since the start of the download. */
     data class Reading(
@@ -32,7 +40,11 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         // Data of the second network, part of [bytes].
         val secondBytes: Long = 0L,
         // Connections that wait for data although others get some.
-        val silent: Int = 0
+        val silent: Int = 0,
+        // The user has paused it. Then [waiting] is true as well.
+        val paused: Boolean = false,
+        // Only while mobile data is used.
+        val signal: FluxSignal? = null
     )
 
     /** One period between two readings. */
@@ -52,8 +64,15 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val sleptMs: Long = 0L,
         val addresses: Map<Char, Long> = emptyMap(),
         val secondBytes: Long = 0L,
-        val silent: Int = 0
+        val silent: Int = 0,
+        val pausedMs: Long = 0L,
+        // At the end of the period.
+        val signal: FluxSignal? = null
     ) {
+        /** Without the time in which the user had paused it. */
+        val wantedMs: Long
+            get() = durationMs - pausedMs
+
         val bytesPerSecond: Double
             get() = bytes * 1000.0 / durationMs.coerceAtLeast(1L)
 
@@ -72,7 +91,9 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                     (addresses[it] ?: 0L) + (next.addresses[it] ?: 0L)
                 },
             secondBytes = secondBytes + next.secondBytes,
-            silent = maxOf(silent, next.silent)
+            silent = maxOf(silent, next.silent),
+            pausedMs = pausedMs + next.pausedMs,
+            signal = next.signal ?: signal
         )
     }
 
@@ -100,7 +121,10 @@ class FluxSpeedLog(private val capacity: Int = 360) {
 
         // Repairs after a collapse, and how many of them helped.
         val rescues: Int = 0,
-        val rescuesHelped: Int = 0
+        val rescuesHelped: Int = 0,
+
+        // IPv4 or IPv6 for each letter in [Reading.addresses].
+        val families: Map<Char, String> = emptyMap()
     )
 
     private val events = ArrayList<Pair<Long, String>>()
@@ -178,13 +202,20 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             (reading.cpuMs - before.cpuMs).coerceAtLeast(0L),
             reading.heat,
             reading.waiting,
-            (reading.sleptMs - before.sleptMs).coerceAtLeast(0L),
+            // During a pause the phone is meant to sleep.
+            if (reading.paused) {
+                0L
+            } else {
+                (reading.sleptMs - before.sleptMs).coerceAtLeast(0L)
+            },
             reading.addresses.mapValues { (address, bytes) ->
                 (bytes - (before.addresses[address] ?: 0L))
                     .coerceAtLeast(0L)
             }.filterValues { it > 0L },
             (reading.secondBytes - before.secondBytes).coerceAtLeast(0L),
-            reading.silent
+            reading.silent,
+            if (reading.paused) reading.elapsedMs - before.elapsedMs else 0L,
+            reading.signal
         )
         open = open?.plus(line) ?: line
 
@@ -211,8 +242,9 @@ class FluxSpeedLog(private val capacity: Int = 360) {
     /** The likely limit in plain words. */
     fun verdict(facts: Facts): String {
 
+        // The user's own pauses limit nothing.
         val all = periods()
-        val total = all.sumOf { it.durationMs }
+        val total = all.sumOf { it.wantedMs }
 
         if (total < 20_000L) return "unclear (the download was too short)"
 
@@ -222,7 +254,7 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                 "phone slept ${slept * 100L / total}% of the time"
         }
 
-        val waiting = all.filter { it.waiting }.sumOf { it.durationMs }
+        val waiting = all.filter { it.waiting }.sumOf { it.wantedMs }
         if (waiting * 5L > total) {
             return "interruptions: no data for " +
                 "${waiting * 100L / total}% of the time"
@@ -344,12 +376,25 @@ class FluxSpeedLog(private val capacity: Int = 360) {
 
         if (facts.header.isNotEmpty()) appendLine(facts.header)
 
+        if (startedAt > 0L) {
+            appendLine("Started: ${at(0L, "d MMM yyyy, HH:mm:ss")}")
+        }
+
         if (all.isNotEmpty()) {
             appendLine(
                 "Average while downloading: " +
                     "${speed(averageWhileDownloading())}; total time " +
                     "${all.last().untilMs / 1000L} s"
             )
+
+            val paused = all.sumOf { it.pausedMs }
+
+            if (paused > 0L) {
+                appendLine(
+                    "You paused it for ${paused / 1000L} s. That is not " +
+                        "an interruption."
+                )
+            }
         }
 
         if (facts.rescues > 0) {
@@ -416,23 +461,38 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         }
 
         appendLine()
+
+        if (all.any { "mobile" in it.network }) {
+            appendLine(SIGNAL_NOTE)
+            appendLine()
+        }
+
         appendLine(
-            "time s | MB/s | target/active | network | retries | " +
+            "clock | speed | target/active | network | signal | " +
+                "time s | retries | " +
                 "write % | flush ms | heat | slept s | " +
-                "MB for each address | 2nd network MB/s | silent"
+                "MB for each address | 2nd network MB/s | silent | " +
+                "signal quality"
         )
 
         for (line in all) {
             appendLine(
                 String.format(
                     Locale.US,
-                    "%d | %.1f | %d/%d | %s | %d | %d | %d | %d | %d" +
-                        " | %s | %.1f | %d",
-                    line.untilMs / 1000L,
+                    "%s | %.1f MB/s | %d/%d | %s | %s | %d | %d | %d" +
+                        " | %d | %d | %d | %s | %.1f | %d | %s",
+                    at(line.untilMs, "HH:mm:ss"),
                     line.bytesPerSecond / 1e6,
                     line.target,
                     line.active,
-                    if (line.waiting) "waiting" else line.network,
+                    when {
+                        line.pausedMs * 2L > line.durationMs ->
+                            "paused by you"
+                        line.waiting -> "waiting"
+                        else -> line.network
+                    },
+                    line.signal?.strength() ?: "-",
+                    line.untilMs / 1000L,
                     line.retries,
                     line.writeMs * 100L / (
                         line.durationMs * line.active.coerceAtLeast(1)
@@ -440,13 +500,11 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                     line.flushMs,
                     line.heat,
                     line.sleptMs / 1000L,
-                    line.addresses.entries.sortedBy { it.key }
-                        .joinToString(" ") {
-                            "${it.key}${it.value / 1_000_000L}"
-                        }.ifEmpty { "-" },
+                    addresses(line, facts),
                     line.secondBytes / 1e3 /
                         line.durationMs.coerceAtLeast(1L),
-                    line.silent
+                    line.silent,
+                    line.signal?.quality() ?: "-"
                 )
             )
         }
@@ -456,15 +514,40 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         if (happened.isNotEmpty()) {
 
             appendLine()
-            appendLine("time s | event")
+            appendLine("clock | time s | event")
 
             for ((at, what) in happened) {
                 appendLine(
-                    String.format(Locale.US, "%.1f | %s", at / 1000.0, what)
+                    String.format(
+                        Locale.US, "%s | %.1f | %s",
+                        at(at, "HH:mm:ss"), at / 1000.0, what
+                    )
                 )
             }
         }
     }.trimEnd()
+
+    /** The phone's clock at [elapsedMs]. */
+    private fun at(elapsedMs: Long, pattern: String): String =
+        if (startedAt <= 0L) {
+            "-"
+        } else {
+            DateTimeFormatter.ofPattern(pattern, Locale.US)
+                .withZone(zone)
+                .format(Instant.ofEpochMilli(startedAt + elapsedMs))
+        }
+
+    /** For example "IPv6 A100 B20, IPv4 C5", in MB. */
+    private fun addresses(line: Line, facts: Facts): String =
+        line.addresses.entries.sortedBy { it.key }
+            .groupBy { facts.families[it.key].orEmpty() }
+            .map { (family, entries) ->
+                "$family " + entries.joinToString(" ") {
+                    "${it.key}${it.value / 1_000_000L}"
+                }
+            }
+            .joinToString(", ") { it.trim() }
+            .ifEmpty { "-" }
 
     private fun speed(bytesPerSecond: Double): String =
         String.format(Locale.US, "%.1f MB/s", bytesPerSecond / 1e6)
@@ -498,7 +581,13 @@ class FluxSpeedLog(private val capacity: Int = 360) {
 
     private companion object {
         const val MOST_EVENTS = 200
-        const val MOST_CHARACTERS = 60_000
+        const val MOST_CHARACTERS = 75_000
         const val KEPT = 5
+
+        const val SIGNAL_NOTE =
+            "A strong signal does not always mean fast internet. The " +
+                "slow 700 MHz band often has a strong signal too. For " +
+                "the band, keep checking \"NR Frequency\" on your " +
+                "Phone info page: HIGH is the fast band, LOW the slow one."
     }
 }

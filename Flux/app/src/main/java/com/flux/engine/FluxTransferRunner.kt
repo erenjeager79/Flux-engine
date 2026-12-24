@@ -51,6 +51,10 @@ class FluxTransferRunner private constructor(
         private const val PATIENCE_MS = 24L * 60 * 60 * 1000
         private const val LOG_SECONDS = 5L
 
+        // Android's clipboard takes less than 1 MB, and each character
+        // needs two bytes. The oldest log is at the end.
+        private const val MOST_COPIED = 350_000
+
         // Mobile connections beside those over Wi-Fi.
         private const val SECOND_CONNECTIONS = 4
 
@@ -61,7 +65,7 @@ class FluxTransferRunner private constructor(
         private const val SURE_SECONDS = 10.0
 
         /** The same as in build.gradle. A test compares them. */
-        const val VERSION = "0.9.1"
+        const val VERSION = "0.9.2"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -156,7 +160,7 @@ class FluxTransferRunner private constructor(
         @Volatile
         var status = "Connecting..."
 
-        val log = FluxSpeedLog()
+        val log = FluxSpeedLog(startedAt = System.currentTimeMillis())
 
         // Which network does what. Used while holding its own lock.
         val plan = FluxNetworkPlan<android.net.Network>()
@@ -658,6 +662,8 @@ class FluxTransferRunner private constructor(
     }
 
     fun pause() {
+        // A row ends here, so that the pause is not mixed with data.
+        job?.let { runCatching { record(it) } }
         job?.event("paused")
         controller.active?.pause()
         job?.let { runCatching { orders.save(it.order, false) } }
@@ -665,6 +671,8 @@ class FluxTransferRunner private constructor(
     }
 
     fun resume() {
+        // The phone may have slept, without any row since the pause.
+        job?.let { runCatching { record(it) } }
         job?.event("resumed")
         controller.active?.resume()
         job?.let { runCatching { orders.save(it.order, true) } }
@@ -832,17 +840,19 @@ class FluxTransferRunner private constructor(
 
         val task = job.task
 
+        val network = synchronized(job.plan) {
+            kindOf(job, job.plan.main) + (
+                job.helper?.let { "+${kindOf(job, it)}" } ?: ""
+                )
+        }
+
         job.log.add(
             FluxSpeedLog.Reading(
                 SystemClock.elapsedRealtime() - job.started,
                 task.downloaded.get(),
                 task.workerLimit,
                 task.activeWorkers.get(),
-                synchronized(job.plan) {
-                    kindOf(job, job.plan.main) + (
-                        job.helper?.let { "+${kindOf(job, it)}" } ?: ""
-                        )
-                },
+                network,
                 task.retries.get(),
                 task.writeNanos.get() / 1_000_000L,
                 task.flushMillis,
@@ -858,7 +868,9 @@ class FluxTransferRunner private constructor(
                     SystemClock.uptimeMillis(),
                 job.addresses.routes.bytes(),
                 task.secondBytes,
-                task.silentConnections
+                task.silentConnections,
+                task.isPaused(),
+                if ("mobile" in network) FluxSignal.read(app) else null
             )
         )
     }
@@ -883,7 +895,8 @@ class FluxTransferRunner private constructor(
                 "server addresses ${job.stats.addresses()}, " +
                 "${task.total / 1_000_000L} MB",
             task.rescues,
-            task.rescuesHelped
+            task.rescuesHelped,
+            job.addresses.routes.families()
         )
     }
 
@@ -908,7 +921,7 @@ class FluxTransferRunner private constructor(
         return all.mapIndexed { index, text ->
             "=== Download ${index + 1} of ${all.size}, newest first ===" +
                 "\n$text"
-        }.joinToString("\n\n").ifEmpty { null }
+        }.joinToString("\n\n").take(MOST_COPIED).ifEmpty { null }
     }
 
     fun journal(event: String, detail: String = "") {

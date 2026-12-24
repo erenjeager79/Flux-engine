@@ -300,6 +300,7 @@ class FluxEngine(
 
         chosenWorkers.set(count)
         changedByHand = true
+        choiceChanged = true
         applyChoice()
 
         // Without parallel ranges there is only one connection.
@@ -651,6 +652,10 @@ class FluxEngine(
     // Old speeds mean nothing after a pause.
     @Volatile
     private var forgetSpeeds = false
+
+    // The user has just chosen another number of connections.
+    @Volatile
+    private var choiceChanged = false
 
     @Volatile
     private var moved = false
@@ -2350,6 +2355,11 @@ class FluxEngine(
                 moved = false
             }
 
+            if (choiceChanged) {
+                choiceChanged = false
+                rescue.changing(now, another = true)
+            }
+
             val limited = schedule.recentlyLimited()
 
             when (
@@ -2391,6 +2401,7 @@ class FluxEngine(
             val leaving = routes?.leaving()
 
             if (leaving != null) {
+                rescue.changing(now)
                 schedule.replaceConnection(leaving)
                 return
             }

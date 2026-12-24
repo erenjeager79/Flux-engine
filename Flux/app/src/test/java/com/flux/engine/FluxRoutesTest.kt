@@ -226,4 +226,88 @@ class FluxRoutesTest {
         assertFalse(text, "2001" in text || "192" in text || "db8" in text)
         assertFalse(text, "example" in text)
     }
+
+    private var number = 0
+
+    /** What the runner's timer does twice a second. */
+    private fun live(
+        seconds: Int, flows: MutableMap<String, Pair<Int, Double>>,
+        calls: MutableMap<Int, Call>, movedTo: Int, movedSpeed: Double
+    ) {
+        repeat(seconds * 2) {
+            now += 500_000_000L
+            for ((name, value) in flows) {
+                routes.received(name, (value.second * 5e5).toLong())
+            }
+            val leaving = routes.leaving() ?: return@repeat
+            val index = calls.entries.first { it.value === leaving }.key
+            routes.closed(flows.keys.elementAt(index))
+            calls[index] = call()
+
+            // A new connection, in the same place of the list.
+            val all = flows.toList().toMutableList()
+            all[index] = "n${number++}" to (movedTo to movedSpeed)
+            flows.clear()
+            flows.putAll(all)
+            routes.opened(
+                all[index].first, "a.example", addresses[movedTo],
+                calls[index]
+            )
+        }
+    }
+
+    @Test
+    fun leavingAnAddressIsUndoneIfTheTotalFalls() {
+
+        val calls = open(0, 0, 2, 2).toMutableMap()
+        val flows = mutableMapOf(
+            "c0" to (0 to 2.0), "c1" to (0 to 2.0),
+            "c2" to (2 to 5.0), "c3" to (2 to 5.0)
+        )
+
+        // The better address is full already: a third connection
+        // there brings nothing, so the total falls from 14 to 10.
+        live(40, flows, calls, 2, 0.0)
+
+        assertTrue("$events", events.any { "all addresses" in it })
+        assertNull(routes.preferred("a.example"))
+        assertFalse(routes.isLeaving("a.example", addresses[0]))
+        assertEquals(
+            "both connections were moved once", 2, flows.values.count {
+                it.second == 0.0
+            }
+        )
+    }
+
+    @Test
+    fun aMoveThatHelpsIsCompleted() {
+
+        val calls = open(0, 0, 2, 2).toMutableMap()
+        val flows = mutableMapOf(
+            "c0" to (0 to 1.0), "c1" to (0 to 1.0),
+            "c2" to (2 to 5.0), "c3" to (2 to 5.0)
+        )
+
+        live(60, flows, calls, 2, 5.0)
+
+        assertEquals(addresses[2], routes.preferred("a.example"))
+        assertTrue("$flows", flows.values.all { it.first == 2 })
+        assertFalse("$events", events.any { "all addresses" in it })
+    }
+
+    @Test
+    fun manyAddressesKeepDifferentLetters() {
+
+        for (i in 1..60) {
+            routes.opened(
+                "m$i", "a.example",
+                InetAddress.getByName("192.0.2.$i"), call()
+            )
+            routes.received("m$i", 1_000L)
+        }
+
+        assertEquals(53, routes.bytes().size)
+        assertEquals(60_000L, routes.bytes().values.sum())
+        assertEquals("IPv4", routes.families()['A'])
+    }
 }

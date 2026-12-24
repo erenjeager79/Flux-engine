@@ -112,4 +112,46 @@ class FluxRescueTest {
         run(40)
         assertEquals(0, rescue.started)
     }
+
+    @Test
+    fun anotherNumberOfConnectionsIsNotACollapse() {
+
+        run(20)
+
+        // The user goes from 8 connections to 1.
+        rescue.changing(now, another = true)
+        old = DoubleArray(1) { 3.0 }
+        run(60)
+
+        assertEquals(0, rescue.started)
+        assertEquals(emptyList<Int>(), renewed)
+    }
+
+    @Test
+    fun aRealCollapseAfterAChangeIsStillFound() {
+
+        run(20)
+        rescue.changing(now, another = true)
+        run(30)
+        old.fill(0.3)
+        run(20)
+
+        assertEquals(1, rescue.started)
+        assertEquals(1, rescue.helped)
+    }
+
+    @Test
+    fun aMoveToAnotherAddressIsNotACollapse() {
+
+        run(20)
+
+        // Some seconds in which most connections start again.
+        rescue.changing(now)
+        old.fill(0.5)
+        run(5)
+        old.fill(3.0)
+        run(40)
+
+        assertEquals(0, rescue.started)
+    }
 }

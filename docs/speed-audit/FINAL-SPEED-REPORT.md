@@ -283,3 +283,44 @@ This test found one more mistake: OkHttp moves every address on which a connecti
 
 - What caused the drop after 10 s on the phone. The new speed log is made to show it.
 - That Flux is faster than aria2 or DM Pro. That needs the phone test in `PHONE-TEST.md`.
+
+## Version 0.9.2
+
+Corrects what the phone logs of 0.9.1 showed, and adds the clock and the signal to the speed log.
+
+### What changed
+
+| Fault of 0.9.1 | Change | File |
+|---|---|---|
+| Left addresses that were useful together | Leaving one is a trial. If the total speed falls by more than 3%, all addresses are used again for two minutes or longer | `FluxRoutes.kt` |
+| Called an address "clearly faster" by chance | Needs three clear comparisons in a row, two if it is very clear, one only from six times faster | `FluxRoutes.kt` |
+| Its own change, or one by hand, looked like a collapse | The old speed is forgotten after a change by hand, and no repair starts for 10 s after a change or a move | `FluxRescue.kt`, `FluxEngine.kt` |
+| Tested more connections often on slow lines | Below 5 MB/s it waits at least 45 s after a failed test | `FluxWorkerSearch.kt` |
+| Stayed at 1 or 2 connections when the network became much faster | Old comparisons are forgotten when the speed more than doubles, and 4 is tried at once | `FluxWorkerSearch.kt` |
+| No clock, no signal, own pauses looked like interruptions | New columns, a note about the signal, and "paused by you" | `FluxSpeedLog.kt`, `FluxSignal.kt` |
+
+The signal needs no new permission. The band would need the location permission, so it is not in the log.
+
+### Real engine and real TCP, weak line in the laboratory
+
+Average MB/s in 90 s, the same conditions for both versions.
+
+| Case | Runs each | 0.9.1 | 0.9.2 |
+|---|---|---|---|
+| Four addresses, 6 MB/s each | 4 | 14.4 | **19.8** |
+| Four addresses, 2, 3, 5 and 14 MB/s | 4 | 16.9 | 17.5 |
+| The same with bursts, 1.5, 1.5, 3 and 8 MB/s | 4 | 3.50 | 3.61 |
+| Two of four addresses lose 0.4% | 4 | 22.6 | 22.7 |
+| 2 MB/s, then 30 MB/s after 50 s, start with 2 | 8 | 11.8 | **12.7** |
+| Always 3 MB/s | 4 | 2.83 | 2.82 |
+| Always 3 MB/s, deep queue | 4 | 2.64 | 2.72 |
+| Bursts | 4 | 4.58 | 4.57 |
+| Changing like a walk | 4 | 7.51 | 7.59 |
+| Swinging, 0.01% loss | 4 | 14.2 | 13.7 |
+
+### Limits
+
+- Only the first case is clearly outside of what runs differ by chance. The swinging line may be slightly slower.
+- **In the simulator, two cases with much noise are 4% slower than 0.9.1** (L2n 20.3 to 19.5, L3n 16.4 to 15.8): there one or two connections are best, and 0.9.2 tests more of them sooner. The older profiles together did not change (0.01%).
+- Android's own signal value cannot be tested here. If a phone gives none, the column shows "-".
+- 0.9.2 has not run on a phone yet.

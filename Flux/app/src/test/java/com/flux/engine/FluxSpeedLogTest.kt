@@ -88,7 +88,7 @@ class FluxSpeedLogTest {
     fun theTextNamesNoAddress() {
         val text = log().text(facts(8 to 24e6, 16 to 45e6))
         assertTrue(text.startsWith("Likely limit: "))
-        assertTrue(text.contains("40.0 | 16/16 | wifi"))
+        assertTrue(text.contains("40.0 MB/s | 16/16 | wifi"))
         assertFalse(text.contains("http"))
     }
 
@@ -261,7 +261,7 @@ class FluxSpeedLogTest {
             )
 
             store.add("x".repeat(200_000), 9L)
-            assertTrue(store.all().first().length <= 60_000)
+            assertTrue(store.all().first().length <= 75_000)
         } finally {
             directory.deleteRecursively()
         }
@@ -274,5 +274,136 @@ class FluxSpeedLogTest {
         val text = log.text(facts())
         assertEquals(200, text.lines().count { "| event " in it })
         assertTrue("event 4999" in text && "event 0" in text)
+    }
+
+    private val india = java.time.ZoneId.of("Asia/Kolkata")
+
+    // 24 December 2026, 15:12:30 there.
+    private val start = 1_798_105_350_000L
+
+    private fun mobile(
+        at: Long, bytes: Long, signal: FluxSignal?, paused: Boolean = false,
+        slept: Long = 0L
+    ) = FluxSpeedLog.Reading(
+        at, bytes, 6, if (paused) 0 else 6, "mobile", 0, 0, 0, 0, 0,
+        paused, slept, mapOf('A' to bytes / 2, 'B' to bytes / 2),
+        paused = paused, signal = signal
+    )
+
+    @Test
+    fun eachRowShowsTheClockAndTheSignal() {
+
+        val log = FluxSpeedLog(startedAt = start, zone = india)
+        val good = FluxSignal(-85, 55, sinr = 14, rsrq = -11)
+
+        log.add(mobile(0L, 0L, good))
+        log.add(mobile(5_000L, 200_000_000L, good))
+        log.add(mobile(10_000L, 510_500_000L, good))
+        log.add(
+            mobile(15_000L, 520_000_000L, FluxSignal(-101, 39, "LTE"))
+        )
+        log.event(10_200L, "speed collapsed")
+
+        val text = log.text(
+            facts(6 to 60e6).copy(
+                families = mapOf('A' to "IPv6", 'B' to "IPv4")
+            )
+        )
+
+        assertTrue(
+            text,
+            "15:12:40 | 62.1 MB/s | 6/6 | mobile | -85 dBm, 55 asu |" in text
+        )
+        assertTrue(text, "-101 dBm, 39 asu LTE" in text)
+        assertTrue(text, "| SINR 14 RSRQ -11" in text)
+        assertTrue(text, "| IPv6 A100, IPv4 B100 |" in text)
+        assertTrue(text, "15:12:40 | 10.2 | speed collapsed" in text)
+        assertTrue(text, "Started: 24 Dec 2026, 15:12:30" in text)
+        assertTrue(
+            text,
+            "A strong signal does not always mean fast internet." in text &&
+                "HIGH is the fast band, LOW the slow one." in text
+        )
+    }
+
+    @Test
+    fun wifiNeedsNoNoteAboutTheSignal() {
+        val text = log().text(facts())
+        assertFalse(text, "A strong signal" in text)
+        assertTrue(text, "| wifi | - |" in text)
+    }
+
+    @Test
+    fun theUsersOwnPauseIsNoInterruption() {
+
+        val log = FluxSpeedLog()
+        var bytes = 0L
+
+        for (i in 0..12) {
+            log.add(mobile(i * 5_000L, bytes, null))
+            bytes += 150_000_000L
+        }
+        bytes -= 150_000_000L
+
+        // 39 minutes, in which the phone slept.
+        for (i in 13..480) {
+            log.add(
+                mobile(i * 5_000L, bytes, null, true, (i - 12) * 4_000L)
+            )
+        }
+
+        val slept = 468 * 4_000L
+
+        for (i in 481..492) {
+            bytes += 150_000_000L
+            log.add(mobile(i * 5_000L, bytes, null, false, slept))
+        }
+
+        val text = log.text(facts(1 to 30e6, 6 to 30e6))
+
+        assertTrue(text, text.startsWith("Likely limit: network"))
+        assertTrue(text, "You paused it for 2340 s" in text)
+        assertTrue(text, "| paused by you |" in text)
+        assertFalse(text, "interruptions:" in text)
+        assertEquals(30e6, log.averageWhileDownloading(), 1e6)
+    }
+
+    @Test
+    fun anUnknownSignalIsNotShown() {
+
+        val unknown = Int.MAX_VALUE
+
+        assertEquals(null, FluxSignal.of("", unknown, 99, 3, -10))
+
+        val part = FluxSignal.of("", -85, 55, unknown, unknown)!!
+        assertEquals("-85 dBm, 55 asu", part.strength())
+        assertEquals("-", part.quality())
+        assertEquals(
+            "RSRQ -12", FluxSignal.of("LTE", -99, 41, unknown, -12)!!.quality()
+        )
+    }
+
+    /** The clipboard of Android takes less than 1 MB for all logs. */
+    @Test
+    fun aFullLogKeepsItsEvents() {
+
+        val log = FluxSpeedLog(startedAt = start, zone = india)
+        val signal = FluxSignal(-101, 39, "LTE", 12, -11)
+
+        for (i in 0..5_000) {
+            log.add(mobile(i * 5_000L, i * 100_000_000L, signal))
+        }
+        repeat(300) {
+            log.event(it * 10L, "address B was faster, connections move $it")
+        }
+
+        val text = log.text(
+            facts(6 to 20e6).copy(
+                families = mapOf('A' to "IPv6", 'B' to "IPv4")
+            )
+        )
+
+        assertTrue("${text.length}", text.length < 75_000)
+        assertTrue("connections move 299" in text)
     }
 }

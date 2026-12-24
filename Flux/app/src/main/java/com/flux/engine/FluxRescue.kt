@@ -85,6 +85,16 @@ class FluxRescue {
     }
 
     /**
+     * The app itself is changing connections. That costs speed for a
+     * moment and is no collapse. [another]: from now on a different
+     * number is used, so the speed before says nothing.
+     */
+    fun changing(now: Long, another: Boolean = false) {
+        if (another) reset()
+        nextAllowed = maxOf(nextAllowed, now + OWN_CHANGE)
+    }
+
+    /**
      * Returns the workers whose connections should be renewed now.
      * [secondsLeft] is the rest of the file at the present speed.
      */
@@ -329,6 +339,7 @@ class FluxRescue {
         const val LONGEST_START = 6L * SECOND
         const val JUDGE_AFTER = 5L * SECOND
 
+        const val OWN_CHANGE = 10L * SECOND
         const val FIRST_PAUSE = 30L * SECOND
         const val LONGEST_PAUSE = 240L * SECOND
     }
