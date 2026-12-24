@@ -217,7 +217,10 @@ class FluxEngine(
     private val secondFrom: Long = VALUABLE_BYTES,
     // Memory for received data while the storage is busy. 0 means that
     // each connection writes for itself.
-    private val writeBehind: Long = 0L
+    private val writeBehind: Long = 0L,
+
+    // The addresses of the server, if [client] uses them.
+    private val routes: FluxRoutes? = null
 ) {
     init {
         // The journal cannot describe a prefix that is still
@@ -573,13 +576,15 @@ class FluxEngine(
     /**
      * The phone uses another network now. Connections of the old one
      * would only end after a long timeout, so they are closed, and the
-     * best number of connections is searched again.
+     * best number of connections is searched again from [start] on.
      */
-    fun networkChanged() {
+    fun networkChanged(start: Int = 4) {
 
         interrupted = true
+        forgetSpeeds = true
+        moved = true
 
-        scheduler?.networkChanged()
+        scheduler?.networkChanged(start)
 
         dropConnections()
     }
@@ -618,6 +623,38 @@ class FluxEngine(
     val secondBytes: Long
         get() = lastSchedule?.extraBytes() ?: 0L
 
+    // It rests, because it does not help or is being compared.
+    @Volatile
+    private var secondRests = false
+
+    /** The second network is much faster than the normal one. */
+    @Volatile
+    var onSecondFaster: (() -> Unit)? = null
+
+    /** What happened, for the speed log. It never names an address. */
+    @Volatile
+    var onEvent: ((String) -> Unit)? = null
+
+    /** Repairs after a collapse of the speed. */
+    @Volatile
+    var rescues = 0
+        private set
+
+    @Volatile
+    var rescuesHelped = 0
+        private set
+
+    /** Connections without data while others receive some. */
+    val silentConnections: Int
+        get() = scheduler?.silent() ?: 0
+
+    // Old speeds mean nothing after a pause.
+    @Volatile
+    private var forgetSpeeds = false
+
+    @Volatile
+    private var moved = false
+
     // Why the second network is no longer used for this file.
     @Volatile
     var secondProblem: String? = null
@@ -631,6 +668,8 @@ class FluxEngine(
         if (before === client) return
 
         second = client
+        secondRests = false
+        forgetSpeeds = true
 
         val current = synchronized(lock) { secondCalls.toList() }
 
@@ -651,6 +690,8 @@ class FluxEngine(
     private fun released() {
 
         if (pauseRequested) return
+
+        forgetSpeeds = true
 
         // Before the workers wake, so the wait is not an outage.
         scheduler?.resumed()
@@ -2272,6 +2313,94 @@ class FluxEngine(
             mutableListOf<java.util.concurrent.Future<Unit>>()
 
         val connections = FluxSlowConnections()
+        val rescue = FluxRescue()
+        val both = FluxBothNetworks()
+
+        rescue.onEvent = { onEvent?.invoke(it) }
+        both.onEvent = { onEvent?.invoke(it) }
+
+        rescue.onTest = {
+            routes?.tryAnother()
+            // Not one of the old connections again.
+            client.connectionPool.evictAll()
+        }
+
+        rescue.onFaster = { worker ->
+            routes?.follow(schedule.callOf(worker))
+        }
+
+        fun restSecond(on: Boolean) {
+            secondRests = on
+            if (on) {
+                synchronized(lock) { secondCalls.toList() }
+                    .forEach { it.cancel() }
+            }
+            schedule.wake()
+        }
+
+        fun improve() {
+
+            val now = System.nanoTime()
+
+            if (forgetSpeeds) {
+                forgetSpeeds = false
+                rescue.reset(moved)
+                both.reset()
+                if (secondRests) restSecond(false)
+                moved = false
+            }
+
+            val limited = schedule.recentlyLimited()
+
+            when (
+                both.inspect(
+                    now, downloaded.get(), schedule.extraBytes(),
+                    extra > 0 && second != null && secondProblem == null,
+                    limited, schedule.left()
+                )
+            ) {
+                FluxBothNetworks.Action.NONE -> Unit
+                FluxBothNetworks.Action.REST -> restSecond(true)
+                FluxBothNetworks.Action.CONTINUE -> restSecond(false)
+                FluxBothNetworks.Action.SWAP -> onSecondFaster?.invoke()
+            }
+
+            schedule.comparing(both.measuring)
+
+            schedule.endSilent()
+
+            if (both.measuring) {
+                rescue.reset()
+                schedule.repairing(false)
+                return
+            }
+
+            val renewed = rescue.inspect(
+                now, schedule.connections(), limited, schedule.left()
+            )
+
+            rescues = rescue.started
+            rescuesHelped = rescue.helped
+
+            schedule.repairing(rescue.busy)
+
+            renewed.forEach { schedule.replaceConnection(it) }
+
+            if (rescue.busy) return
+
+            val leaving = routes?.leaving()
+
+            if (leaving != null) {
+                schedule.replaceConnection(leaving)
+                return
+            }
+
+            val slow = connections.inspect(
+                now / 1_000_000L, schedule.workers(), limited
+            )
+
+            if (slow != null) schedule.replaceConnection(slow)
+        }
 
         val monitor =
             Executors.newSingleThreadScheduledExecutor()
@@ -2287,15 +2416,8 @@ class FluxEngine(
                         size
                     )
 
-                    val slow = connections.inspect(
-                        System.nanoTime() / 1_000_000L,
-                        schedule.workers(),
-                        schedule.recentlyLimited()
-                    )
-
-                    if (slow != null) {
-                        schedule.replaceConnection(slow)
-                    }
+                    // A mistake here must not end the timer.
+                    runCatching { improve() }
                 }
             },
             500L,
@@ -2909,7 +3031,7 @@ class FluxEngine(
 
             val over = second
 
-            if (over == null || secondProblem != null) {
+            if (over == null || secondProblem != null || secondRests) {
                 if (!schedule.rest(1_000L)) return
                 continue
             }
@@ -2917,7 +3039,7 @@ class FluxEngine(
             val lease = schedule.acquire(worker) ?: return
 
             // It may have waited long for work.
-            if (over !== second || pauseRequested) {
+            if (over !== second || secondRests || pauseRequested) {
                 schedule.release(lease)
                 continue
             }
@@ -2962,11 +3084,13 @@ class FluxEngine(
                 }
 
                 val received = lease.delivered > 0L
+                val replacing = lease.replacing
 
                 schedule.release(lease)
 
-                // The network was taken away.
-                if (over !== second) continue
+                // The network was taken away, or Flux ended the
+                // connection itself.
+                if (over !== second || secondRests || replacing) continue
 
                 failures = if (received) 1 else failures + 1
 

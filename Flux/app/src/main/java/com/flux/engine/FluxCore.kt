@@ -225,6 +225,25 @@ class FluxTransportStats : EventListener() {
             )
         )
 
+    /** An address did not accept a connection: server name, address. */
+    @Volatile
+    var onUnreachable: ((String, java.net.InetAddress) -> Unit)? = null
+
+    override fun connectFailed(
+        call: Call,
+        inetSocketAddress: InetSocketAddress,
+        proxy: Proxy,
+        protocol: okhttp3.Protocol?,
+        ioe: IOException
+    ) {
+        // Flux ended this attempt itself.
+        if (call.isCanceled()) return
+
+        inetSocketAddress.address?.let {
+            onUnreachable?.invoke(inetSocketAddress.hostString, it)
+        }
+    }
+
     @Volatile
     var protocol = "--"
 
@@ -327,6 +346,9 @@ class FluxLease(
     // Useful bytes of the current request, before a failure.
     var delivered = 0L
 
+    // How often in a row a request without any data was ended.
+    var silences = 0
+
     // The current request, also while it still waits for an answer.
     @Volatile
     var running: Call? = null
@@ -393,6 +415,12 @@ class FluxScheduler(
         const val MOST_COPIES = 8
         const val COPIES_AT_ONCE = 3
         const val LARGEST_COPY = 4L * 1024 * 1024
+
+        const val GENTLE_NS = 3L * SECOND
+        const val SILENCE = 10L * SECOND
+
+        // Then the usual timeout and the usual rules apply.
+        const val MOST_SILENCES = 3
 
         // A failing range is healthy again after this much progress.
         const val RECOVERED_BYTES = 256L * 1024
@@ -782,10 +810,157 @@ class FluxScheduler(
 
         synchronized(gate) {
             restartMeasurement(nanoTime())
+            search?.resumed(nanoTime())
+            endSurplus()
+            follow()
             lastCommit = nanoTime()
+            openGently()
             gate.notifyAll()
         }
     }
+
+    // After an interruption only two requests start at first. The
+    // others follow with the first data, or after a few seconds.
+    private var gentleUntil = Long.MIN_VALUE
+
+    private fun openGently() {
+
+        gentleUntil = nanoTime() + GENTLE_NS
+
+        for (lease in active.values) {
+            lease.asked = false
+            lease.flowing = false
+        }
+    }
+
+    /** Ranges of workers that are no longer wanted go back at once. */
+    private fun endSurplus() {
+        val wanted = search?.target ?: return
+        repeat(ordinary().count { it.remaining > 0L } - wanted) { endOne() }
+    }
+
+    /** True if [lease] still has to wait. Caller must hold the gate. */
+    private fun mustWait(lease: FluxLease): Boolean =
+        gentleUntil != Long.MIN_VALUE && nanoTime() < gentleUntil &&
+            !isExtra(lease) &&
+            ordinary().count { it !== lease && it.asked } >= 2
+
+    // Auto does not change the number during a repair, see FluxRescue.
+    private var frozen = false
+
+    /** [on]: the speed collapsed, and the connections are repaired. */
+    fun repairing(on: Boolean) {
+
+        synchronized(gate) {
+
+            if (on == frozen) return
+
+            frozen = on
+
+            val now = nanoTime()
+
+            if (on) {
+                search?.collapsed(now)?.let { count ->
+                    repeat(count) { endOne() }
+                }
+            } else {
+                search?.restart(now)
+            }
+
+            follow()
+        }
+    }
+
+    // Auto waits while the second network is compared.
+    private var comparing = false
+
+    /** [on]: another comparison runs, and Auto must not disturb it. */
+    fun comparing(on: Boolean) {
+        synchronized(gate) {
+            if (on == comparing) return
+            comparing = on
+            search?.restart(nanoTime())
+        }
+    }
+
+    /** For [FluxRescue]: the connections of the normal network. */
+    fun connections(): List<FluxRescue.Sample> = synchronized(gate) {
+        ordinary().map {
+            FluxRescue.Sample(
+                it.owner, workerBytes[it.owner], it.call != null
+            )
+        }
+    }
+
+    /** What is still missing. */
+    fun left(): Long = synchronized(gate) {
+        unassigned() + active.values.sumOf { it.remaining }
+    }
+
+    /**
+     * Requests that have received nothing for ten seconds, although
+     * others do. They are ended here, so that their ranges continue
+     * over new connections.
+     */
+    fun endSilent(): Int {
+
+        val calls = synchronized(gate) {
+
+            val now = nanoTime()
+
+            if (stopped || retryUntil > now) return 0
+
+            active.values.filter { lease ->
+
+                lease.asked && !lease.inMemory && !lease.replacing &&
+                    lease.silences < MOST_SILENCES &&
+                    now - lease.lastData >= SILENCE &&
+                    active.values.any {
+                        it !== lease && it.flowing &&
+                            isExtra(it) == isExtra(lease) &&
+                            now - it.lastData < 2L * SECOND
+                    }
+
+            }.mapNotNull { lease ->
+                lease.running?.also {
+                    lease.replacing = true
+                    lease.silences++
+                }
+            }
+        }
+
+        calls.forEach { it.cancel() }
+
+        return calls.size
+    }
+
+    /** Connections without data for 5 s while others receive some. */
+    fun silent(): Int = synchronized(gate) {
+
+        val now = nanoTime()
+        val quiet = active.values.count {
+            it.asked && now - it.lastData > 5L * SECOND
+        }
+
+        if (quiet < active.size) quiet else 0
+    }
+
+    /** Ends the connection that serves [call]. */
+    fun replaceConnection(call: Call): Boolean {
+
+        val found = synchronized(gate) {
+            active.values.firstOrNull { it.call === call }
+                ?.also { it.replacing = true } != null
+        }
+
+        if (found) call.cancel()
+
+        return found
+    }
+
+    /** The request that serves [worker] at the moment. */
+    fun callOf(worker: Int): Call? =
+        synchronized(gate) { active[worker]?.call }
 
     private fun isExtra(lease: FluxLease) = lease.owner >= maximum
 
@@ -796,6 +971,22 @@ class FluxScheduler(
         } else {
             active.values.filter { !isExtra(it) }
         }
+
+    /** About 20 s of data for one connection of the second network. */
+    private fun extraRange(): Long {
+
+        val rate = active.values
+            .filter { isExtra(it) && it.rate > 0.0 && it.rate.isFinite() }
+            .map { it.rate }
+            .average()
+
+        if (!rate.isNaN()) lastExtraRate = rate
+
+        return (lastExtraRate * 20.0).toLong()
+            .coerceIn(FluxRangePolicy.MINIMUM, 128L * 1024 * 1024)
+    }
+
+    private var lastExtraRate = 0.0
 
     // Last data of the second network. Null before the first.
     private var lastExtra: Long? = null
@@ -967,12 +1158,18 @@ class FluxScheduler(
     fun measuredWorkers(): List<FluxWorkerSearch.Measured> =
         synchronized(gate) { search?.measured().orEmpty() }
 
-    /** The phone changed to another network. */
-    fun networkChanged() {
+    /**
+     * The phone changed to another network. Auto begins there with
+     * [start] connections.
+     */
+    fun networkChanged(start: Int = 4) {
 
         synchronized(gate) {
             restartMeasurement(nanoTime())
-            search?.networkChanged(nanoTime())
+            search?.networkChanged(nanoTime(), minOf(start, maximum))
+            workerRate = 0.0
+            endSurplus()
+            openGently()
             comparison?.abort("the network changed")
             lastCommit = nanoTime()
             follow()
@@ -985,6 +1182,8 @@ class FluxScheduler(
             lease.flowing = false
             lease.asked = true
             lease.delivered = 0L
+            // The wait for an answer starts now.
+            lease.lastData = nanoTime()
         }
     }
 
@@ -1231,7 +1430,16 @@ class FluxScheduler(
                 val left =
                     retryUntil - nanoTime()
 
-                if (left <= 0) return
+                if (left <= 0) {
+
+                    if (lease == null || !mustWait(lease)) {
+                        lease?.asked = true
+                        return
+                    }
+
+                    gate.wait(100L)
+                    continue
+                }
 
                 gate.wait(
                     (left / 1_000_000L)
@@ -1471,6 +1679,14 @@ class FluxScheduler(
                         )
                     }
 
+                    // The second network can be much slower. It must
+                    // not hold a large range at the end of the file.
+                    val most = if (isExtra) {
+                        extraRange()
+                    } else {
+                        Long.MAX_VALUE
+                    }
+
                     // F3.4 Range V2 (P05 SS11): duration-targeted
                     // candidate from measured BodyRate plus the
                     // uncovered-turnaround EMA, fairness-bounded
@@ -1504,7 +1720,7 @@ class FluxScheduler(
 
                     } else {
 
-                        minOf(chunk, available)
+                        minOf(chunk, available, most)
                     }
 
                     val lease = FluxLease(
@@ -1777,6 +1993,12 @@ class FluxScheduler(
             lease.delivered += amount
             lease.flowing = true
             lease.asked = true
+            lease.silences = 0
+
+            if (gentleUntil != Long.MIN_VALUE) {
+                gentleUntil = Long.MIN_VALUE
+                gate.notifyAll()
+            }
 
             lease.lastData = nanoTime()
 
@@ -2204,6 +2426,8 @@ class FluxScheduler(
             smoothed * 0.8 + rate * 0.2
         }
 
+        if (frozen || comparing) return
+
         val left = endExclusive - totalBytes
         val fraction = totalBytes.toDouble() / endExclusive
 
@@ -2268,14 +2492,28 @@ class FluxScheduler(
     }
 
     /**
-     * Ends the busy range with the most work left. The rest of it
-     * goes back for the remaining workers.
+     * Ends the slowest connection. The rest of its range goes back for
+     * the remaining workers.
      */
     private fun endOne() {
 
-        val lease = ordinary().maxByOrNull { it.remaining } ?: return
+        val now = nanoTime()
 
-        if (lease.remaining < FluxRangePolicy.MINIMUM) return
+        fun speed(lease: FluxLease): Double = when {
+            now - lease.lastData > 2L * SECOND -> 0.0
+            else -> lease.rate
+        }
+
+        // One that just started has had no chance to be fast.
+        val lease = ordinary()
+            .filter { it.remaining >= FluxRangePolicy.MINIMUM }
+            .minWithOrNull(
+                compareBy<FluxLease> {
+                    it.flowing && now - it.assignedNs < 3L * SECOND &&
+                        it.done > 0L
+                }.thenBy { speed(it) }.thenByDescending { it.remaining }
+            )
+            ?: return
 
         pending.addFirst(
             FluxLease(++nextId, -1, lease.cursor, lease.end)

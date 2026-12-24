@@ -40,6 +40,10 @@ data class FluxTaskConfig(
 
     // Connections over a second network, if there is one.
     val secondConnections: Int = 0,
+
+    // The addresses of the server, if [client] uses them.
+    val routes: FluxRoutes? = null,
+
     // Experiments without a measured gain. The app never sets them.
     val headerGatedActivation: Boolean = false,
     val adaptiveV2: Boolean = false,
@@ -65,6 +69,7 @@ class FluxTaskController(
             },
             writeBehind = config.writeBehind,
             secondConnections = config.secondConnections,
+            routes = config.routes,
             headerGatedActivation = config.headerGatedActivation,
             adaptiveV2 = config.adaptiveV2,
             rangeV2 = config.rangeV2,

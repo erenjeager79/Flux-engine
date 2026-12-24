@@ -2,6 +2,7 @@ package com.flux.engine
 
 import okhttp3.Dns
 import okhttp3.Interceptor
+import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.asResponseBody
 import okio.Buffer
@@ -13,55 +14,37 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.Locale
 
 /**
- * Uses the faster one of a server's IPv4 and IPv6 addresses.
+ * Connects OkHttp with [FluxRoutes].
  *
- * Providers can route the two very differently. OkHttp 4 takes them in
- * the given order, and tries the next one only after a long timeout.
+ * Providers can route IPv4 and IPv6 very differently. OkHttp 4 takes
+ * them in the given order, and tries the next one only after a long
+ * timeout. So before the first connection both kinds may connect, the
+ * second one a little later (RFC 8305). The one that connects goes
+ * first. After that the speed of every single address decides.
  *
- * - Before the first connection both kinds may connect, the second one
- *   a little later (RFC 8305). The one that connects goes first.
- * - Then some connections use the other kind. If one kind delivers
- *   clearly more for each connection, only that one is used.
- *
- * One object belongs to one download. With only one kind of address it
- * does nothing.
+ * One object belongs to one download. With only one address it does
+ * nothing.
  */
 class FluxAddressChoice(
     private val host: String,
     private val port: Int,
     private val resolver: Dns = Dns.SYSTEM,
 
-    // The result of an earlier download: true for IPv6.
-    private val known: Boolean? = null,
+    // The result of an earlier download: true for IPv6. Only the first
+    // guess, because it may be wrong today.
+    known: Boolean? = null,
     private val nanoTime: () -> Long = { System.nanoTime() },
-    private val connects: (InetAddress, Int) -> Boolean = ::canConnect
+    private val connects: (InetAddress, Int) -> Boolean = ::canConnect,
+
+    // Large files are worth trying several addresses from the start.
+    private val spread: () -> Boolean = { true }
 ) : Dns, Interceptor {
 
-    /** Data over one kind of address. */
-    private inner class Kind {
-
-        var bytes = 0L
-        var open = 0
-        var seconds = 0.0
-        private var since = nanoTime()
-
-        fun update() {
-            val now = nanoTime()
-            seconds += open * (now - since) / 1e9
-            since = now
-        }
-
-        val rate: Double
-            get() = if (seconds > 0.0) bytes / seconds else 0.0
-    }
+    val routes = FluxRoutes(nanoTime)
 
     private val gate = Any()
-
-    private val old = Kind()
-    private val new = Kind()
 
     // The kind that connected first, for each server name.
     private val first = HashMap<String, Boolean>()
@@ -69,42 +52,39 @@ class FluxAddressChoice(
     // How often neither kind answered, for example because a redirect
     // leads to another port. Each such attempt costs seconds.
     private val unanswered = HashMap<String, Int>()
-    private var lookups = 0
-    private var bothSince: Long? = null
 
-    // Set once the speeds are compared, or were in an earlier download.
-    private var faster: Boolean? = known
-    private var compared = known != null
-    private var measured = false
+    private var guess: Boolean? = known
 
-    /** The kind that was clearly faster in this download, or null. */
+    @Volatile
+    private var latest = host
+
+    /** The kind of the address that was clearly faster, or null. */
     val result: Boolean?
-        get() = synchronized(gate) { faster.takeIf { measured } }
+        get() = routes.preferred(latest)?.let { it is Inet6Address }
 
     /** Another network has other routes. */
     fun networkChanged() {
         synchronized(gate) {
             first.clear()
             unanswered.clear()
-            faster = null
-            compared = false
-            measured = false
-            bothSince = null
-            lookups = 0
-            for (kind in listOf(old, new)) {
-                kind.update()
-                kind.bytes = 0L
-                kind.seconds = 0.0
-            }
+            guess = null
         }
+        routes.networkChanged()
     }
 
     override fun lookup(hostname: String): List<InetAddress> {
 
         val all = resolver.lookup(hostname)
+
+        if (all.size < 2) return all
+
+        latest = hostname
+
         val (six, four) = all.partition { it is Inet6Address }
 
-        if (six.isEmpty() || four.isEmpty()) return all
+        if (six.isEmpty() || four.isEmpty()) {
+            return routes.order(hostname, all, spread())
+        }
 
         val usual = all.first() is Inet6Address
 
@@ -114,18 +94,13 @@ class FluxAddressChoice(
             }
         } ?: race(hostname, six[0], four[0], usual)
 
-        val useSix = synchronized(gate) {
+        val guessed = synchronized(gate) { guess != null }
 
-            lookups++
-
-            faster ?: if (!compared && lookups % 3 == 0) {
-                !reachable
-            } else {
-                reachable
-            }
-        }
-
-        return if (useSix) six + four else four + six
+        return routes.order(
+            hostname,
+            if (reachable) six + four else four + six,
+            !guessed && spread()
+        )
     }
 
     /** Which kind connects first. True for IPv6. */
@@ -137,7 +112,7 @@ class FluxAddressChoice(
     ): Boolean {
 
         // Without a result the order of the system counts.
-        val preferred = synchronized(gate) { faster } ?: usual
+        val preferred = synchronized(gate) { guess } ?: usual
         val lock = Object()
         var winner: Boolean? = null
         var failed = 0
@@ -195,7 +170,7 @@ class FluxAddressChoice(
         return synchronized(gate) {
 
             // The remembered kind does not work at the moment.
-            if (connected != null && faster == !connected) faster = null
+            if (connected != null && guess == !connected) guess = null
 
             // Without any answer the normal attempts decide.
             (connected ?: preferred).also {
@@ -210,30 +185,42 @@ class FluxAddressChoice(
 
     override fun intercept(chain: Interceptor.Chain): Response {
 
-        val address = chain.connection()?.route()?.socketAddress?.address
+        val connection = chain.connection()
+        val route = connection?.route()
+        val address = route?.socketAddress?.address
             ?: return chain.proceed(chain.request())
 
-        val isSix = address is Inet6Address
+        val name = route.address.url.host
+        val asked = nanoTime()
 
-        // Connections of the slower kind end after this request.
-        val leaving = synchronized(gate) { faster == !isSix }
+        val response = try {
+            chain.proceed(
+                // Connections of a slow address end after this request.
+                if (routes.isLeaving(name, address)) {
+                    chain.request().newBuilder()
+                        .header("Connection", "close").build()
+                } else {
+                    chain.request()
+                }
+            )
+        } catch (error: IOException) {
 
-        val response = chain.proceed(
-            if (leaving) {
-                chain.request().newBuilder()
-                    .header("Connection", "close").build()
-            } else {
-                chain.request()
+            if (nanoTime() - asked >= NO_ANSWER_NANOS) {
+                routes.failed(name, address)
             }
-        )
+
+            throw error
+        }
 
         val body = response.body ?: return response
-        val kind = if (isSix) new else old
 
-        synchronized(gate) {
-            kind.update()
-            kind.open++
-        }
+        // An error page says nothing about speed.
+        if (!response.isSuccessful) return response
+
+        routes.opened(
+            connection, name, address, chain.call(),
+            connection.protocol() == Protocol.HTTP_2
+        )
 
         val counted = object : ForwardingSource(body.source()) {
 
@@ -243,19 +230,16 @@ class FluxAddressChoice(
 
                 val count = super.read(sink, byteCount)
 
-                if (count > 0L) received(kind, count)
+                if (count > 0L) routes.received(connection, count)
 
                 return count
             }
 
             override fun close() {
 
-                synchronized(gate) {
-                    if (!closed) {
-                        closed = true
-                        kind.update()
-                        kind.open--
-                    }
+                if (!closed) {
+                    closed = true
+                    routes.closed(connection)
                 }
 
                 super.close()
@@ -271,78 +255,8 @@ class FluxAddressChoice(
             .build()
     }
 
-    private fun received(kind: Kind, count: Long) {
-
-        synchronized(gate) {
-
-            kind.bytes += count
-
-            if (compared || old.open == 0 || new.open == 0) return
-
-            val now = nanoTime()
-            val since = bothSince
-
-            if (since == null) {
-                // The first bytes include opening the connections.
-                bothSince = now
-                for (each in listOf(old, new)) {
-                    each.update()
-                    each.bytes = 0L
-                    each.seconds = 0.0
-                }
-                return
-            }
-
-            if (now - since < COMPARE_NANOS) return
-
-            old.update()
-            new.update()
-
-            if (minOf(old.seconds, new.seconds) < COMPARE_SECONDS) return
-
-            val best = maxOf(old, new, compareBy { it.rate })
-
-            // A little data says little, unless there is never more.
-            if (
-                best.bytes < COMPARE_BYTES &&
-                now - since < LONGEST_COMPARE_NANOS
-            ) return
-
-            compared = true
-
-            val other = if (best === old) new else old
-
-            if (best.rate >= other.rate * CLEARLY) {
-                faster = best === new
-                measured = true
-            }
-        }
-    }
-
     /** For Diagnostics. Names no address. */
-    fun report(): String? = synchronized(gate) {
-
-        old.update()
-        new.update()
-
-        fun speed(kind: Kind) = String.format(
-            Locale.US, "%.2f MB/s", kind.rate / 1e6
-        )
-
-        when {
-            old.seconds == 0.0 && new.seconds == 0.0 -> null
-
-            new.seconds == 0.0 -> "IPv4 only"
-            old.seconds == 0.0 -> "IPv6 only"
-
-            else -> "for each connection IPv4 ${speed(old)}, " +
-                "IPv6 ${speed(new)}; " + when {
-                    faster == null -> "no clear difference"
-                    faster == true -> "IPv6 used"
-                    else -> "IPv4 used"
-                }
-        }
-    }
+    fun report(): String? = routes.report()
 
     companion object {
 
@@ -351,11 +265,8 @@ class FluxAddressChoice(
         private const val CONNECT_MS = 3_000
         private const val MOST_UNANSWERED = 2
 
-        private const val COMPARE_NANOS = 5_000_000_000L
-        private const val LONGEST_COMPARE_NANOS = 20_000_000_000L
-        private const val COMPARE_SECONDS = 5.0
-        private const val COMPARE_BYTES = 8_000_000L
-        private const val CLEARLY = 1.5
+        // Then this address rests, if others deliver data.
+        private const val NO_ANSWER_NANOS = 5_000_000_000L
 
         private fun canConnect(address: InetAddress, port: Int) = try {
             Socket().use {
