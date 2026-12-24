@@ -7,3 +7,10 @@ Drives the real `FluxScheduler` with a simulated clock and network. Not part of 
 - `sim.sh`: the command. Arguments: file size in GB, runs, scenario letters or `all`, `fixed` to add fixed counts.
 
 Remove `.txt`, then compile with the app's `com.flux.engine` sources and OkHttp 4.12.
+
+For 0.9.1:
+
+- `Weak091.kt.txt`: weak-signal cases L0–L10. `Weak091-New.kt.txt` connects them to the current code, `Weak091-V090.kt.txt` to commit `23ae16d` (only there, it reads private fields).
+- `Two091.kt.txt`: Wi-Fi and mobile data together, L11–L13b.
+- `Big091Server.kt.txt`, `Big091Run.kt.txt`: the real engine with a 6 GB file from a local server. `Run` needs a function `mk(client, addressChoice)` that builds the `FluxEngine`.
+- `Audit090.kt.txt`, `Audit090More.kt.txt`: the audit of 0.9.0, for its commit only.

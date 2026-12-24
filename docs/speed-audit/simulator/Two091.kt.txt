@@ -1,0 +1,77 @@
+package com.flux.engine
+import java.util.Random
+import kotlin.math.*
+
+/** Two networks. "w" = Wi-Fi, "m" = mobile data. */
+class Pair2(val name: String, val wifi: (Double) -> Double, val mobile: (Double) -> Double, val noise: Double = 0.15,
+    val perConn: Double = 1e9, val shared: Double = 1e9, val secs: Int = 300)
+class K { var l: FluxLease? = null; var on = false; var ready = 0.0; var rate = 0.0; var net = ""; var carry = 0.0 }
+
+/** mode: "new", "old" (0.9.0: follows Android's default network), "wifi", "mobile" (only one network). */
+fun two(p: Pair2, mode: String, seed: Long, trace: Boolean = false): Double {
+    val r = Random(seed); val dt = 0.1; var t = 0.0; val clock = longArrayOf(1L)
+    val sch = FluxScheduler(262144L, 200_000_000_000L, 4, 32, true, { clock[0] }, fastStart = true, extra = 4)
+    val cs = Array(36) { K() }; var done = 262144L; var nzW = 0.0; var nzM = 0.0
+    val plan = FluxNetworkPlan<String>().also { it.allow(mode == "new") }
+    val both = FluxBothNetworks(); val rescue = FluxRescue(); var rests = false
+    val ev = ArrayList<String>(); both.onEvent = { ev.add("%.0f:%s".format(t, it)) }
+    var main: String? = null; var second: String? = null; var had = ""
+    val dummy = okhttp3.OkHttpClient(); val rq = okhttp3.Request.Builder().url("https://a.b/").build()
+    fun open(c: K, net: String) { c.net = net; c.on = false; c.ready = t + 0.4 + 0.2 * r.nextDouble(); c.rate = 0.15; c.l!!.call = dummy.newCall(rq) }
+    fun drop(extra: Boolean) { for (w in cs.indices) if ((w >= 32) == extra) { val c = cs[w]; val l = c.l ?: continue
+        if (extra) { sch.release(l); c.l = null; c.on = false } else open(c, main!!) } }
+    val curve = StringBuilder(); var sec = 0.0
+    fun follow(m: String?, s: String?) {
+        if (m != null && m != main) { val first = main == null; main = m; if (!first) { sch.networkChanged(4); drop(false); rescue.reset(true); both.reset(); rests = false } }
+        if (s != second) { second = s; rests = false; both.reset(); drop(true) }
+    }
+    for (i in 0 until (p.secs / dt).roundToInt()) {
+        t += dt; clock[0] = (t * 1000).roundToLong() * 1_000_000L + 1
+        val hasW = p.wifi(t) > 0 && mode != "mobile"; val hasM = p.mobile(t) > 0 && mode != "wifi"
+        val state = "$hasW$hasM"
+        if (state != had) { had = state; val def = if (hasW) "w" else if (hasM) "m" else null
+            if (mode == "new") { plan.defaultChanged(def, hasW, false); plan.mobileChanged(if (hasM) "m" else null); follow(plan.main, plan.second) }
+            else follow(def, if (mode == "old" && hasW && hasM) "m" else null) }
+        nzW += -nzW * dt / 2 + p.noise * sqrt(dt) * r.nextGaussian(); nzM += -nzM * dt / 2 + p.noise * sqrt(dt) * r.nextGaussian()
+        for (w in cs.indices) { val c = cs[w]
+            if (c.l == null) { val may = if (w < 32) cs.take(32).count { it.l != null } < sch.workerTarget() else second != null && !rests
+                if (may) { val l = sch.acquire(w); if (l != null) { c.l = l; val net = if (w < 32) main!! else second!!; if (c.on && c.net == net) l.call = dummy.newCall(rq) else open(c, net) } } }
+            if (c.l != null && !c.on && t >= c.ready) c.on = true }
+        var left = p.shared
+        for (net in listOf("w", "m")) { val act = cs.filter { it.l != null && it.on && it.net == net }; if (act.isEmpty()) continue
+            for (c in act) c.rate = min(p.perConn, c.rate * 2.0.pow(dt / 0.25))
+            var cap = min(if (net == "w") p.wifi(t) * exp(nzW - .5 * p.noise * p.noise) else p.mobile(t) * exp(nzM - .5 * p.noise * p.noise), p.shared * cs.count { it.l != null && it.on && it.net == net } / cs.count { it.l != null && it.on })
+            var k = act.size
+            for (c in act.sortedBy { it.rate }) { val got = min(c.rate, cap / k); cap -= got; k--; if (c.rate > got * 1.5 + .15) c.rate = got * 1.5 + .15
+                c.carry += got * 1e6 * dt; var b = c.carry.toLong(); c.carry -= b; val l = c.l!!
+                while (b > 0) { val x = sch.reserve(l, min(b, 1L shl 30).toInt()); if (x.second <= 0) break; b -= x.second; done += x.second; sch.committed(l, x.second, done); sec += x.second / 1e6 }
+                if (l.remaining <= 0) { sch.complete(l); c.l = null } } }
+        if (i % 5 == 0 && mode == "new") {
+            when (both.inspect(clock[0], done, sch.extraBytes(), second != null, sch.recentlyLimited(), sch.left())) {
+                FluxBothNetworks.Action.REST -> { rests = true; drop(true) }
+                FluxBothNetworks.Action.CONTINUE -> rests = false
+                FluxBothNetworks.Action.SWAP -> if (plan.swap()) follow(plan.main, plan.second)
+                else -> {} }
+            sch.comparing(both.measuring)
+            if (both.measuring) { rescue.reset(); sch.repairing(false) } else {
+                val x = rescue.inspect(clock[0], sch.connections(), false, sch.left()); sch.repairing(rescue.busy); x.forEach { w -> cs[w].let { if (it.l != null) open(it, main!!) } } }
+        }
+        if (i % 50 == 49) { curve.append("%.0f/%.1f ".format(t, sec / 5)); sec = 0.0 }
+    }
+    if (trace) println("   $mode $curve\n   $ev")
+    return done / 1e6 / p.secs
+}
+val pairs = listOf(
+    Pair2("L11 mobile 20, Wi-Fi 0.4 from 20 to 60 s", { t -> if (t in 20.0..60.0) 0.4 else 0.0 }, { 20.0 }, secs = 120),
+    Pair2("L11b Wi-Fi 0.4 first, mobile 20 beside it", { 0.4 }, { 20.0 }),
+    Pair2("L11c Wi-Fi 20 lost at 60 s, mobile 15", { t -> if (t < 60) 20.0 else 0.0 }, { 15.0 }, secs = 120),
+    Pair2("L12 Wi-Fi 30, mobile 5", { 30.0 }, { 5.0 }),
+    Pair2("L12b Wi-Fi 30, mobile 20, 3 each", { 30.0 }, { 20.0 }, perConn = 3.0),
+    Pair2("L13 shared internet 25", { 25.0 }, { 25.0 }, shared = 25.0),
+    Pair2("L13b mobile almost nothing", { 25.0 }, { 0.3 }))
+fun main(a: Array<String>) {
+    println("%-44s %8s %8s %8s %8s".format("MB/s, 20 runs", "0.9.1", "0.9.0", "Wi-Fi", "mobile"))
+    for (p in pairs) { println("%-44s ".format(p.name) + listOf("new", "old", "wifi", "mobile").joinToString(" ") { m ->
+        if (m == "wifi" && p.wifi(1.0) <= 0 || m == "wifi" && p.wifi(100.0) <= 0) "%8s".format("-") else "%8.1f".format((1..20).map { two(p, m, it.toLong()) }.average()) })
+        if (a.contains("trace")) two(p, "new", 1, true) }
+}

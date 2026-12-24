@@ -7,7 +7,7 @@ One page, about downloads you already want. **Nothing here needs the same file t
 1. Finish or note your unfinished Flux downloads. **Removing Flux deletes the private ones.**
 2. On the GitHub build page, download `FLUX-APK`, unzip it and open the APK.
 3. If Android says the app was not installed or conflicts with another package, the signature differs. Remove the old Flux, then install. To avoid this in future, follow `SIGNING.md` once.
-4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.9.0**. Allow notifications when Flux asks.
+4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.9.1**. Allow notifications when Flux asks.
 
 ## 2. Normal use
 
@@ -44,7 +44,21 @@ If the link expires, open the site again, copy the new link and choose **New lin
 - The finished size.
 - Which row above failed, if any.
 
-## 4. Optional: compare with 1DM+
+## 4. New in 0.9.1: compare on a weak signal
+
+Same phone, place and large file. Only one app downloads at a time.
+
+1. In a place with a **weak signal**, on mobile data: run each app for 60 seconds, in this order: aria2, Flux, DM Pro, Flux, aria2, Flux.
+2. After every Flux run, tap **Copy speed log** and note the time.
+3. For the other apps, note the megabytes received after 60 seconds.
+4. Repeat all of it with a **good signal**.
+5. Then switch on "Use mobile data together with Wi-Fi" and run Flux once with both networks. Turn Wi-Fi off after 30 seconds. **The download must continue without a restart.**
+
+**Data use:** speed × 60 seconds × number of runs. At 25 MB/s, six runs use about 9 GB.
+
+The log keeps the last five downloads, so one that you forgot is still in the next copy.
+
+## 5. Optional: compare with 1DM+
 
 - **Data use:** 10 × the file size. A 1 GB file uses about 10 GB.
 - Use the same phone, server, network and place, and close other downloads.

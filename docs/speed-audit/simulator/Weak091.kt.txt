@@ -1,0 +1,111 @@
+package com.flux.engine
+import java.util.Random
+import kotlin.math.*
+
+/** What the laboratory needs from one version of Flux. */
+interface Side {
+    val s: FluxScheduler
+    /** Address (0..3) for a new connection. */
+    fun pick(id: Int): Int
+    fun opened(id: Int, address: Int, call: okhttp3.Call)
+    fun received(id: Int, bytes: Long)
+    fun closed(id: Int)
+    /** Every 500 ms. Ends connections through [cancel]. */
+    fun tick(nowNs: Long, cancel: (Int) -> Unit)
+    fun mayAsk(l: FluxLease): Boolean = true
+    fun note(): String = ""
+}
+class Weak(
+    val name: String,
+    /** Line speed in MB/s for a number of connections at a time. */
+    val line: (Double, Int) -> Double,
+    val noise: Double = 0.15, val tau: Double = 2.0,
+    /** Speed limit of each address in MB/s. */
+    val route: (Double, Int) -> Double = { _, _ -> 1e9 },
+    /** All open connections are damaged if this holds for 2 s. */
+    val damage: (Double, Int) -> Boolean = { _, _ -> false },
+    val perConn: Double = 1e9,
+    val uneven: Double = 0.3,
+    /** For the comparison: what the best choice could reach. */
+    val ideal: ((Double) -> Double)? = null,
+    val event: Double = -1.0
+)
+class C { var l: FluxLease? = null; var on = false; var ready = 0.0; var addr = 0; var rate = 0.0; var w = 1.0; var hurt = false; var carry = 0.0; var id = 0; var peak = false }
+class Out(val mean: Double, val curve: DoubleArray, val targets: IntArray, val note: String, val opened: Int, val opens: IntArray)
+fun weak(p: Weak, secs: Int, seed: Long, fixed: Int?, make: (() -> Long, Int) -> Side): Out {
+    val r = Random(seed); val dt = 0.1; val size = 200_000_000_000L; var t = 0.0; val clock = longArrayOf(1L)
+    val side = make({ clock[0] }, seed.toInt()); val sch = side.s; val n = fixed ?: 32
+    val cs = Array(n) { C() }; var done = 262144L; var nz = 0.0; var bad = 0.0; var ids = 0
+    val curve = DoubleArray(secs); val targets = IntArray(secs); var opened = 0; val opens = IntArray(secs)
+    val dummy = okhttp3.OkHttpClient(); val rq = okhttp3.Request.Builder().url("https://a.b/").build()
+    fun open(c: C) { if (c.id != 0) side.closed(c.id); c.on = false; c.id = ++ids; opened++; opens[min(secs - 1, t.toInt())]++; c.addr = if (fixed != null) 0 else side.pick(c.id); c.ready = t + 0.35 + 0.2 * r.nextDouble()
+        c.rate = 0.15; c.w = exp(r.nextGaussian() * p.uneven); c.hurt = false; c.peak = false
+        val call = dummy.newCall(rq); c.l!!.call = call; side.opened(c.id, c.addr, call) }
+    val steps = (secs / dt).roundToInt()
+    for (i in 0 until steps) {
+        t += dt; clock[0] = (t * 1000).roundToLong() * 1_000_000L + 1
+        nz += -nz * dt / p.tau + p.noise * sqrt(2 * dt / p.tau) * r.nextGaussian()
+        for (w in 0 until n) { val c = cs[w]
+            if (c.l == null) {
+                val a = sch.activeWorkerCount(); val may = if (fixed != null) w < sch.workerTarget() else a < sch.workerTarget()
+                if (may && sch.backoffRemainingMs() <= 0) { val l = sch.acquire(w); if (l != null) { c.l = l; if (c.id == 0 || !c.on) open(c) else { l.call = dummy.newCall(rq); side.opened(c.id, c.addr, l.call!!) } } }
+            }
+            if (c.l != null && !c.on && t >= c.ready) { c.on = true }
+        }
+        val act = cs.filter { it.l != null && it.on }
+        if (act.isNotEmpty() && p.damage(t, act.size)) { bad += dt; if (bad >= 2.0) { act.forEach { it.hurt = true }; bad = 0.0 } } else bad = max(0.0, bad - dt)
+        for (c in act) c.rate = min(p.perConn, c.rate * 2.0.pow(dt / 0.25))
+        val per = IntArray(4); act.forEach { per[it.addr]++ }
+        val want = act.map { c -> min(min(c.rate, if (c.hurt) 0.4 else 1e9), p.route(t, c.addr) / per[c.addr] * c.w) }
+        // share the line by weight, never more than wanted
+        val cap = p.line(t, act.size) * exp(nz - p.noise * p.noise / 2)
+        val got = DoubleArray(act.size); var left = cap; var open = act.indices.toList()
+        while (open.isNotEmpty() && left > 1e-9) { val sw = open.sumOf { act[it].w }; val full = open.filter { want[it] <= left * act[it].w / sw }
+            if (full.isEmpty()) { open.forEach { got[it] = left * act[it].w / sw }; break }
+            full.forEach { got[it] = want[it] }; left -= full.sumOf { want[it] }; open = open - full.toSet() }
+        act.forEachIndexed { k, c -> if (c.rate > got[k] * 1.5 + 0.15) c.rate = got[k] * 1.5 + 0.15
+            c.carry += got[k] * 1e6 * dt; var b = c.carry.toLong(); c.carry -= b; val l = c.l!!
+            if (l.remaining <= 0) { sch.complete(l); c.l = null; c.on = false; side.closed(c.id); c.id = 0; return@forEachIndexed }
+            while (b > 0) { val x = sch.reserve(l, min(b, 1L shl 30).toInt()); if (x.second <= 0) break; b -= x.second; done += x.second
+                sch.committed(l, x.second, done); side.received(c.id, x.second.toLong()); curve[min(secs - 1, (t - dt / 2).toInt())] += x.second / 1e6 }
+            if (l.remaining <= 0) { sch.complete(l); c.l = null } }
+        if (i % 5 == 0) side.tick(clock[0]) { w -> val c = cs[w]; if (c.l != null) { open(c) } }
+        targets[min(secs - 1, (t - dt / 2).toInt())] = sch.workerTarget()
+    }
+    return Out(curve.sum() / secs, curve, targets, side.note(), opened, opens)
+}
+fun shape(vararg v: Double): (Int) -> Double { // 1,2,4,8,16,32
+    val x = doubleArrayOf(0.0, 1.0, 2.0, 3.0, 4.0, 5.0)
+    return { n -> val l = ln(max(1, n).toDouble()) / ln(2.0); val i = min(4, l.toInt()); val f = l - x[i]; v[i] * (1 - f) + v[i + 1] * f } }
+val L2 = shape(25.0, 20.0, 10.0, 5.0, 3.0, 2.0); val L3 = shape(14.0, 20.0, 14.0, 9.0, 6.0, 4.0)
+val L4 = shape(7.0, 13.0, 20.0, 13.0, 8.0, 5.0); val L5 = shape(4.0, 8.0, 14.0, 20.0, 13.0, 8.0)
+val L1 = shape(20.0, 22.0, 22.6, 25.0, 26.0, 26.0)
+val weakAll = listOf(
+    Weak("L1 phone: 16 damage all", { _, n -> L1(n) }, damage = { _, n -> n > 10 }),
+    Weak("L2 best with 1", { _, n -> L2(n) }), Weak("L2n best with 1, noise 40%", { _, n -> L2(n) }, noise = 0.4, tau = 1.0),
+    Weak("L3 best with 2", { _, n -> L3(n) }), Weak("L3n best with 2, noise 40%", { _, n -> L3(n) }, noise = 0.4, tau = 1.0),
+    Weak("L4 best with 4", { _, n -> L4(n) }), Weak("L5 best with 8", { _, n -> L5(n) }),
+    Weak("L6 weak 3 MB/s, noise 40%", { _, _ -> 3.0 }, noise = 0.4, tau = 1.0),
+    Weak("L7 signal hole 20-80 s", { t, _ -> if (t in 20.0..80.0) 3.0 else 25.0 }, event = 80.0),
+    Weak("L8 route A fails at 15 s", { _, _ -> 25.0 }, route = { t, a -> if (a == 0 && t > 15) 5.0 else 25.0 }, ideal = { 25.0 }, event = 15.0),
+    Weak("L8k kind A,B fails at 15 s", { _, _ -> 25.0 }, route = { t, a -> if (a < 2 && t > 15) 5.0 else 25.0 }, ideal = { 25.0 }, event = 15.0),
+    Weak("L9 one of four", { _, _ -> 25.0 }, route = { _, a -> doubleArrayOf(1.0, 25.0, 5.0, 5.0)[a] }, ideal = { 25.0 }),
+    Weak("L10 equal routes, uneven", { _, _ -> 25.0 }, uneven = 0.8),
+    Weak("L0 good line 45, 3 each", { _, _ -> 45.0 }, perConn = 3.0, noise = 0.1),
+    Weak("L0b good line 45, 1.2 each", { _, _ -> 45.0 }, perConn = 1.2, noise = 0.1)
+)
+class Fixed(clock: () -> Long, k: Int) : Side { override val s = FluxScheduler(262144L, 200_000_000_000L, k, k, false, clock)
+    override fun pick(id: Int) = 0; override fun opened(id: Int, address: Int, call: okhttp3.Call) {}; override fun received(id: Int, bytes: Long) {}; override fun closed(id: Int) {}; override fun tick(nowNs: Long, cancel: (Int) -> Unit) {} }
+fun main(a: Array<String>) {
+    val runs = a.getOrNull(0)?.toInt() ?: 30; val secs = a.getOrNull(1)?.toInt() ?: 300; val f = a.getOrNull(2)?.takeIf { it != "all" }?.toRegex(); val trace = a.contains("trace")
+    println("%-30s %6s | %5s %5s %5s %5s %5s | %5s %5s | %s".format("MB/s, $runs runs of $secs s", "Flux", "aria1", "2", "4", "8", "16", "%best", "%ari", "worst run; back to 80% after; note"))
+    for (p in weakAll) { if (f != null && !f.containsMatchIn(p.name)) continue
+        val o = (1..runs).map { weak(p, secs, it.toLong(), null, ::flux) }
+        val fx = listOf(1, 2, 4, 8, 16).map { k -> (1..min(runs, 10)).map { weak(p, secs, it.toLong(), k) { c, _ -> Fixed(c, k) }.mean }.average() }
+        val best = max(fx.max(), p.ideal?.let { g -> (0 until secs).map { g(it.toDouble()) }.average() } ?: 0.0)
+        val m = o.map { it.mean }.average()
+        val back = if (p.event >= 0) { val z = o.map { x -> val good = x.curve.slice(8..14).average(); var s = p.event.toInt() + (if (p.name.startsWith("L7")) 0 else 2); while (s < secs - 3 && (s..s + 2).map { x.curve[it] }.average() < 0.8 * good) s++; s - p.event.toInt() }.sorted(); "back median ${z[z.size / 2]} s, 90% ${z[z.size * 9 / 10]} s" } else ""
+        println("%-30s %6.1f | %5.1f %5.1f %5.1f %5.1f %5.1f | %4.0f%% %4.0f%% | %.1f %s peak>16 %.0f%% opens %d %s".format(p.name, m, fx[0], fx[1], fx[2], fx[3], fx[4], 100 * m / best, 100 * m / fx[0], o.minOf { it.mean }, back, 100.0 * o.count { it.targets.max() > 16 } / runs, o.map { it.opened }.average().toInt(), if (p.name.startsWith("L7")) "hole opens/min %.1f".format(o.map { it.opens.slice(20..79).sum() }.average()) else o.map { it.note }.groupingBy { it }.eachCount().entries.sortedByDescending { it.value }.take(4).joinToString { "${it.key}:${it.value}" }))
+        if (trace) for (x in o.take(a.last().toIntOrNull() ?: 1)) println("   " + (0 until secs step 3).joinToString(" ") { "%d/%.0f".format(x.targets[it], x.curve[it]) })
+    }
+}

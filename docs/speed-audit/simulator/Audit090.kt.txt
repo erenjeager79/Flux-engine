@@ -1,0 +1,54 @@
+import com.flux.engine.*
+import java.util.Random
+const val S = 1_000_000_000L
+fun drive(start: Int, secs: Int, speed: (Int, Int) -> Double): List<Int> { // per-second targets
+    val w = FluxWorkerSearch(start, 32); val out = ArrayList<Int>()
+    for (t in 0 until secs) { w.window(t * S, (t + 1) * S, speed(t, w.target) * 1e6, w.target, 0, true); out.add(w.target) }
+    return out }
+fun runs(l: List<Int>): String { val b = StringBuilder(); var i = 0; while (i < l.size) { var j = i; while (j < l.size && l[j] == l[i]) j++; b.append("${l[i]}x${j - i}s "); i = j }; return b.toString() }
+// ---- address choice
+class Kind(val o: Any) {
+    val c = o.javaClass
+    fun f(n: String) = c.getDeclaredField(n).also { it.isAccessible = true }
+    fun open(d: Int) { c.getMethod("update").also { it.isAccessible = true }.invoke(o); f("open").setInt(o, f("open").getInt(o) + d) }
+}
+fun address(r: Random, sixFactor: (Double) -> Double, spread: Double, secs: Int): Pair<Boolean?, Double> {
+    var now = 1_000L * S
+    val a = FluxAddressChoice("h", 443, nanoTime = { now }, connects = { _, _ -> true })
+    val f = { n: String -> FluxAddressChoice::class.java.getDeclaredField(n).also { it.isAccessible = true } }
+    val four = f("old").get(a); val six = f("new").get(a)
+    val rec = FluxAddressChoice::class.java.declaredMethods.first { it.name.startsWith("received") }.also { it.isAccessible = true }
+    class C(val six: Boolean, val w: Double, val t0: Double)
+    val cs = ArrayList<C>(); var look = 0; var at = Double.NaN
+    for (i in 0 until secs * 10) {
+        val t = i / 10.0
+        val want = if (t < 5) 4 else if (t < 8) 8 else if (t < 14) 16 else 8
+        while (cs.size < want) { look++
+            val fast = f("faster").get(a) as Boolean?; val s = fast ?: (look % 3 != 0)
+            cs.add(C(s, Math.exp(r.nextGaussian() * spread), t)); Kind(if (s) six else four).open(1) }
+        while (cs.size > want) { val x = cs.removeAt(cs.size - 1); Kind(if (x.six) six else four).open(-1) }
+        now += S / 10
+        // share of a full line; new connections need about 3 s to speed up
+        val ws = cs.map { it.w * minOf(1.0, 0.1 + (t - it.t0) / 3.0) * if (it.six) sixFactor(t) else 1.0 }
+        val sum = ws.sum()
+        cs.forEachIndexed { k, c -> rec.invoke(a, if (c.six) six else four, (25e5 * ws[k] / sum).toLong()) }
+        if (at.isNaN() && a.result != null) at = t
+    }
+    return a.result to at }
+fun main() {
+    println("A) speeds of the phone log, 0.9.0 Auto, 10 min; 4 connections would give 22.6")
+    println("   " + runs(drive(4, 600) { t, c -> when { c <= 4 -> 22.6; t < 11 -> 26.0; c >= 16 -> 9.2; else -> 3.2 + (t % 3) } }))
+    println("B) weak network: total 3 MB/s whatever the count, noise 40%, 200 runs of 120 s, start 8")
+    for ((name, harm) in listOf("count does not matter" to 0.0, "each connection over 4 costs 2%" to 0.02)) {
+        val r = Random(1); val peak = IntArray(33); var at60 = 0.0; val end = ArrayList<Int>()
+        repeat(200) { val l = drive(8, 120) { _, c -> 3.0 * Math.exp(r.nextGaussian() * 0.4) * (1 - harm * maxOf(0, c - 4)) }; peak[l.max()]++; end.add(l.last()) }
+        println("   $name: highest count reached " + peak.withIndex().filter { it.value > 0 }.joinToString { "${it.index}: ${it.value / 2.0}%" } + "; at the end median ${end.sorted()[100]}, ever below 8: ${end.count { it < 8 } / 2.0}%")
+    }
+    println("C) route choice, both routes equally fast, line 25 MB/s, 1000 runs")
+    for (sp in listOf(0.0, 0.4, 0.8)) { val r = Random(2); var six = 0; var four = 0; val t = ArrayList<Double>()
+        repeat(1000) { val (x, at) = address(r, { 1.0 }, sp, 60); if (x == true) six++; if (x == false) four++; if (!at.isNaN()) t.add(at) }
+        println("   unevenness $sp: wrongly locked to IPv6 ${six / 10.0}%, to IPv4 ${four / 10.0}%, median at ${t.sorted().getOrNull(t.size / 2)} s") }
+    println("D) IPv6 2x faster at first, after 15 s 5x slower than IPv4, 200 runs of 600 s: still locked to IPv6 at the end")
+    val r = Random(3); var n = 0; repeat(200) { if (address(r, { if (it < 15) 2.0 else 0.2 }, 0.4, 600).first == true) n++ }
+    println("   ${n / 2.0}%")
+}

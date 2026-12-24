@@ -202,3 +202,84 @@ In the #3 and #5 rows, 0.9.0 ran on both sides and only that method was switched
 - `FluxJournalResumeTest` limited extra data to 128 KB for each split range. Data of a second request (#4) is now allowed too, but only the exactly counted amount. The first GitHub build failed there with 344 KB; the same effect was then produced on purpose, with 557 KB extra and 623 KB requested by copies.
 
 Not measured on a phone yet.
+
+## Version 0.9.1
+
+Corrects the 14 problems found by the phone test of 0.9.0 (`AUDIT-0.9.0-PHONE.md`, order in `docs/prompts/FLUX-0.9.1-PROMPT.md`), and the checksum that was calculated only after the download.
+
+### Limits that were missed
+
+- **Three of the new weak-signal cases reach 81% of the best fixed number; the limit was 85%** (L1, L2n, L3n below).
+- **L2n is 19% slower than one fixed connection; the limit was 10%.** The best number there is 1, the speed varies by 40%, and finding this out takes time.
+- **On a weak line with much noise (L6), half of the runs still open more than 16 connections at some time; the limit was 5%.** It cost no more than 2% speed.
+
+The order said to switch such a part off after three attempts. It stays on: 0.9.0 reaches 40%, 34% and 58% in the first three cases, so switching it off would make them worse.
+
+### What changed
+
+| Problem | Change | File |
+|---|---|---|
+| 1–3 | Can return to every number, also below the start. A gain must exceed the noise. A number that lost waits before it is tried again | `FluxWorkerSearch.kt` |
+| 4, 5 | If the speed collapses for all connections, two new ones are tried beside the old ones. After a pause or change they return in small groups | `FluxRescue.kt`, `FluxCore.kt` |
+| 6, 7 | Measures every server address during the whole download, and leaves a slow one | `FluxRoutes.kt` |
+| 8, 9 | A silent connection gives its range back after 10 s. The slowest connections end first | `FluxCore.kt`, `FluxEngine.kt` |
+| 10 | A weak evening is no longer remembered as the best start | `FluxLearning.kt`, `FluxTransferRunner.kt` |
+| 11–13 | Working mobile connections stay when Wi-Fi comes or goes. The second network rests if it does not help | `FluxNetworkPlan.kt`, `FluxBothNetworks.kt` |
+| 14 | The speed log keeps the last downloads, with addresses, networks and events | `FluxSpeedLog.kt` |
+| Checksum | Calculated while downloading, also when there is one to compare with | `FluxTransferRunner.kt` |
+
+### Simulated weak signal
+
+30 runs of 300 s, average MB/s, share of the best fixed number.
+
+| Case | 0.9.0 | 0.9.1 | One connection |
+|---|---|---|---|
+| L1 More than 10 connections damage all | 10.1 (40%) | 20.3 (81%) | 19.9 |
+| L2 Best with 1 | 9.7 (39%) | 23.1 (93%) | 24.8 |
+| L2n The same, 40% noise | 8.6 (34%) | 20.3 (81%) | 25.0 |
+| L3 Best with 2 | 13.6 (68%) | 18.5 (93%) | 14.0 |
+| L3n The same, 40% noise | 11.8 (58%) | 16.4 (81%) | 14.1 |
+| L4 Best with 4 | 19.3 (97%) | 19.0 (95%) | 7.0 |
+| L5 Best with 8 | 19.3 (96%) | 18.9 (94%) | 4.0 |
+| L6 Always 3 MB/s, 40% noise | 3.0 (99%) | 3.0 (98%) | 3.0 |
+| L7 No signal for a minute | 20.5 (99%) | 20.4 (99%) | 20.3 |
+| L8 One address fails after 15 s | 20.9 (84%) | 24.3 (97%) | 6.0 |
+| L9 One good address of four | 6.5 (26%) | 22.4 (89%) | 1.1 |
+
+L8 is back at 80% of the speed after 2 s (median). L4, L5 and L6 are up to 2% slower than in 0.9.0. The worst single run of L9 had only 7.7 MB/s.
+
+**The 32 older profiles:** together 0.19% slower than 0.9.0, the worst one 1.6%, the best one 2.7% faster.
+
+### Simulated Wi-Fi and mobile data together
+
+20 runs, MB/s.
+
+| Case | 0.9.0 | 0.9.1 | Best single network |
+|---|---|---|---|
+| Mobile 20, Wi-Fi 0.4 from 20 to 60 s | 19.4 | 20.0 | 19.9 |
+| Wi-Fi 0.4 first, mobile 20 beside it | 19.3 | 19.8 | 19.9 |
+| Wi-Fi 20 lost at 60 s, mobile 15 | 24.5 | 23.6 | 15.0 |
+| Wi-Fi 30, mobile 5 | 34.8 | 33.9 | 29.7 |
+| Wi-Fi 30, mobile 20, 3 per connection | 41.3 | 40.9 | 29.4 |
+| Both share one internet line of 25 | 24.4 | 24.0 | 23.4 |
+
+The comparison costs 1–4% where both networks help. **This model does not reproduce the 0.4 MB/s seen on the phone**, so it does not prove that this is solved.
+
+### Real engine, local server
+
+6 GB, four addresses, a break every 150 MB, one address becomes slow after 15 s, a pause at 3.5 GB, a network change at 4.5 GB. Two runs each, every byte correct in all of them.
+
+| | 0.9.0 | 0.9.1 |
+|---|---|---|
+| Time | 150.4 / 128.6 s | 63.5 / 52.2 s |
+| Processor time | 21.6 / 20.8 s | 16.5 / 16.1 s |
+| Highest memory | 37 / 20 MB | 21 / 36 MB |
+
+The memory values vary more between runs than between versions.
+
+This test found one more mistake: OkHttp moves every address on which a connection has broken to the end of its list, and so ignored the better choice for the rest of the download. Flux now gives it one address at a time.
+
+### Not proven
+
+- What caused the drop after 10 s on the phone. The new speed log is made to show it.
+- That Flux is faster than aria2 or DM Pro. That needs the phone test in `PHONE-TEST.md`.
