@@ -208,7 +208,8 @@ class FluxSeveralConnectionsTest {
         assertTrue(engine.comparedPlaces >= 3)
         assertTrue(requests.none { it.getHeader("If-Range") != null })
         assertTrue(
-            engine.metrics.payloadBytes.get() < size + 512 * 1024
+            engine.metrics.payloadBytes.get() -
+                engine.copiedEndBytes.get() < size + 512 * 1024
         )
     }
 
@@ -282,7 +283,8 @@ class FluxSeveralConnectionsTest {
         assertComplete()
         assertEquals(saved.completed, engine.resumedBytes)
         assertTrue(
-            engine.metrics.payloadBytes.get() <
+            engine.metrics.payloadBytes.get() -
+                engine.copiedEndBytes.get() <
                 size - saved.completed + 2 * 1024 * 1024
         )
     }

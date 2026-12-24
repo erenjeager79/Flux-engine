@@ -685,14 +685,19 @@ class FluxJournalResumeTest {
         }
 }
 
-/** A split range may waste at most one buffer. */
+/**
+ * A split range may waste at most one buffer. Changed in 0.9.0: the end
+ * of a slow range may be requested twice, and that data is counted.
+ */
 private fun assertRead(engine: FluxEngine, useful: Long) {
 
     val excess = engine.metrics.payloadBytes.get() - useful
 
     assertTrue(
-        "excess=$excess",
-        excess in 0L..engine.tailSplits.get() * 131072L
+        "excess=$excess, splits=${engine.tailSplits.get()}, " +
+            "copied=${engine.copiedEndBytes.get()}",
+        excess in 0L..engine.tailSplits.get() * 131072L +
+            engine.copiedEndBytes.get()
     )
 }
 

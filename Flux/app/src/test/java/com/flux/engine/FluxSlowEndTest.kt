@@ -112,6 +112,17 @@ class FluxSlowEndTest {
         assertArrayEquals(data, file.readBytes())
         assertEquals(data.size.toLong(), engine.downloaded.get())
 
+        // Without a tag, overlaps and samples add more.
+        if (tagged) {
+            val extra = engine.metrics.payloadBytes.get() - data.size
+            val copied = engine.copiedEndBytes.get()
+
+            assertTrue(
+                "extra=$extra, copied=$copied",
+                extra in 0L..copied + engine.tailSplits.get() * 131072L
+            )
+        }
+
         return engine
     }
 

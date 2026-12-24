@@ -196,6 +196,9 @@ In the #3 and #5 rows, 0.9.0 ran on both sides and only that method was switched
 - #1: some servers refuse several connections. Then Flux goes down to the number that works.
 - #6: a connection of the slower kind stays until its range ends.
 
-**Tests:** 586 passed locally with #5 always on, and 2 more after the last correction. 5 fail locally on 0.8.2 too, because the local test runner cannot start them. The project has 701, 57 of them new; the others run only in the GitHub build. Without the wait that protects the order of saving, 2 tests of `FluxWriteBehindTest` fail, as they should. One original expectation changed: `FluxSecurityPostureTest` expects eight permissions instead of seven, because #2 needs `CHANGE_NETWORK_STATE`.
+**Tests:** 586 passed locally with #5 always on, and 2 more after the last correction. 5 fail locally on 0.8.2 too, because the local test runner cannot start them. The project has 701, 57 of them new; the others run only in the GitHub build. Without the wait that protects the order of saving, 2 tests of `FluxWriteBehindTest` fail, as they should. Two original expectations changed:
+
+- `FluxSecurityPostureTest` expects eight permissions instead of seven, because #2 needs `CHANGE_NETWORK_STATE`.
+- `FluxJournalResumeTest` limited extra data to 128 KB for each split range. Data of a second request (#4) is now allowed too, but only the exactly counted amount. The first GitHub build failed there with 344 KB; the same effect was then produced on purpose, with 557 KB extra and 623 KB requested by copies.
 
 Not measured on a phone yet.

@@ -2727,6 +2727,9 @@ class FluxEngine(
     val rescuedEnds: Int
         get() = lastSchedule?.rescuedEnds ?: 0
 
+    /** Data of all second requests, needed or not. */
+    val copiedEndBytes = AtomicLong(0L)
+
     /**
      * Requests the end of a slow range a second time. The bytes stay in
      * memory until the first connection loses its claim to them, so no
@@ -2807,6 +2810,7 @@ class FluxEngine(
 
                     received += count
                     metrics.payloadBytes.addAndGet(count.toLong())
+                    copiedEndBytes.addAndGet(count.toLong())
                     workerCall.get()?.let { watchdog.progress(it) }
                 }
 
