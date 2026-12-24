@@ -10,7 +10,6 @@ import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
 import org.junit.After
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -23,9 +22,13 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Silent connections, pauses and changes of the network. */
 class FluxHealthyConnectionsTest {
 
-    private val data = ByteArray(96 * 1024 * 1024 + 5) {
+    // The file repeats this block, so that it needs no memory: all
+    // tests of the project share one small heap.
+    private val block = ByteArray(1_000_003) {
         (1 + (it * 37L + it / 811) % 250).toByte()
     }
+    private val shared = Buffer().write(block)
+    private val size = 96 * 1024 * 1024 + 5
 
     private val file = Files.createTempFile("flux-healthy", ".bin").toFile()
     private val server = MockWebServer()
@@ -66,14 +69,62 @@ class FluxHealthyConnectionsTest {
                     .setResponseCode(206)
                     .setHeader("ETag", "\"one\"")
                     .setHeader(
-                        "Content-Range", "bytes $from-$to/${data.size}"
+                        "Content-Range", "bytes $from-$to/$size"
                     )
-                    .setBody(Buffer().write(data, from, to - from + 1))
+                    .setBody(part(from, to))
                     .throttleBody(bytesPer20Ms, 20, TimeUnit.MILLISECONDS)
             }
         }
 
         server.start(InetAddress.getByName("127.0.0.1"), 0)
+    }
+
+    /** Uses the memory of [shared] and copies nothing. */
+    private fun part(from: Int, to: Int): Buffer {
+
+        val body = Buffer()
+        var position = from
+
+        while (position <= to) {
+
+            val start = position % block.size
+            val count = minOf(block.size - start, to - position + 1)
+
+            synchronized(shared) {
+                shared.copyTo(body, start.toLong(), count.toLong())
+            }
+
+            position += count
+        }
+
+        return body
+    }
+
+    private fun checkFile() {
+
+        assertEquals(size.toLong(), file.length())
+
+        val found = ByteArray(block.size)
+
+        file.inputStream().buffered().use { input ->
+
+            var position = 0
+
+            while (position < size) {
+
+                val count = minOf(block.size, size - position)
+
+                assertEquals(count, input.readNBytes(found, 0, count))
+                assertEquals(
+                    "after $position", -1,
+                    java.util.Arrays.mismatch(
+                        block, 0, count, found, 0, count
+                    )
+                )
+
+                position += count
+            }
+        }
     }
 
     private fun run(engine: FluxEngine, workers: Int): Double {
@@ -86,15 +137,15 @@ class FluxHealthyConnectionsTest {
             ) { _, _ -> target.channel }
         }
 
-        assertArrayEquals(data, file.readBytes())
-        assertEquals(data.size.toLong(), engine.downloaded.get())
+        checkFile()
+        assertEquals(size.toLong(), engine.downloaded.get())
 
         return (System.nanoTime() - started) / 1e9
     }
 
     private fun at(engine: FluxEngine, share: Double, action: () -> Unit) =
         Thread {
-            while (engine.downloaded.get() < data.size * share) {
+            while (engine.downloaded.get() < size * share) {
                 Thread.sleep(2L)
             }
             action()
@@ -218,7 +269,7 @@ class FluxHealthyConnectionsTest {
                 ) { _, _ -> target.channel }
             }
 
-            assertArrayEquals(data, file.readBytes())
+            checkFile()
 
             val first = choice.lookup("four.example").first()
 
