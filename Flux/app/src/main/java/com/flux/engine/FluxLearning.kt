@@ -10,8 +10,17 @@ class FluxLearning(
 ) {
 
     private companion object {
+        const val DAY_MS = 24L * 60 * 60 * 1000
+
         // Routes change more often than servers.
-        const val ADDRESS_VALID_MS = 7L * 24 * 60 * 60 * 1000
+        const val ADDRESS_VALID_MS = DAY_MS
+
+        // Another place has another signal.
+        const val MOBILE_VALID_MS = DAY_MS
+
+        // Older versions also stored the results of weak evenings.
+        const val START = "start2"
+        const val ADDRESS = "address2"
     }
 
     private val preferences =
@@ -19,6 +28,19 @@ class FluxLearning(
             "flux_intelligence_v5",
             Context.MODE_PRIVATE
         )
+
+    init {
+        // Once: afterwards none of these names exists.
+        val old = preferences.all.keys.filter {
+            it.startsWith("start.") || it.startsWith("address.")
+        }
+
+        if (old.isNotEmpty()) {
+            preferences.edit()
+                .also { edit -> old.forEach { edit.remove(it) } }
+                .apply()
+        }
+    }
 
     // Expiry and validation rules live in FluxLearnRulesV2 (F1.1).
     // Success and failure timestamps are stored separately
@@ -175,7 +197,7 @@ class FluxLearning(
 
         if (network != network()) return
 
-        val key = serverKey(host, network, "start")
+        val key = serverKey(host, network, START)
 
         preferences.edit()
             .putInt("$key.workers", workers)
@@ -185,21 +207,31 @@ class FluxLearning(
 
     private fun bestStart(host: String, network: String): Int? {
 
-        val key = serverKey(host, network, "start")
+        val key = serverKey(host, network, START)
+
+        val now = System.currentTimeMillis()
+        val stored = preferences.getLong("$key.time", 0L)
+
+        if (network == "mobile" && now - stored > MOBILE_VALID_MS) {
+            return null
+        }
 
         return FluxBestStart.valid(
-            preferences.getInt("$key.workers", 0),
-            preferences.getLong("$key.time", 0L),
-            System.currentTimeMillis()
+            preferences.getInt("$key.workers", 0), stored, now
         )
     }
+
+    /** With how many connections Auto begins after a network change. */
+    fun startAfterChange(host: String, network: String): Int =
+        bestStart(host, network) ?: 4
 
     /** Remembers which kind of address was clearly faster. */
     fun rememberAddress(host: String, network: String, isIpv6: Boolean) {
 
-        if (network != network()) return
+        // The routes of mobile data change with the place and the hour.
+        if (network == "mobile" || network != network()) return
 
-        val key = serverKey(host, network, "address")
+        val key = serverKey(host, network, ADDRESS)
 
         preferences.edit()
             .putBoolean("$key.six", isIpv6)
@@ -210,7 +242,7 @@ class FluxLearning(
     /** True for IPv6, or null if nothing is known. */
     fun fasterAddress(host: String, network: String): Boolean? {
 
-        val key = serverKey(host, network, "address")
+        val key = serverKey(host, network, ADDRESS)
         val age = System.currentTimeMillis() -
             preferences.getLong("$key.time", 0L)
 

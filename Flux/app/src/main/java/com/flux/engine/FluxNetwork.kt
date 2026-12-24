@@ -267,12 +267,10 @@ class FluxNetworkMonitor(
 }
 
 /**
- * Asks Android for mobile data beside Wi-Fi. [onChange] gets the
- * mobile network while both can be used, and otherwise null:
- *
- * - without Wi-Fi the normal connections already use mobile data,
- * - a VPN is never bypassed,
- * - roaming is excluded, and Android must have confirmed the internet.
+ * Asks Android to keep mobile data on, also while Wi-Fi is used.
+ * [onChange] gets the mobile network while it works, and otherwise null.
+ * Roaming is excluded, and Android must have confirmed the internet.
+ * [FluxNetworkPlan] decides what to do with it.
  *
  * Mobile data stays on until [stop].
  */
@@ -284,8 +282,6 @@ class FluxSecondNetwork(
         context.getSystemService(ConnectivityManager::class.java)
 
     private var mobile: Network? = null
-    private var isWifi = false
-    private var told: Network? = null
     private var running = false
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -293,23 +289,21 @@ class FluxSecondNetwork(
         override fun onCapabilitiesChanged(
             network: Network,
             capabilities: NetworkCapabilities
-        ) = change {
-            mobile = network.takeIf {
+        ) = change(
+            network.takeIf {
                 capabilities.hasCapability(
                     NetworkCapabilities.NET_CAPABILITY_VALIDATED
                 )
             }
-        }
+        )
 
-        override fun onLost(network: Network) = change {
-            if (mobile == network) mobile = null
+        override fun onLost(network: Network) {
+            if (mobile == network) change(null)
         }
     }
 
     /** False if Android refuses. */
     fun start(): Boolean {
-
-        defaultChanged(connectivity?.activeNetwork)
 
         running = true
 
@@ -344,30 +338,61 @@ class FluxSecondNetwork(
 
         runCatching { connectivity?.unregisterNetworkCallback(callback) }
 
-        change { mobile = null }
-    }
-
-    /** The phone's normal network is now [network]. */
-    fun defaultChanged(network: Network?) = change {
-
-        val now = network
-            ?.let { connectivity?.getNetworkCapabilities(it) }
-
-        isWifi = now != null &&
-            !now.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-            !now.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        change(null)
     }
 
     @Synchronized
-    private fun change(update: () -> Unit) {
+    private fun change(network: Network?) {
 
-        update()
+        if (network == mobile) return
 
-        val usable = mobile.takeIf { isWifi }
-
-        if (usable == told) return
-
-        told = usable
-        onChange(usable)
+        mobile = network
+        onChange(network)
     }
+}
+
+/**
+ * Leads the connections of one client over [network]. Null means the
+ * phone's normal network, as Android decides.
+ */
+class FluxNetworkPath(
+    private val usualDns: okhttp3.Dns = okhttp3.Dns.SYSTEM,
+    private val usual: javax.net.SocketFactory = getDefault()
+) : javax.net.SocketFactory(), okhttp3.Dns {
+
+    @Volatile
+    var network: Network? = null
+
+    private val factory: javax.net.SocketFactory
+        get() = network?.socketFactory ?: usual
+
+    override fun lookup(hostname: String): List<java.net.InetAddress> =
+        network?.getAllByName(hostname)?.toList()
+            ?: usualDns.lookup(hostname)
+
+    override fun createSocket(): java.net.Socket = factory.createSocket()
+
+    override fun createSocket(host: String, port: Int): java.net.Socket =
+        factory.createSocket(host, port)
+
+    override fun createSocket(
+        host: String,
+        port: Int,
+        localHost: java.net.InetAddress,
+        localPort: Int
+    ): java.net.Socket =
+        factory.createSocket(host, port, localHost, localPort)
+
+    override fun createSocket(
+        host: java.net.InetAddress,
+        port: Int
+    ): java.net.Socket = factory.createSocket(host, port)
+
+    override fun createSocket(
+        address: java.net.InetAddress,
+        port: Int,
+        localAddress: java.net.InetAddress,
+        localPort: Int
+    ): java.net.Socket =
+        factory.createSocket(address, port, localAddress, localPort)
 }

@@ -26,7 +26,13 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val heat: Int,
         val waiting: Boolean,
         // Total since the phone was started.
-        val sleptMs: Long = 0L
+        val sleptMs: Long = 0L,
+        // Data of each server address, called A, B, C and so on.
+        val addresses: Map<Char, Long> = emptyMap(),
+        // Data of the second network, part of [bytes].
+        val secondBytes: Long = 0L,
+        // Connections that wait for data although others get some.
+        val silent: Int = 0
     )
 
     /** One period between two readings. */
@@ -43,7 +49,10 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val cpuMs: Long,
         val heat: Int,
         val waiting: Boolean,
-        val sleptMs: Long = 0L
+        val sleptMs: Long = 0L,
+        val addresses: Map<Char, Long> = emptyMap(),
+        val secondBytes: Long = 0L,
+        val silent: Int = 0
     ) {
         val bytesPerSecond: Double
             get() = bytes * 1000.0 / durationMs.coerceAtLeast(1L)
@@ -57,7 +66,13 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             cpuMs = cpuMs + next.cpuMs,
             heat = maxOf(heat, next.heat),
             waiting = waiting && next.waiting,
-            sleptMs = sleptMs + next.sleptMs
+            sleptMs = sleptMs + next.sleptMs,
+            addresses = (addresses.keys + next.addresses.keys)
+                .associateWith {
+                    (addresses[it] ?: 0L) + (next.addresses[it] ?: 0L)
+                },
+            secondBytes = secondBytes + next.secondBytes,
+            silent = maxOf(silent, next.silent)
         )
     }
 
@@ -78,8 +93,60 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         val secondBytes: Long = 0L,
         val secondProblem: String? = null,
         // IPv4 and IPv6, if the server has both.
-        val addresses: String? = null
+        val addresses: String? = null,
+
+        // Which app, network and protocol this was.
+        val header: String = "",
+
+        // Repairs after a collapse, and how many of them helped.
+        val rescues: Int = 0,
+        val rescuesHelped: Int = 0
     )
+
+    private val events = ArrayList<Pair<Long, String>>()
+
+    /** Something happened at [elapsedMs]. [what] names no address. */
+    @Synchronized
+    fun event(elapsedMs: Long, what: String) {
+
+        if (events.size >= MOST_EVENTS) {
+            // The beginning and the end say most.
+            events.removeAt(MOST_EVENTS / 2)
+        }
+
+        events.add(elapsedMs to what)
+    }
+
+    /** Average speed without the time in which nothing could arrive. */
+    @Synchronized
+    fun averageWhileDownloading(): Double {
+
+        val busy = periods().filter { !it.waiting && it.bytes > 0L }
+        val time = busy.sumOf { it.durationMs }
+
+        return if (time > 0L) {
+            busy.sumOf { it.bytes } * 1000.0 / time
+        } else {
+            0.0
+        }
+    }
+
+    /**
+     * True if the speed with [workers] connections was so even that it
+     * says something about the server, and not about the signal.
+     */
+    fun isSteady(workers: Int): Boolean {
+
+        val speeds = periods()
+            .filter { it.target == workers && !it.waiting && it.bytes > 0L }
+            .map { it.bytesPerSecond }
+            .sorted()
+
+        if (speeds.size < 2) return false
+
+        return speeds[speeds.size / 10] >=
+            speeds[(speeds.size - 1) * 9 / 10] * 0.5
+    }
 
     private val lines = ArrayList<Line>()
     private var last: Reading? = null
@@ -111,7 +178,13 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             (reading.cpuMs - before.cpuMs).coerceAtLeast(0L),
             reading.heat,
             reading.waiting,
-            (reading.sleptMs - before.sleptMs).coerceAtLeast(0L)
+            (reading.sleptMs - before.sleptMs).coerceAtLeast(0L),
+            reading.addresses.mapValues { (address, bytes) ->
+                (bytes - (before.addresses[address] ?: 0L))
+                    .coerceAtLeast(0L)
+            }.filterValues { it > 0L },
+            (reading.secondBytes - before.secondBytes).coerceAtLeast(0L),
+            reading.silent
         )
         open = open?.plus(line) ?: line
 
@@ -269,6 +342,29 @@ class FluxSpeedLog(private val capacity: Int = 360) {
 
         val all = periods()
 
+        if (facts.header.isNotEmpty()) appendLine(facts.header)
+
+        if (all.isNotEmpty()) {
+            appendLine(
+                "Average while downloading: " +
+                    "${speed(averageWhileDownloading())}; total time " +
+                    "${all.last().untilMs / 1000L} s"
+            )
+        }
+
+        if (facts.rescues > 0) {
+            appendLine(
+                "The speed collapsed ${facts.rescues} times. " + when {
+                    facts.rescuesHelped > 0 ->
+                        "New connections repaired it " +
+                            "${facts.rescuesHelped} times"
+                    else ->
+                        "New connections were slow too: weak signal " +
+                            "or server"
+                }
+            )
+        }
+
         if (all.maxOfOrNull { it.heat } ?: 0 >= 3) {
             appendLine("The phone became hot. That can lower the speed.")
         }
@@ -295,7 +391,7 @@ class FluxSpeedLog(private val capacity: Int = 360) {
             )
         }
 
-        facts.addresses?.let { appendLine("Kind of address: $it") }
+        facts.addresses?.let { appendLine("Addresses: $it") }
 
         facts.comparison?.let { appendLine("Speed test: $it") }
 
@@ -322,14 +418,16 @@ class FluxSpeedLog(private val capacity: Int = 360) {
         appendLine()
         appendLine(
             "time s | MB/s | target/active | network | retries | " +
-                "write % | flush ms | heat | slept s"
+                "write % | flush ms | heat | slept s | " +
+                "MB for each address | 2nd network MB/s | silent"
         )
 
         for (line in all) {
             appendLine(
                 String.format(
                     Locale.US,
-                    "%d | %.1f | %d/%d | %s | %d | %d | %d | %d | %d",
+                    "%d | %.1f | %d/%d | %s | %d | %d | %d | %d | %d" +
+                        " | %s | %.1f | %d",
                     line.untilMs / 1000L,
                     line.bytesPerSecond / 1e6,
                     line.target,
@@ -341,12 +439,66 @@ class FluxSpeedLog(private val capacity: Int = 360) {
                         ).coerceAtLeast(1L),
                     line.flushMs,
                     line.heat,
-                    line.sleptMs / 1000L
+                    line.sleptMs / 1000L,
+                    line.addresses.entries.sortedBy { it.key }
+                        .joinToString(" ") {
+                            "${it.key}${it.value / 1_000_000L}"
+                        }.ifEmpty { "-" },
+                    line.secondBytes / 1e3 /
+                        line.durationMs.coerceAtLeast(1L),
+                    line.silent
                 )
             )
+        }
+
+        val happened = synchronized(this@FluxSpeedLog) { events.toList() }
+
+        if (happened.isNotEmpty()) {
+
+            appendLine()
+            appendLine("time s | event")
+
+            for ((at, what) in happened) {
+                appendLine(
+                    String.format(Locale.US, "%.1f | %s", at / 1000.0, what)
+                )
+            }
         }
     }.trimEnd()
 
     private fun speed(bytesPerSecond: Double): String =
         String.format(Locale.US, "%.1f MB/s", bytesPerSecond / 1e6)
+
+    /**
+     * The logs of the last downloads, so that several apps can be
+     * compared before anything is copied.
+     */
+    class Store(private val directory: java.io.File) {
+
+        private fun files() = directory.listFiles { file ->
+            file.name.endsWith(".log")
+        }.orEmpty().sortedByDescending { it.name }
+
+        @Synchronized
+        fun add(text: String, nowMs: Long = System.currentTimeMillis()) {
+
+            directory.mkdirs()
+
+            java.io.File(directory, "%015d.log".format(Locale.US, nowMs))
+                .writeText(text.take(MOST_CHARACTERS))
+
+            files().drop(KEPT).forEach { it.delete() }
+        }
+
+        /** Newest first. */
+        @Synchronized
+        fun all(): List<String> = files().take(KEPT)
+            .mapNotNull { runCatching { it.readText() }.getOrNull() }
+    }
+
+    private companion object {
+        const val MOST_EVENTS = 200
+        const val MOST_CHARACTERS = 60_000
+        const val KEPT = 5
+    }
 }

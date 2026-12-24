@@ -1618,7 +1618,8 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
             speed.text = rate(current)
 
             average.text =
-                "Average since start: " + rate(avg)
+                "Average while downloading: " +
+                    rate(runner.averageWhileDownloading() ?: avg)
             peak.text =
                 "Peak: " + rate(peakSpeed)
 

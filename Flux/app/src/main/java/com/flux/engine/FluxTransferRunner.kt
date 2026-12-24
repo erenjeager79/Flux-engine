@@ -53,6 +53,15 @@ class FluxTransferRunner private constructor(
 
         // Mobile connections beside those over Wi-Fi.
         private const val SECOND_CONNECTIONS = 4
+
+        // For smaller files several addresses are not worth the time.
+        private const val SPREAD_FROM = 256L * 1024 * 1024
+
+        // Only a number that ran this long is remembered.
+        private const val SURE_SECONDS = 10.0
+
+        /** The same as in build.gradle. A test compares them. */
+        const val VERSION = "0.9.1"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -122,6 +131,7 @@ class FluxTransferRunner private constructor(
         val network: String,
         val stats: FluxTransportStats,
         val addresses: FluxAddressChoice,
+        val path: FluxNetworkPath,
         var destination: Uri?
     ) {
         val started = SystemClock.elapsedRealtime()
@@ -148,11 +158,23 @@ class FluxTransferRunner private constructor(
 
         val log = FluxSpeedLog()
 
-        // The network that Android described last, and its kind.
+        // Which network does what. Used while holding its own lock.
+        val plan = FluxNetworkPlan<android.net.Network>()
+        var helper: android.net.Network? = null
+
+        // The network of the normal connections, and its kind.
         var connection: android.net.Network? = null
         var kind: List<Boolean>? = null
         var validated = false
         var offline = false
+
+        // It continued over another network.
+        @Volatile
+        var moved = false
+
+        fun event(what: String) = log.event(
+            SystemClock.elapsedRealtime() - started, what
+        )
 
         // Mobile data beside Wi-Fi, if the user allows it.
         @Volatile
@@ -231,7 +253,7 @@ class FluxTransferRunner private constructor(
         }
     }
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(false)
@@ -369,37 +391,122 @@ class FluxTransferRunner private constructor(
         if (!wanted) {
             job.second?.stop()
             job.second = null
+            synchronized(job.plan) { job.plan.allow(false) }
+
+            if (job.ended) {
+                job.task.useSecondNetwork(null)
+            } else {
+                applyPlan(job)
+            }
             return
         }
+
+        synchronized(job.plan) { job.plan.allow(true) }
 
         val request = FluxSecondNetwork(app) { network ->
 
             journal("SECOND_NETWORK", "usable=${network != null}")
 
-            job.task.useSecondNetwork(network?.let { over(it, job) })
+            val any = synchronized(job.plan) {
+                job.plan.mobileChanged(network)
+                job.plan.any
+            }
+
+            applyPlan(job)
+
+            // It can be the only one that is left.
+            if (any) job.task.holdForNetwork(false)
         }
 
         job.second = request
 
-        if (!request.start()) journal("SECOND_NETWORK_REFUSED")
+        if (!request.start()) {
+            journal("SECOND_NETWORK_REFUSED")
+            job.event("Android does not allow a second network")
+        }
+    }
+
+    /**
+     * Lets the connections follow [FluxNetworkPlan]. Returns true if the
+     * normal connections have moved to another network.
+     */
+    private fun applyPlan(job: Job): Boolean = synchronized(job.plan) {
+
+        val plan = job.plan
+        val main = plan.main
+
+        job.path.network = plan.bound
+
+        val moved = main != null && job.connection != null &&
+            job.connection != main
+
+        if (moved) moveTo(job, kindOf(job, main))
+
+        if (main != null) job.connection = main
+
+        val helper = plan.second
+
+        if (helper != job.helper) {
+
+            job.helper = helper
+
+            job.event(
+                if (helper == null) {
+                    "the second network ended"
+                } else {
+                    "${kindOf(job, helper)} helps as second network"
+                }
+            )
+
+            job.task.useSecondNetwork(helper?.let { over(it, job) })
+        }
+
+        moved
+    }
+
+    private fun kindOf(job: Job, network: android.net.Network?): String =
+        when {
+            job.plan.bound == null && network == job.plan.main ->
+                learning.network()
+            job.plan.isMobile(network) -> "mobile"
+            else -> learning.network().takeIf { it != "mobile" } ?: "wifi"
+        }
+
+    private fun moveTo(job: Job, kind: String) {
+
+        journal("NETWORK_CHANGED", "to=$kind")
+        job.event("continues over $kind")
+
+        job.moved = true
+        job.addresses.networkChanged()
+        job.task.networkChanged(
+            learning.startAfterChange(job.url.host, kind)
+        )
     }
 
     /** A client that only uses [network]. */
     private fun over(
         network: android.net.Network,
         job: Job
-    ): OkHttpClient = (
-        if (job.decision.transport == 1) h1Client else client
-        ).newBuilder()
-        .socketFactory(network.socketFactory)
-        .dns(object : okhttp3.Dns {
-            override fun lookup(hostname: String) =
-                network.getAllByName(hostname).toList()
-        })
-        .connectionPool(
-            ConnectionPool(SECOND_CONNECTIONS, 1, TimeUnit.MINUTES)
+    ): OkHttpClient {
+
+        val path = FluxNetworkPath().also { it.network = network }
+
+        // Its first connection finds out whether IPv4 or IPv6 works.
+        val addresses = FluxAddressChoice(
+            job.url.host, job.url.port, path, spread = { false }
         )
-        .build()
+
+        return (if (job.decision.transport == 1) h1Client else client)
+            .newBuilder()
+            .socketFactory(path)
+            .dns(addresses)
+            .addNetworkInterceptor(addresses)
+            .connectionPool(
+                ConnectionPool(SECOND_CONNECTIONS, 1, TimeUnit.MINUTES)
+            )
+            .build()
+    }
 
     /** Starts or continues [order]. Returns a reason if it cannot. */
     fun start(order: FluxOrder): String? {
@@ -431,19 +538,27 @@ class FluxTransferRunner private constructor(
 
         val base = if (decision.transport == 1) h1Client else client
 
+        lateinit var current: Job
+
+        val path = FluxNetworkPath(base.dns, base.socketFactory)
+
         val addresses = FluxAddressChoice(
             url.host,
             url.port,
-            base.dns,
-            learning.fasterAddress(url.host, network)
+            path,
+            learning.fasterAddress(url.host, network),
+            spread = { current.task.total >= SPREAD_FROM }
         )
 
-        lateinit var current: Job
+        stats.onUnreachable = { name, address ->
+            addresses.routes.failed(name, address)
+        }
 
         val task = controller.start(
             FluxTaskConfig(
                 client = base.newBuilder()
                     .eventListener(stats)
+                    .socketFactory(path)
                     .dns(addresses)
                     .addNetworkInterceptor(addresses)
                     .build(),
@@ -460,6 +575,7 @@ class FluxTransferRunner private constructor(
                 adjustableFrom = ADJUSTABLE,
                 severalWithoutTag = learning.trusts(url.host),
                 secondConnections = SECOND_CONNECTIONS,
+                routes = addresses.routes,
                 recovery = object : FluxRecovery {
 
                     override val relinked = order.relinked
@@ -494,9 +610,24 @@ class FluxTransferRunner private constructor(
             network,
             stats,
             addresses,
+            path,
             partials.entry(order.url)
                 ?.place?.destination?.let { Uri.parse(it) }
         )
+
+        val started = current
+
+        task.onEvent = { started.event(it) }
+        addresses.routes.onChange = { started.event(it) }
+
+        // Not on the engine's timer, because connections are closed.
+        task.onSecondFaster = {
+            CoroutineScope(Dispatchers.IO).launch {
+                if (synchronized(started.plan) { started.plan.swap() }) {
+                    applyPlan(started)
+                }
+            }
+        }
 
         job = current
         lastOutcome = null
@@ -527,12 +658,14 @@ class FluxTransferRunner private constructor(
     }
 
     fun pause() {
+        job?.event("paused")
         controller.active?.pause()
         job?.let { runCatching { orders.save(it.order, false) } }
         onActivity?.invoke()
     }
 
     fun resume() {
+        job?.event("resumed")
         controller.active?.resume()
         job?.let { runCatching { orders.save(it.order, true) } }
         onActivity?.invoke()
@@ -622,7 +755,8 @@ class FluxTransferRunner private constructor(
         current.task.holdForNetwork(
             !FluxNetworkMonitor.snapshotOf(
                 app.getSystemService(ConnectivityManager::class.java)
-            ).available
+            ).available &&
+                synchronized(current.plan) { !current.plan.any }
         )
     }
 
@@ -633,16 +767,36 @@ class FluxTransferRunner private constructor(
         network: android.net.Network?
     ) {
 
-        val available = snapshot.available
+        val capabilities = network?.let {
+            app.getSystemService(ConnectivityManager::class.java)
+                ?.getNetworkCapabilities(it)
+        }
 
-        if (!available) job.task.holdForNetwork(true)
+        val isVpn = capabilities?.hasTransport(
+            android.net.NetworkCapabilities.TRANSPORT_VPN
+        ) == true
+
+        val any = synchronized(job.plan) {
+            job.plan.defaultChanged(
+                network, !snapshot.cellularTransport, isVpn
+            )
+            job.plan.any
+        }
+
+        // A second network that still works is enough.
+        val available = snapshot.available || any && network == null
+
+        if (!available) {
+            if (!job.offline) job.event("no network")
+            job.task.holdForNetwork(true)
+        }
 
         val returned = network != null &&
             (job.offline || job.connection != network)
 
-        job.offline = network == null
+        job.offline = !available
 
-        job.second?.defaultChanged(network)
+        val moved = applyPlan(job)
 
         if (network != null) {
 
@@ -652,18 +806,11 @@ class FluxTransferRunner private constructor(
 
             // A VPN stays the same network when the one below changes.
             if (
-                job.connection != null &&
-                (
-                    job.connection != network ||
-                        job.kind != kind && job.kind?.contains(true) == true
-                    )
-            ) {
-                journal("NETWORK_CHANGED", "wifi=${kind[0]}")
-                job.addresses.networkChanged()
-                job.task.networkChanged()
-            }
+                !moved && job.connection == network &&
+                job.kind != null && job.kind != kind &&
+                job.kind?.contains(true) == true
+            ) moveTo(job, learning.network())
 
-            job.connection = network
             job.kind = kind
         }
 
@@ -691,7 +838,11 @@ class FluxTransferRunner private constructor(
                 task.downloaded.get(),
                 task.workerLimit,
                 task.activeWorkers.get(),
-                learning.network(),
+                synchronized(job.plan) {
+                    kindOf(job, job.plan.main) + (
+                        job.helper?.let { "+${kindOf(job, it)}" } ?: ""
+                        )
+                },
                 task.retries.get(),
                 task.writeNanos.get() / 1_000_000L,
                 task.flushMillis,
@@ -704,7 +855,10 @@ class FluxTransferRunner private constructor(
                 task.isPaused() || task.isHeld(),
                 // The second clock stands still while the phone sleeps.
                 SystemClock.elapsedRealtime() -
-                    SystemClock.uptimeMillis()
+                    SystemClock.uptimeMillis(),
+                job.addresses.routes.bytes(),
+                task.secondBytes,
+                task.silentConnections
             )
         )
     }
@@ -723,17 +877,39 @@ class FluxTransferRunner private constructor(
             task.choice,
             task.secondBytes,
             task.secondProblem,
-            job.addresses.report()
+            job.addresses.report(),
+            "Flux $VERSION, Android ${android.os.Build.VERSION.SDK_INT}, " +
+                "${job.network}, ${task.negotiatedProtocol}, " +
+                "server addresses ${job.stats.addresses()}, " +
+                "${task.total / 1_000_000L} MB",
+            task.rescues,
+            task.rescuesHelped
         )
     }
 
-    /** Speed log of the running or the last download, for copying. */
-    fun speedLog(): String? = job
-        ?.let { runCatching { it.log.text(facts(it)) }.getOrNull() }
-        ?: lastLog
+    private val logs = FluxSpeedLog.Store(File(records, "speed-logs"))
 
-    @Volatile
-    private var lastLog: String? = null
+    /** Speed of the running download without pauses, or null. */
+    fun averageWhileDownloading(): Double? = job
+        ?.log?.averageWhileDownloading()?.takeIf { it > 0.0 }
+
+    /**
+     * Speed logs of the running and the last downloads, newest first,
+     * for copying. The files are small.
+     */
+    fun speedLog(): String? {
+
+        val running = job?.let {
+            runCatching { it.log.text(facts(it)) }.getOrNull()
+        }
+
+        val all = listOfNotNull(running) + logs.all()
+
+        return all.mapIndexed { index, text ->
+            "=== Download ${index + 1} of ${all.size}, newest first ===" +
+                "\n$text"
+        }.joinToString("\n\n").ifEmpty { null }
+    }
 
     fun journal(event: String, detail: String = "") {
         FluxLifecycleJournal.append(records, event, detail)
@@ -801,10 +977,11 @@ class FluxTransferRunner private constructor(
 
             recorder.shutdownNow()
             job.hash?.stop()
-            lastLog = runCatching {
+
+            runCatching {
                 record(job)
-                job.log.text(facts(job))
-            }.getOrNull()
+                logs.add(job.log.text(facts(job)))
+            }
 
             job.channel?.let { runCatching { it.close() } }
 
@@ -1238,13 +1415,18 @@ class FluxTransferRunner private constructor(
         }
 
         // Interruptions do not matter here: only periods with data are
-        // measured, and a change of the network starts them again.
-        if (job.order.workers == 0 && !task.changedByHand) {
+        // measured. But a weak signal says nothing about the server.
+        if (
+            job.order.workers == 0 && !task.changedByHand &&
+            !job.moved && task.rescues == 0
+        ) {
             runCatching {
                 FluxBestStart.of(
-                    task.measured,
+                    task.measured.filter { it.seconds >= SURE_SECONDS },
                     task.workerLimit.takeIf { task.refusals > 0 }
-                )?.let {
+                )?.takeIf { start ->
+                    job.log.isSteady(start) || task.refusals > 0
+                }?.let {
                     learning.rememberStart(
                         job.url.host, job.network, it
                     )
@@ -1257,7 +1439,8 @@ class FluxTransferRunner private constructor(
         // user changed the number.
         if (
             task.resumedBytes == 0L && !task.interrupted &&
-            !task.changedByHand && task.secondBytes == 0L
+            !task.changedByHand && task.secondBytes == 0L &&
+            task.rescues == 0
         ) {
             runCatching {
                 learning.record(
@@ -1344,7 +1527,7 @@ class FluxTransferRunner private constructor(
             (task.secondProblem?.let { " (ended: $it)" } ?: "") +
             "\nDirect saving: ${job.destination != null}" +
             "\nServer addresses: ${job.stats.addresses()}" +
-            (job.addresses.report()?.let { "\nKind of address: $it" }
+            (job.addresses.report()?.let { "\nAddresses: $it" }
                 ?: "") +
             "\nRequests: ${task.metrics.rangeRequests.get()}" +
             "\nRetries: ${task.retries.get()}" +
