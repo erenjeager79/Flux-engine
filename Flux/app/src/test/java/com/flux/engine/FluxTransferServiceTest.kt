@@ -186,6 +186,9 @@ class FluxTransferServiceTest {
         waitFor("lock") { awake() }
         waitFor("pause button") { "Pause" in actions() }
 
+        // Without any progress there would be nothing to keep.
+        waitFor("first progress") { runner.partials.entries().isNotEmpty() }
+
         runner.pause()
 
         waitFor("release during a pause") { !awake() }
