@@ -11,9 +11,14 @@ package com.flux.engine
  * - A step that does not help is checked against the speed before
  *   and after it, because the network may have changed meanwhile.
  * - Later, steps are tried again. An unnecessary trial is nearly free.
- * - Slower traffic or a broken connection is no reason to use fewer.
- *   A refusal is one: then the count that the server really serves
- *   becomes the limit, and higher counts are tried ever less often.
+ * - If the speed changes all the time, a gain must be larger than
+ *   these changes. Otherwise chance alone would lead to the maximum.
+ * - If more connections made it slower, half as many are tried, down
+ *   to one. On a weak mobile signal few connections can be fastest.
+ * - After a large drop it returns to the best count of the last
+ *   minute. A count that made things worse has to wait for minutes.
+ * - A refusal means that the count that the server really serves is
+ *   the limit, and higher counts are tried ever less often.
  * - On mobile data the speed changes all the time. So a count that has
  *   done well for long is not doubted at each change.
  *
@@ -64,7 +69,29 @@ class FluxWorkerSearch(
     // The count and speed before the running trial.
     private var before = 0
     private var baseline = 0.0
+    private var baselineDoubt = 0.0
     private var trialStarted = 0L
+
+    // The last step to more connections.
+    private var increasedAt = Long.MIN_VALUE
+    private var increasedFrom = 0
+
+    // The speed of the last minutes, to know what worked just now.
+    private class Period(
+        val until: Long,
+        val workers: Int,
+        val rate: Double,
+        val seconds: Double
+    )
+
+    private val recent = ArrayDeque<Period>()
+
+    // Counts that lost a comparison, until when they are not tried
+    // again, and how long that was.
+    private val waiting = HashMap<Int, LongArray>()
+
+    // More connections made it slower, so fewer may be faster.
+    private var fewerWanted = false
 
     // A step that was taken back, until the speed after it is known.
     private var rejected = 0
@@ -146,6 +173,10 @@ class FluxWorkerSearch(
         sum[0] += rate * seconds
         sum[1] += seconds
 
+        recent.addLast(Period(now, target, rate, seconds))
+
+        while (now - recent.first().until > RECENT) recent.removeFirst()
+
         when {
             chosen != null -> Unit
             before > 0 -> judge(now)
@@ -179,34 +210,49 @@ class FluxWorkerSearch(
     private fun judge(now: Long) {
 
         val measured = now - measuredSince
+        val steppedFrom = before
+        val more = target > steppedFrom
 
-        if (measured < MEASURE) return
+        // Clearly slower with fewer: no need to look any longer.
+        val hopeless = !more && rates.size >= 2 &&
+            rates.max() < baseline * (0.75 - baselineDoubt)
+
+        if (measured < MEASURE && !hopeless) return
 
         val rate = median(rates)
         val gain = rate / baseline - 1.0
 
-        val steppedFrom = before
-        val more = target > steppedFrom
+        // How much both speeds may differ by chance.
+        val doubt = kotlin.math.hypot(baselineDoubt, doubt(rates))
+
         val needed = when {
-            !more -> CLEARLY_BETTER
-            target > USUAL -> WORTHWHILE_ABOVE_USUAL
-            else -> WORTHWHILE
+            !more -> maxOf(CLEARLY_BETTER, doubt)
+            else -> worthwhile(target, doubt)
         }
         // Still speeding up, or too close to call: look longer.
         val rising = rates.last() > rates.first() * 1.1
-        val unclear =
-            kotlin.math.abs(gain - needed) < spread(rates) / 2.0
+        val unclear = kotlin.math.abs(gain - needed) <
+            maxOf(spread(rates) / 2.0, doubt.takeIf { it > STEADY } ?: 0.0)
 
-        if (measured < LONGEST_MEASURE && (rising || unclear)) return
+        if (
+            !hopeless && measured < LONGEST_MEASURE && (rising || unclear)
+        ) return
 
         before = 0
 
         if (gain >= needed) {
+
+            waiting.remove(target)
+
             if (more) {
                 keep(now)
             } else {
-                nextTrial = now + HARMFUL_PAUSE
+                // Perhaps even fewer are better.
+                block(steppedFrom, now, FIRST_WAIT)
+                fewerWanted = true
+                nextTrial = now + FIRST_WAIT
                 settledRate = rate
+                tryHalf(now)
             }
             return
         }
@@ -219,21 +265,49 @@ class FluxWorkerSearch(
             return
         }
 
+        block(target, now, if (gain < COLLAPSE) LONGEST_WAIT else 0L)
+
         rejected = target
         rejectedRate = rate
 
         // Otherwise the extra ones just finish their ranges.
         if (gain < HARMFUL && more) {
             harmful = target - steppedFrom
-            pause = maxOf(pause, HARMFUL_PAUSE)
+            // Not only by chance.
+            if (gain < -doubt || doubt <= STEADY) {
+                pause = maxOf(pause, HARMFUL_PAUSE)
+            }
+            fewerWanted = gain < HARMFUL - doubt || doubt > STEADY &&
+                average(target / 4) == 0.0
         }
 
         target = steppedFrom
         rollbacks++
-        failedSteps++
-        nextTrial = now + pause
+        if (more) failedSteps++ else fewerWanted = false
+        nextTrial = maxOf(now + pause, if (more) 0L else nextTrial)
         settle(now)
     }
+
+    /** The gain that [count] connections must bring. */
+    private fun worthwhile(count: Int, doubt: Double): Double =
+        maxOf(
+            if (count > USUAL) WORTHWHILE_ABOVE_USUAL else WORTHWHILE,
+            minOf(WORTHWHILE + (doubt - STEADY) * CERTAINTY, MOST_NEEDED)
+        )
+
+    /** [count] lost. Each time it waits longer for its next chance. */
+    private fun block(count: Int, now: Long, least: Long) {
+
+        val entry = waiting.getOrPut(count) { LongArray(2) }
+
+        entry[1] = (entry[1] * 2).coerceIn(
+            maxOf(FIRST_WAIT, least), LONGEST_WAIT
+        )
+        entry[0] = now + entry[1]
+    }
+
+    private fun waits(count: Int, now: Long): Boolean =
+        waiting[count].let { it != null && it[0] > now }
 
     private fun keep(now: Long) {
 
@@ -263,13 +337,18 @@ class FluxWorkerSearch(
 
             rejected = 0
 
+            val doubt = kotlin.math.hypot(baselineDoubt, doubt(rates))
+
+            val needed = worthwhile(higher, doubt)
+
             // It only looked useless because the network became
             // slower during the trial.
             if (
                 higher in target + 1..allowed(now) &&
-                rejectedRate / between - 1.0 >=
-                if (higher > USUAL) WORTHWHILE_ABOVE_USUAL else WORTHWHILE
+                rejectedRate / between - 1.0 >= needed
             ) {
+                waiting.remove(higher)
+                fewerWanted = false
                 rollbacks--
                 failedSteps = 0
                 pause = FIRST_PAUSE
@@ -292,6 +371,13 @@ class FluxWorkerSearch(
             )
         }
 
+        if (!worthTesting) {
+            fewerWanted = false
+        } else {
+            if (returnToBest(rate, now)) return
+            if (fewerWanted && tryHalf(now)) return
+        }
+
         // Another speed may need another number of connections.
         if (
             settledRate > 0.0 && rates.size >= SHIFT_WINDOWS &&
@@ -300,6 +386,12 @@ class FluxWorkerSearch(
                     rate < settledRate * 0.7
                 )
         ) {
+
+            // A faster network can carry counts that lost before.
+            if (rate > settledRate) {
+                waiting.keys.removeAll { it > target }
+            }
+
             settledRate = rate
             if (!proven(target) || rate > average(target) * 1.4) {
                 pause = FIRST_PAUSE
@@ -322,13 +414,13 @@ class FluxWorkerSearch(
     private fun tryFewer(rate: Double, now: Long) {
 
         // Averages, because the speed of this moment may be a dip.
-        val known = measured().filter { it.seconds >= 5.0 }
+        val known = measured()
 
         val current = known.firstOrNull { it.workers == target }
             ?: return
 
         val better = known
-            .filter { it.workers < target }
+            .filter { it.workers < target && !waits(it.workers, now) }
             .maxByOrNull { it.bytesPerSecond }
             ?.takeIf {
                 it.bytesPerSecond > maxOf(
@@ -339,12 +431,70 @@ class FluxWorkerSearch(
         nextCheck = now + checkPause
         checkPause = minOf(checkPause * 2, LONGEST_LIMIT_PAUSE * 2)
 
-        before = target
-        baseline = rate
-        trialStarted = now
-        harmful = target - better.workers
+        attempt(better.workers, now)
+    }
 
-        change(better.workers, now)
+    /** Uses [count] from now on, and judges it after a few seconds. */
+    private fun attempt(count: Int, now: Long) {
+
+        before = target
+        baseline = median(rates)
+        baselineDoubt = doubt(rates)
+        trialStarted = now
+        harmful = maxOf(target - count, 0)
+
+        if (count > target) {
+            increasedAt = now
+            increasedFrom = target
+        }
+
+        change(count, now)
+    }
+
+    /**
+     * After a drop: another count was much faster within the last
+     * minute. It is not certain that it still is, so it is a trial.
+     */
+    private fun returnToBest(rate: Double, now: Long): Boolean {
+
+        val best = recent
+            .filter { it.workers != target }
+            .groupBy { it.workers }
+            .filterKeys { it <= allowed(now) && !waits(it, now) }
+            .filterValues { list ->
+                list.sumOf { it.seconds } >= RECENT_SECONDS
+            }
+            .mapValues { (_, list) ->
+                list.sumOf { it.rate * it.seconds } /
+                    list.sumOf { it.seconds }
+            }
+            .maxByOrNull { it.value }
+            ?: return false
+
+        if (best.value < rate * MUCH_BETTER) return false
+
+        // This count was as fast itself, so it is not the reason.
+        if (
+            recent.filter { it.workers == target }
+                .windowed(3)
+                .any { list -> list.all { it.rate > best.value * 0.75 } }
+        ) return false
+
+        attempt(best.key, now)
+        return true
+    }
+
+    /** Tries half as many connections. */
+    private fun tryHalf(now: Long): Boolean {
+
+        fewerWanted = false
+
+        val half = target / 2
+
+        if (half < 1 || waits(half, now) || rates.size < 3) return false
+
+        attempt(half, now)
+        return true
     }
 
     /**
@@ -382,13 +532,18 @@ class FluxWorkerSearch(
             failedSteps % 2 == 1 -> target + (target + 1) / 2
 
             else -> target * 2
+        }.coerceAtMost(allowed)
+
+        val possible = if (!waits(next, now)) {
+            next
+        } else {
+            // In between, if that has not lost as well.
+            (target + (target + 1) / 2).takeIf {
+                it < next && !waits(it, now) && target >= 4
+            } ?: return
         }
 
-        before = target
-        baseline = median(rates)
-        trialStarted = now
-
-        change(minOf(next, allowed), now)
+        attempt(possible, now)
     }
 
     private fun change(count: Int, now: Long) {
@@ -473,11 +628,42 @@ class FluxWorkerSearch(
         return true
     }
 
+    /**
+     * The speed collapsed. If connections were added just before, they
+     * are taken back and not tried again for minutes. Returns how many
+     * connections have to end now.
+     */
+    fun collapsed(now: Long): Int {
+
+        val from = when {
+            before in 1 until target -> before
+            increasedAt != Long.MIN_VALUE &&
+                now - increasedAt < BLAMED -> increasedFrom
+            else -> 0
+        }
+
+        increasedAt = Long.MIN_VALUE
+
+        if (chosen != null || from !in 1 until target) return 0
+
+        val ended = target - from
+
+        block(target, now, LONGEST_WAIT)
+        before = 0
+        rejected = 0
+        target = from
+        rollbacks++
+        settle(now)
+
+        return ended
+    }
+
     /** A pause or outage says nothing about speed. */
     fun restart(now: Long) {
 
-        // A running trial cannot be judged any more. Its count
+        // A running trial cannot be judged any more. The higher count
         // stays, because more connections are rarely harmful.
+        if (before > target) target = before
         before = 0
         rejected = 0
         rates.clear()
@@ -485,9 +671,31 @@ class FluxWorkerSearch(
         nextTrial = minOf(nextTrial, now)
     }
 
-    /** Another network: nothing that was learned here applies. */
-    fun networkChanged(now: Long) {
+    /**
+     * After a pause. Very many connections that all start at once
+     * can disturb each other on a weak network.
+     */
+    fun resumed(now: Long) {
+
         restart(now)
+
+        if (chosen == null && target > USUAL) target = USUAL
+
+        // The connections are opened again.
+        settle(now)
+    }
+
+    /**
+     * Another network: nothing that was learned here applies. The
+     * search begins with [start] connections.
+     */
+    fun networkChanged(now: Long, start: Int = target) {
+        restart(now)
+        if (chosen == null) target = start.coerceIn(1, automatic)
+        settle(now)
+        recent.clear()
+        waiting.clear()
+        fewerWanted = false
         failedSteps = 0
         settledRate = 0.0
         pause = FIRST_PAUSE
@@ -524,8 +732,23 @@ class FluxWorkerSearch(
         private const val WORTHWHILE = 0.01
         private const val CLEARLY_BETTER = 0.03
 
+        // Above this a difference can be chance, see [doubt].
+        private const val STEADY = 0.12
+        private const val CERTAINTY = 3.0
+
+        // Twice as many connections cannot bring much more than that.
+        private const val MOST_NEEDED = 0.6
+
         private const val HARMFUL = -0.08
+        private const val COLLAPSE = -0.4
         private const val HARMFUL_PAUSE = 120L * SECOND
+
+        private const val BLAMED = 25L * SECOND
+        private const val RECENT = 75L * SECOND
+        private const val RECENT_SECONDS = 2.9
+        private const val MUCH_BETTER = 1.35
+        private const val FIRST_WAIT = 60L * SECOND
+        private const val LONGEST_WAIT = 240L * SECOND
 
         private const val PROVEN_SECONDS = 90.0
         private const val FIRST_PAUSE = 15L * SECOND
@@ -544,6 +767,25 @@ class FluxWorkerSearch(
             } else {
                 (sorted[middle - 1] + sorted[middle]) / 2.0
             }
+        }
+
+        /**
+         * How far the average of [values] can be off by chance,
+         * relative to it. Neighboring seconds are similar, so they
+         * say less than independent values would.
+         */
+        private fun doubt(values: Collection<Double>): Double {
+
+            if (values.size < 2) return 0.0
+
+            val mean = values.average()
+
+            if (mean <= 0.0) return 0.0
+
+            val variance = values.sumOf { (it - mean) * (it - mean) } /
+                (values.size - 1)
+
+            return kotlin.math.sqrt(variance / values.size) / mean * 1.3
         }
 
         /** Typical distance from the median, relative to it. */

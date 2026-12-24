@@ -321,8 +321,9 @@ class FluxLargeFileTest {
 
         // Doubling did not help: return to four, then try again, with
         // growing pauses in between. An unnecessary trial is almost
-        // free, so the pauses end at one minute.
-        val trials = mutableListOf<Long>()
+        // free. Every number has its own pause, so that 6 can be tried
+        // while 8 still waits.
+        val trials = mutableMapOf<Int, MutableList<Long>>()
 
         var previous = 8
 
@@ -334,17 +335,24 @@ class FluxLargeFileTest {
 
             assertTrue(target in 4..8)
 
-            if (target > previous) trials.add(f.clock.get())
+            if (target > previous) {
+                trials.getOrPut(target) { mutableListOf() }
+                    .add(f.clock.get())
+            }
 
             previous = target
         }
 
-        val pauses = trials
-            .zipWithNext { a, b -> (b - a) / SECOND }
+        for ((workers, times) in trials) {
 
-        assertTrue(pauses.toString(), pauses.first() < 40L)
-        assertTrue(pauses.toString(), pauses.last() >= 60L)
-        assertEquals(pauses.sorted(), pauses)
+            val pauses = times.zipWithNext { a, b -> (b - a) / SECOND }
+
+            assertTrue("$workers: $pauses", pauses.last() >= 60L)
+            assertTrue(
+                "$workers: $pauses",
+                pauses.zipWithNext().all { (a, b) -> b >= a - 10L }
+            )
+        }
     }
 
     @Test

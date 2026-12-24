@@ -289,4 +289,104 @@ class FluxWorkerSearchTest {
         search.run(60, ::perConnection)
         assertEquals(32, search.target)
     }
+
+    // ---- Fewer connections than at the start ----
+
+    @Test
+    fun oneConnectionIsFoundIfItIsFastest() {
+
+        val search = FluxWorkerSearch(4, 32)
+        val speeds = mapOf(1 to 25e6, 2 to 20e6, 3 to 14e6, 4 to 10e6)
+
+        search.run(120) { speeds[it] ?: (40e6 / it) }
+
+        assertEquals(1, search.target)
+    }
+
+    @Test
+    fun aShortGoodPeriodIsNotForgotten() {
+
+        // As on the phone: 8 was fast for a few seconds, then 16 made
+        // everything slow.
+        val search = FluxWorkerSearch(8, 32)
+        search.run(4) { 26e6 }
+        assertEquals(16, search.target)
+
+        search.run(15) { if (it > 8) 6e6 else 26e6 }
+        assertTrue("${search.target}", search.target <= 8)
+
+        // And 16 has to wait for minutes.
+        var again = 0
+        repeat(100) {
+            search.run(1) { if (it > 8) 6e6 else 26e6 }
+            if (search.target >= 16) again++
+        }
+        assertEquals(0, again)
+    }
+
+    @Test
+    fun noiseAloneDoesNotLeadToTheMaximum() {
+
+        // The number makes no difference at all.
+        val above = (1L..40L).count { seed ->
+
+            val random = java.util.Random(seed)
+            val search = FluxWorkerSearch(4, 32)
+
+            now = 0L
+            var highest = 0
+
+            repeat(120) {
+                search.run(1) {
+                    3e6 * Math.exp(0.4 * random.nextGaussian())
+                }
+                if (it > 60) highest = maxOf(highest, search.target)
+            }
+
+            highest > 16
+        }
+
+        assertTrue("$above of 40", above <= 14)
+    }
+
+    @Test
+    fun aCollapseTakesTheLastStepBack() {
+
+        val search = FluxWorkerSearch(8, 32)
+        search.run(4, ::perConnection)
+        assertEquals(16, search.target)
+
+        assertEquals(8, search.collapsed(now))
+        assertEquals(8, search.target)
+
+        // Without a step before it, the number is not the reason.
+        assertEquals(0, search.collapsed(now))
+    }
+
+    @Test
+    fun aPauseStartsWithAtMostSixteen() {
+
+        val search = FluxWorkerSearch(8, 32)
+        search.run(30, ::perConnection)
+        assertEquals(32, search.target)
+
+        search.resumed(now)
+        assertEquals(16, search.target)
+
+        search.run(20, ::perConnection)
+        assertEquals(32, search.target)
+    }
+
+    @Test
+    fun anotherNetworkStartsWithItsOwnNumber() {
+
+        val search = FluxWorkerSearch(8, 32)
+        search.run(30, ::perConnection)
+
+        search.networkChanged(now, 4)
+        assertEquals(4, search.target)
+
+        search.run(30, ::perConnection)
+        assertEquals(32, search.target)
+    }
 }
