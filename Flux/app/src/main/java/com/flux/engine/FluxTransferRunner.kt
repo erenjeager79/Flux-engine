@@ -225,8 +225,11 @@ class FluxTransferRunner private constructor(
 
             val now = SystemClock.elapsedRealtime() - started
 
-            if (step > 0L) steps.append(", $name +${now - step} ms")
-            else steps.append("$name $now ms")
+            if (steps.isEmpty()) {
+                steps.append("$name $now ms")
+            } else {
+                steps.append(", $name +${now - step} ms")
+            }
 
             step = now
         }

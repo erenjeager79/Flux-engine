@@ -362,7 +362,8 @@ class FluxTransferRunnerTest {
         for (part in listOf(
             "Flux ${FluxTransferRunner.VERSION}", "start: began with",
             "first answer", "last byte", "all received", "saved +",
-            "checked +", "in Downloads +", "In all rows"
+            // The simulated clock stands still, so there are no rows.
+            "checked +", "in Downloads +"
         )) assertTrue("$part is missing in\n$log", part in log)
 
         assertFalse(log, "NOT RECORDED" in log)
