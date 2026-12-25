@@ -25,10 +25,6 @@ data class FluxSignal(
     fun strength(): String =
         "$dbm dBm, $asu asu" + if (kind.isEmpty()) "" else " $kind"
 
-    fun quality(): String = listOfNotNull(
-        sinr?.let { "SINR $it" }, rsrq?.let { "RSRQ $it" }
-    ).joinToString(" ").ifEmpty { "-" }
-
     companion object {
 
         /** The values are not known, or not possible. */
@@ -66,11 +62,8 @@ data class FluxSignal(
                 )
             }
 
-        /**
-         * The signal of the SIM that is used for mobile data, or null.
-         * It is the last value that the phone has measured.
-         */
-        fun read(context: Context): FluxSignal? = runCatching {
+        /** The SIM that is used for mobile data. */
+        internal fun sim(): Int {
 
             var sim = SubscriptionManager.INVALID_SUBSCRIPTION_ID
 
@@ -83,13 +76,28 @@ data class FluxSignal(
                 sim = SubscriptionManager.getDefaultDataSubscriptionId()
             }
 
+            return sim
+        }
+
+        internal fun phone(context: Context, sim: Int): TelephonyManager {
+
             val phone = context.getSystemService(TelephonyManager::class.java)
 
-            val used = if (
-                sim == SubscriptionManager.INVALID_SUBSCRIPTION_ID
-            ) phone else phone.createForSubscriptionId(sim)
+            return if (sim == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
+                phone
+            } else {
+                phone.createForSubscriptionId(sim)
+            }
+        }
 
-            val cells = used.signalStrength?.cellSignalStrengths.orEmpty()
+        /**
+         * The signal of that SIM, or null. It is the last value that
+         * the phone has measured.
+         */
+        fun read(context: Context): FluxSignal? = runCatching {
+
+            val cells = phone(context, sim())
+                .signalStrength?.cellSignalStrengths.orEmpty()
 
             // With 5G beside LTE, the data mostly uses 5G.
             cells.filterIsInstance<CellSignalStrengthNr>()

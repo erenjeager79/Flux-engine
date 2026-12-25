@@ -350,6 +350,31 @@ class FluxTransferRunnerTest {
     }
 
     @Test
+    fun theSpeedLogOfADownloadHasAllSteps() {
+
+        capability(true)
+
+        assertNull(runner.start(FluxOrder(url)))
+        assertPublished(finish())
+
+        val log = runner.speedLog()!!
+
+        for (part in listOf(
+            "Flux ${FluxTransferRunner.VERSION}", "start: began with",
+            "first answer", "last byte", "all received", "saved +",
+            "checked +", "in Downloads +", "In all rows"
+        )) assertTrue("$part is missing in\n$log", part in log)
+
+        assertFalse(log, "NOT RECORDED" in log)
+        assertFalse(log, "files.test" in log || "https://" in log)
+        assertTrue("${log.length}", log.length < 5_100)
+
+        // Copying again still brings the newest log completely.
+        assertEquals(log, runner.speedLog())
+        assertEquals(log, runner.speedLog(everything = true))
+    }
+
+    @Test
     fun aDownloadIsPublishedThroughPrivateStorage() {
 
         capability(false)

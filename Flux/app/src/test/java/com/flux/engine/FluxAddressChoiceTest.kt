@@ -102,8 +102,9 @@ class FluxAddressChoiceTest {
 
         val choice = choice { _, _ -> true }
 
+        // IPv4 is not known to work here. Only one connection tries it.
         assertEquals(
-            listOf(six, six, four, six, six, four),
+            listOf(six, four, six, six, six, six),
             List(6) { firstOf(choice) }
         )
     }

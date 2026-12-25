@@ -269,17 +269,23 @@ class FluxNetworkMonitor(
 /**
  * Asks Android to keep mobile data on, also while Wi-Fi is used.
  * [onChange] gets the mobile network while it works, and otherwise null.
+ * [onProblem] gets the reason if it does not work, each one once.
  * Roaming is excluded, and Android must have confirmed the internet.
+ * Both are states that Android reports. Asking for them is forbidden:
+ * until 0.9.2 that made Android refuse every request.
  * [FluxNetworkPlan] decides what to do with it.
  *
  * Mobile data stays on until [stop].
  */
 class FluxSecondNetwork(
     context: Context,
+    private val onProblem: (String) -> Unit = {},
     private val onChange: (Network?) -> Unit
 ) {
     private val connectivity =
         context.getSystemService(ConnectivityManager::class.java)
+
+    private val told = HashSet<String>()
 
     private var mobile: Network? = null
     private var running = false
@@ -289,13 +295,19 @@ class FluxSecondNetwork(
         override fun onCapabilitiesChanged(
             network: Network,
             capabilities: NetworkCapabilities
-        ) = change(
-            network.takeIf {
-                capabilities.hasCapability(
-                    NetworkCapabilities.NET_CAPABILITY_VALIDATED
-                )
+        ) {
+            val problem = problem(capabilities::hasCapability)
+
+            when {
+                problem == null -> change(network)
+
+                // Another network that works stays in use.
+                mobile == null || mobile == network -> {
+                    change(null)
+                    tell(problem)
+                }
             }
-        )
+        }
 
         override fun onLost(network: Network) {
             if (mobile == network) change(null)
@@ -313,19 +325,17 @@ class FluxSecondNetwork(
                     .addTransportType(
                         NetworkCapabilities.TRANSPORT_CELLULAR
                     )
-                    .addCapability(
-                        NetworkCapabilities.NET_CAPABILITY_INTERNET
-                    )
-                    .addCapability(
-                        NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING
-                    )
+                    .also { request ->
+                        REQUESTED.forEach { request.addCapability(it) }
+                    }
                     .build(),
                 callback
             )
             true
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
             // Not permitted, or too many requests of this app.
             running = false
+            tell("Android refused: ${reason(e)}")
             false
         }
     }
@@ -348,6 +358,35 @@ class FluxSecondNetwork(
 
         mobile = network
         onChange(network)
+    }
+
+    private fun tell(problem: String) {
+        if (synchronized(told) { told.add(problem) }) onProblem(problem)
+    }
+
+    companion object {
+
+        /** What Android must provide. Only what an app may ask for. */
+        internal val REQUESTED = listOf(
+            NetworkCapabilities.NET_CAPABILITY_INTERNET
+        )
+
+        /** Why the network cannot be used now, or null if it can. */
+        internal fun problem(has: (Int) -> Boolean): String? = when {
+
+            !has(NetworkCapabilities.NET_CAPABILITY_NOT_ROAMING) ->
+                "mobile data is roaming"
+
+            !has(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ->
+                "Android has not confirmed the internet over mobile data"
+
+            else -> null
+        }
+
+        /** Android's own words. They name no address and no person. */
+        internal fun reason(e: RuntimeException): String =
+            "${e.javaClass.simpleName} ${e.message.orEmpty()}"
+                .replace(Regex("\\s+"), " ").trim().take(120)
     }
 }
 

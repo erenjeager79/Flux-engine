@@ -49,7 +49,11 @@ class FluxTransferRunner private constructor(
         private const val ADJUSTABLE = 256L * 1024 * 1024
         // An outage of one night must not end a large download.
         private const val PATIENCE_MS = 24L * 60 * 60 * 1000
-        private const val LOG_SECONDS = 5L
+        private const val LOG_SECONDS = 1L
+
+        // Asking Android for the signal and the heat costs more.
+        private const val SLOW_READINGS = 5
+        private const val KEEP_READINGS = 30
 
         // Android's clipboard takes less than 1 MB, and each character
         // needs two bytes. The oldest log is at the end.
@@ -65,7 +69,7 @@ class FluxTransferRunner private constructor(
         private const val SURE_SECONDS = 10.0
 
         /** The same as in build.gradle. A test compares them. */
-        const val VERSION = "0.9.2"
+        const val VERSION = "0.9.3"
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14; Mobile) " +
                 "AppleWebKit/537.36 (KHTML, like Gecko) " +
@@ -116,7 +120,10 @@ class FluxTransferRunner private constructor(
         val report: String,
         val sha256: String = "",
         val average: Double = 0.0,
-        val seconds: Double = 0.0
+        val seconds: Double = 0.0,
+        // At the end of the download. Never part of the file name.
+        val signal: FluxLink = FluxLink(),
+        val signalRange: String = ""
     ) {
         /** The next queued download may start. */
         val drains: Boolean
@@ -176,6 +183,57 @@ class FluxTransferRunner private constructor(
         @Volatile
         var moved = false
 
+        // Not the lock of the log: a change of the network writes an
+        // event while it holds the plan, and a reading needs the plan.
+        val recording = Any()
+
+        // Read by the recorder, which only asks Android sometimes.
+        var readings = 0
+        var mobile = false
+        var heat = 0
+        var otherBytes = 0L
+        var problems = 0
+        var problem: String? = null
+
+        @Volatile
+        var link = FluxLink()
+
+        // Weakest and strongest mobile signal, and each one's count.
+        val signals = java.util.TreeMap<Int, Int>()
+        val estimates = java.util.TreeSet<Int>()
+
+        fun signalRange(): String = synchronized(signals) {
+
+            if (signals.isEmpty()) return ""
+
+            var left = signals.values.sum() / 2
+            val middle = signals.entries.first { (_, count) ->
+                left -= count
+                left < 0
+            }.key
+
+            "Signal while downloading: ${signals.firstKey()} to " +
+                "${signals.lastKey()} dBm, middle $middle"
+        }
+
+        // Steps of the end, on the same clock as the log.
+        private val steps = StringBuilder()
+        private var step = 0L
+
+        @Synchronized
+        fun step(name: String) {
+
+            val now = SystemClock.elapsedRealtime() - started
+
+            if (step > 0L) steps.append(", $name +${now - step} ms")
+            else steps.append("$name $now ms")
+
+            step = now
+        }
+
+        @Synchronized
+        fun steps(): String = steps.toString()
+
         fun event(what: String) = log.event(
             SystemClock.elapsedRealtime() - started, what
         )
@@ -183,6 +241,15 @@ class FluxTransferRunner private constructor(
         // Mobile data beside Wi-Fi, if the user allows it.
         @Volatile
         var second: FluxSecondNetwork? = null
+
+        /** Why mobile data does not help although it is wanted. */
+        @Volatile
+        var noSecond: String? = null
+
+        fun secondRefused(why: String) {
+            noSecond = why
+            event("no second network: $why")
+        }
 
         // Attempts of a phone that was asleep.
         @Volatile
@@ -407,7 +474,11 @@ class FluxTransferRunner private constructor(
 
         synchronized(job.plan) { job.plan.allow(true) }
 
-        val request = FluxSecondNetwork(app) { network ->
+        val request = FluxSecondNetwork(
+            app, onProblem = { job.secondRefused(it) }
+        ) { network ->
+
+            if (network != null) job.noSecond = null
 
             journal("SECOND_NETWORK", "usable=${network != null}")
 
@@ -425,8 +496,7 @@ class FluxTransferRunner private constructor(
         job.second = request
 
         if (!request.start()) {
-            journal("SECOND_NETWORK_REFUSED")
-            job.event("Android does not allow a second network")
+            journal("SECOND_NETWORK_REFUSED", job.noSecond.orEmpty())
         }
     }
 
@@ -633,6 +703,9 @@ class FluxTransferRunner private constructor(
             }
         }
 
+        // Of a download during which Android ended the app.
+        runCatching { logs.recover() }
+
         job = current
         lastOutcome = null
 
@@ -748,7 +821,14 @@ class FluxTransferRunner private constructor(
 
         journal("WORKERS_CHOSEN", "count=$count")
 
-        return task.chooseWorkers(count)
+        return task.chooseWorkers(count).also { accepted ->
+            if (accepted) {
+                job?.event(
+                    "you chose " +
+                        if (count == 0) "Auto" else "$count connections"
+                )
+            }
+        }
     }
 
     /** When the running download started, on Android's clock. */
@@ -836,20 +916,52 @@ class FluxTransferRunner private constructor(
         if (available && (works || returned)) onActivity?.invoke()
     }
 
-    private fun record(job: Job) {
+    /** Signal of the running download for the screen, or empty. */
+    val link: FluxLink
+        get() = job?.link ?: FluxLink()
+
+    /** What mobile data does beside Wi-Fi, or null if nothing is known. */
+    fun secondState(): String? {
+
+        val current = job ?: return null
+
+        if (!mobileDataToo) return null
+
+        val used = current.task.secondBytes
+
+        val problem = current.task.secondProblem ?: current.noSecond
+
+        return when {
+            problem != null -> "Mobile data does not help: $problem"
+            used > 0L -> "Mobile data used: ${size(used)}"
+            else -> null
+        }
+    }
+
+    private fun record(job: Job) = synchronized(job.recording) {
 
         val task = job.task
 
-        val network = synchronized(job.plan) {
+        val (network, used) = synchronized(job.plan) {
             kindOf(job, job.plan.main) + (
                 job.helper?.let { "+${kindOf(job, it)}" } ?: ""
-                )
+                ) to listOfNotNull(job.connection, job.helper)
         }
+
+        val mobile = "mobile" in network
+
+        // Also at once when the network has changed.
+        if (
+            job.readings++ % SLOW_READINGS == 0 ||
+            mobile != job.mobile
+        ) readSlowly(job, used, mobile)
 
         job.log.add(
             FluxSpeedLog.Reading(
                 SystemClock.elapsedRealtime() - job.started,
-                task.downloaded.get(),
+                // Saved data of an earlier run is no speed.
+                (task.downloaded.get() - task.resumedBytes)
+                    .coerceAtLeast(0L),
                 task.workerLimit,
                 task.activeWorkers.get(),
                 network,
@@ -857,11 +969,7 @@ class FluxTransferRunner private constructor(
                 task.writeNanos.get() / 1_000_000L,
                 task.flushMillis,
                 android.os.Process.getElapsedCpuTime(),
-                runCatching {
-                    app.getSystemService(
-                        android.os.PowerManager::class.java
-                    ).currentThermalStatus
-                }.getOrDefault(0),
+                job.heat,
                 task.isPaused() || task.isHeld(),
                 // The second clock stands still while the phone sleeps.
                 SystemClock.elapsedRealtime() -
@@ -870,12 +978,62 @@ class FluxTransferRunner private constructor(
                 task.secondBytes,
                 task.silentConnections,
                 task.isPaused(),
-                if ("mobile" in network) FluxSignal.read(app) else null
+                job.link.signal,
+                task.metrics.payloadBytes.get(),
+                job.otherBytes,
+                job.stats.opened.count.get(),
+                job.stats.opened.millis,
+                job.stats.answers.count.get(),
+                job.stats.answers.millis,
+                job.link.wifi
             )
         )
+
+        if (job.readings % KEEP_READINGS == 0 && !job.ended) {
+            logs.keep(job.log.text(facts(job)))
+        }
+    }
+
+    private fun readSlowly(
+        job: Job,
+        used: List<android.net.Network>,
+        mobile: Boolean
+    ) {
+        val before = job.link.name
+        val now = FluxLink.read(app, used.ifEmpty { listOf(null) }, mobile)
+
+        job.link = now
+        job.mobile = mobile
+
+        synchronized(job.signals) {
+            now.signal?.let {
+                job.signals[it.dbm] = (job.signals[it.dbm] ?: 0) + 1
+            }
+            if (now.estimate > 0) job.estimates.add(now.estimate)
+        }
+
+        // The band and the kind of the network can explain a speed.
+        if (before.isNotEmpty() && now.name != before) {
+            job.event("network is now ${now.name.ifEmpty { "unknown" }}")
+        }
+
+        job.otherBytes = FluxLink.otherBytes()
+
+        job.heat = runCatching {
+            app.getSystemService(
+                android.os.PowerManager::class.java
+            ).currentThermalStatus
+        }.getOrDefault(0)
     }
 
     private fun facts(job: Job) = job.task.let { task ->
+
+        val metrics = task.metrics
+        val stats = job.stats
+
+        fun ms(name: String, value: Long): String? =
+            if (value < 0L) null else "$name $value ms"
+
         FluxSpeedLog.Facts(
             Runtime.getRuntime().availableProcessors(),
             task.measured,
@@ -888,15 +1046,60 @@ class FluxTransferRunner private constructor(
             job.wakes,
             task.choice,
             task.secondBytes,
-            task.secondProblem,
+            task.secondProblem ?: job.noSecond,
             job.addresses.report(),
             "Flux $VERSION, Android ${android.os.Build.VERSION.SDK_INT}, " +
-                "${job.network}, ${task.negotiatedProtocol}, " +
-                "server addresses ${job.stats.addresses()}, " +
-                "${task.total / 1_000_000L} MB",
+                "${android.os.Build.MODEL}, ${job.network}, " +
+                "${task.negotiatedProtocol}, " +
+                "${task.total / 1_000_000L} MB" +
+                if (task.resumedBytes > 0L) {
+                    " (${task.resumedBytes / 1_000_000L} MB were saved " +
+                        "before)"
+                } else {
+                    ""
+                },
             task.rescues,
             task.rescuesHelped,
-            job.addresses.routes.families()
+            job.addresses.routes.families(),
+            start = listOfNotNull(
+                "began with ${job.decision.workers} conn",
+                if (stats.lookups.count.get() > 0) {
+                    ms(
+                        "DNS",
+                        stats.lookups.millis / stats.lookups.count.get()
+                    )
+                } else {
+                    null
+                },
+                ms("first answer", stats.firstHeadersMs),
+                ms("file confirmed", metrics.probeCompleteMs()),
+                ms("first data", metrics.firstProductiveMs()),
+                ms("8 connections", metrics.eighthActiveMs())
+            ).joinToString(", "),
+            end = listOfNotNull(
+                ms("95%", metrics.ninetyFiveMs()),
+                ms("last byte", metrics.completeMs()),
+                job.steps().ifEmpty { null },
+                "${task.tailSplits.get()} splits",
+                "${task.rescuedEnds} slow ends asked again"
+            ).joinToString(", "),
+            connections = task.connectionBytes,
+            link = listOfNotNull(
+                job.link.name.ifEmpty { null },
+                synchronized(job.signals) {
+                    job.estimates.takeIf { it.isNotEmpty() }?.let {
+                        "Android's estimate ${it.first()} to " +
+                            "${it.last()} Mbit/s"
+                    }
+                }
+            ).joinToString("; ").ifEmpty { null },
+            totals = "server addresses ${stats.addresses()}, " +
+                "${metrics.stalls.get()} stalls, longest " +
+                "${metrics.longestStall.get()} ms, received " +
+                "${metrics.payloadBytes.get() / 1_000_000L} MB, thrown " +
+                "away ${metrics.discardedPayloadBytes.get() / 1_000_000L}" +
+                " MB, ${task.flushes} flushes",
+            problem = job.problem?.let { "${job.problems}x $it" }
         )
     }
 
@@ -908,19 +1111,26 @@ class FluxTransferRunner private constructor(
 
     /**
      * Speed logs of the running and the last downloads, newest first,
-     * for copying. The files are small.
+     * for copying. Logs that were copied before are one line, unless
+     * [everything] is wanted.
      */
-    fun speedLog(): String? {
+    fun speedLog(everything: Boolean = false): String? {
 
-        val running = job?.let {
-            runCatching { it.log.text(facts(it)) }.getOrNull()
+        val current = job
+
+        if (current == null) runCatching { logs.recover() }
+
+        val running = current?.let {
+            runCatching { it.log.text(facts(it)) }.getOrElse { e ->
+                "The log cannot be shown: ${e.javaClass.simpleName}"
+            }
         }
 
-        val all = listOfNotNull(running) + logs.all()
+        val all = listOfNotNull(running) +
+            if (everything) logs.all() else logs.fresh(running != null)
 
         return all.mapIndexed { index, text ->
-            "=== Download ${index + 1} of ${all.size}, newest first ===" +
-                "\n$text"
+            "=== ${index + 1} of ${all.size}, newest first ===\n$text"
         }.joinToString("\n\n").take(MOST_COPIED).ifEmpty { null }
     }
 
@@ -945,7 +1155,15 @@ class FluxTransferRunner private constructor(
             .newSingleThreadScheduledExecutor()
 
         recorder.scheduleWithFixedDelay(
-            { runCatching { record(job) } },
+            {
+                try {
+                    record(job)
+                } catch (e: Exception) {
+                    // Without this, a gap in the log has no reason.
+                    job.problems++
+                    job.problem = e.javaClass.simpleName
+                }
+            },
             0L, LOG_SECONDS, TimeUnit.SECONDS
         )
 
@@ -994,6 +1212,8 @@ class FluxTransferRunner private constructor(
             runCatching {
                 record(job)
                 logs.add(job.log.text(facts(job)))
+            }.onFailure {
+                journal("SPEED_LOG_FAILED", it.javaClass.simpleName)
             }
 
             job.channel?.let { runCatching { it.close() } }
@@ -1231,12 +1451,16 @@ class FluxTransferRunner private constructor(
 
         val transferred = SystemClock.elapsedRealtime()
 
+        job.step("all received")
+
         val channel = checkNotNull(job.channel)
 
         val early = job.hash?.stop()
         job.hash = null
         // A failed flush or close means the data may not be stored.
         channel.force(true)
+
+        job.step("saved")
 
         val length = channel.size()
 
@@ -1274,6 +1498,8 @@ class FluxTransferRunner private constructor(
                 }
             }
 
+            job.step("checked")
+
             val size = app.contentResolver
                 .openFileDescriptor(uri, "r")
                 ?.use { it.statSize }
@@ -1287,6 +1513,8 @@ class FluxTransferRunner private constructor(
             job.task.beginPublish()
 
             val name = makeVisible(uri, job.named)
+
+            job.step("in Downloads")
 
             return published(job, result, integrity, name, transferred)
 
@@ -1515,7 +1743,9 @@ class FluxTransferRunner private constructor(
                 "\nChecking and saving: ${now - transferred} ms",
             sha256 = integrity.sha256,
             average = average(now),
-            seconds = (now - job.started) / 1000.0
+            seconds = (now - job.started) / 1000.0,
+            signal = job.link,
+            signalRange = job.signalRange()
         )
     }
 

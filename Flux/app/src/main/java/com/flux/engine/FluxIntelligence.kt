@@ -190,6 +190,11 @@ class FluxMetrics(
         eighthActive.compareAndSet(-1, elapsed())
     }
 
+    private val complete = AtomicLong(-1)
+
+    /** When the last byte was stored, or -1. */
+    fun completeMs(): Long = complete.get()
+
     fun halfMs(): Long = half.get()
 
     fun eightyFiveMs(): Long = eightyFive.get()
@@ -241,6 +246,8 @@ class FluxMetrics(
         if (fraction >= 0.95) {
             ninetyFive.compareAndSet(-1, now)
         }
+
+        if (done >= total) complete.compareAndSet(-1, now)
     }
 
     /**
@@ -250,6 +257,7 @@ class FluxMetrics(
      * attempt's measurements; later progress re-records them.
      */
     fun discardMilestones() {
+        complete.set(-1)
         half.set(-1)
         eightyFive.set(-1)
         ninetyFive.set(-1)

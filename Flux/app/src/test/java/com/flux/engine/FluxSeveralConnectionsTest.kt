@@ -402,4 +402,47 @@ class FluxSeveralConnectionsTest {
             }
         )
     }
+
+    /**
+     * The first request only confirms the file. Over a slow connection
+     * the others must not wait until 256 KB have arrived.
+     */
+    @Test
+    fun allConnectionsStartAfterAShortFirstRequest() {
+
+        serve()
+        run(engine())
+        assertComplete()
+
+        assertEquals("bytes=0-8191", requests[0].getHeader("Range"))
+        assertTrue(
+            "${requests.map { it.getHeader("Range") }}",
+            requests.drop(1).any { start(it) <= 8_192L }
+        )
+    }
+
+    /** Stopped at once: the saved start is shorter than usual. */
+    @Test
+    fun aVeryShortStartIsComparedAndContinued() {
+
+        serve()
+
+        val saved = 40_000L
+
+        store.dataFile(key).writeBytes(
+            ByteArray(saved.toInt()) { byte(it.toLong(), 0) }
+        )
+        store.save(
+            key,
+            FluxSnapshot(size, "weak -\t-", listOf(Segment(saved, size)))
+        )
+
+        run(engine())
+        assertComplete()
+
+        // Never over the network again.
+        assertTrue(
+            requests.drop(1).none { start(it) in 8_192L until saved - 16_384L }
+        )
+    }
 }

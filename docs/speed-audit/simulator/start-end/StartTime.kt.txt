@@ -1,0 +1,23 @@
+package com.flux.engine
+import okhttp3.*
+import okhttp3.mockwebserver.*
+import okio.Buffer
+import java.io.RandomAccessFile
+import java.util.concurrent.*
+class StartTimeTest {
+    fun one(kbPerSec: Int, latency: Long): List<Double> {
+        val size = 40L * 1024 * 1024; val block = Buffer().write(ByteArray(size.toInt()))
+        val server = MockWebServer(); server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() { override fun dispatch(q: RecordedRequest): MockResponse {
+            val r = q.getHeader("Range")!!.substringAfter('=').split('-'); val a = r[0].toLong(); val b = r[1].toLong()
+            return MockResponse().setResponseCode(206).setHeader("ETag", "\"v\"").setHeader("Content-Range", "bytes $a-$b/$size").setBody(Buffer().also { block.copyTo(it, a, b - a + 1) })
+                .setHeadersDelay(latency, TimeUnit.MILLISECONDS).throttleBody(kbPerSec * 1024L / 10, 100, TimeUnit.MILLISECONDS) } }
+        server.start(); val dir = java.nio.file.Files.createTempDirectory("st").toFile(); val store = FluxPartialStore(dir); val key = "https://e.com/f"
+        val rec = object : FluxRecovery { override fun load() = store.load(key); override fun reopen(response: Response, size: Long) = RandomAccessFile(store.dataFile(key), "rw").channel
+            override fun save(snapshot: FluxSnapshot) = store.save(key, snapshot); override fun clear() = store.forget(key) }
+        val e = FluxEngine(OkHttpClient(), 8, recovery = rec); val t0 = System.nanoTime(); val marks = ArrayList<Double>(); 
+        val th = Thread { runCatching { e.download(Request.Builder().url(server.url("/f")).build(), 0) { _, _ -> RandomAccessFile(store.dataFile(key).also { it.parentFile.mkdirs() }, "rw").channel } }.onFailure { if (!e.isCancelled()) println(it) } }; th.start()
+        for (goal in listOf(1L, 4L, 12L)) { while (e.downloaded.get() < goal shl 20 && th.isAlive) Thread.sleep(5); marks.add((System.nanoTime() - t0) / 1e9) }
+        e.cancel(); th.join(3000); runCatching { server.shutdown() }; dir.deleteRecursively(); return marks }
+    @org.junit.Test fun times() { for ((k, l) in listOf(60 to 300L, 150 to 300L, 600 to 150L, 5000 to 60L)) { val x = (1..3).map { one(k, l) }
+        println("%5d KB/s each connection, %3d ms: 1 MiB after %.2f s, 4 MiB %.2f, 12 MiB %.2f".format(k, l, x.map { it[0] }.average(), x.map { it[1] }.average(), x.map { it[2] }.average())) } }
+}

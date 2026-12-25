@@ -876,6 +876,55 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
+    /**
+     * [text], then the signal in colour, and [below] in its own line.
+     * The colours help the eye and promise no speed.
+     */
+    private fun withSignal(
+        text: String,
+        link: FluxLink,
+        below: String?
+    ): CharSequence = android.text.SpannableStringBuilder().apply {
+
+        // The place of a file can have a second line of its own.
+        val first = text.substringBefore('\n')
+
+        append(first)
+
+        val strength = link.strength()
+
+        if (strength.isNotEmpty()) {
+
+            append("  •  ")
+
+            val from = length
+
+            // A line may end before the signal, but not inside of it.
+            append(strength.replace(' ', '\u00A0'))
+
+            val dbm = link.signal?.dbm ?: link.wifi ?: 0
+
+            setSpan(
+                android.text.style.ForegroundColorSpan(
+                    Color.parseColor(
+                        when {
+                            dbm >= -90 -> "#4ADE80"
+                            dbm >= -105 -> "#FACC15"
+                            else -> "#F87171"
+                        }
+                    )
+                ),
+                from,
+                length,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+
+        append(text.substring(first.length))
+
+        if (!below.isNullOrEmpty()) append("\n").append(below)
+    }
+
     private fun mb(value: Double): String =
         String.format(
             Locale.US,
@@ -1314,12 +1363,9 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
                 }
         }
 
-        button(
-            "Copy speed log",
-            "#24395B"
-        ).setOnClickListener {
+        fun copySpeedLog(everything: Boolean) {
 
-            val log = runner.speedLog()
+            val log = runner.speedLog(everything)
 
             if (log != null) {
 
@@ -1339,13 +1385,28 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
 
             Toast.makeText(
                 this,
-                if (log != null) {
-                    "Speed log copied"
+                if (log != null && everything) {
+                    "All speed logs copied"
+                } else if (log != null) {
+                    "New speed logs copied. Hold the button for all."
                 } else {
                     "No speed log yet. Start a download first."
                 },
                 Toast.LENGTH_SHORT
             ).show()
+        }
+
+        button(
+            "Copy speed log",
+            "#24395B"
+        ).apply {
+
+            setOnClickListener { copySpeedLog(false) }
+
+            setOnLongClickListener {
+                copySpeedLog(true)
+                true
+            }
         }
 
         // P16 hosting step: open the Compose downloads
@@ -1699,19 +1760,24 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
                     "--"
                 }
 
-                details.text =
+                details.text = withSignal(
                     mb(done.toDouble()) +
-                    " / " +
-                    mb(total.toDouble()) +
-                    " | " +
-                    (ratio * 100).toInt() +
-                    "% | " + eta
+                        " / " +
+                        mb(total.toDouble()) +
+                        " | " +
+                        (ratio * 100).toInt() +
+                        "% | " + eta,
+                    runner.link,
+                    runner.secondState()
+                )
 
             } else {
 
                 bar.isIndeterminate = true
 
-                details.text = mb(done.toDouble())
+                details.text = withSignal(
+                    mb(done.toDouble()), runner.link, runner.secondState()
+                )
             }
 
             previousBytes = done
@@ -1917,7 +1983,13 @@ class MainActivity : Activity(), FluxTransferRunner.Screen {
         offerResumeIfAvailable()
 
         status.text = outcome.message
-        details.text = outcome.details
+        details.text = if (outcome.published) {
+            withSignal(
+                outcome.details, outcome.signal, outcome.signalRange
+            )
+        } else {
+            outcome.details
+        }
 
         diagnostics.text = outcome.report
 

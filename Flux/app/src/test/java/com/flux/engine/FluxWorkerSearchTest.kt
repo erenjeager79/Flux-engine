@@ -437,4 +437,46 @@ class FluxWorkerSearchTest {
         search.run(75) { minOf(it * 25e6, 66e6) }
         assertTrue("${search.target}", search.target >= 2)
     }
+
+    /**
+     * On a weak mobile line the speed jumps by itself. Each needless
+     * change closes connections or opens slow new ones.
+     */
+    @Test
+    fun aJumpingWeakLineCausesFewChanges() {
+
+        var changes = 0
+        var received = 0.0
+
+        for (seed in 1L..40L) {
+
+            now = 0L
+
+            val random = java.util.Random(seed)
+            val search = FluxWorkerSearch(4, 32)
+            var level = 0.0
+            var before = search.target
+
+            repeat(420) {
+
+                level += -level / 6.0 + 0.45 * random.nextGaussian()
+
+                search.run(1) { count ->
+                    // More than 8 connections bring nothing here.
+                    minOf(count / 8.0, 1.0) * 5e6 * Math.exp(level * 0.8)
+                }
+
+                received += minOf(search.target / 8.0, 1.0)
+                if (search.target != before) changes++
+                before = search.target
+            }
+        }
+
+        val each = changes / 40.0 / 7.0
+        val used = received / 40.0 / 420.0
+
+        // 4.6 until version 0.9.2, and as many connections in use.
+        assertTrue("$each", each < 4.3)
+        assertTrue("$used", used > 0.9)
+    }
 }

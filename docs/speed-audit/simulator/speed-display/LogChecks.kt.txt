@@ -1,0 +1,23 @@
+package com.flux.engine
+object FluxWorkerSearch { data class Measured(val workers: Int, val bytesPerSecond: Double, val seconds: Double) }
+data class FluxSignal(val dbm: Int, val asu: Int) { fun strength() = "$dbm dBm, $asu asu"; fun quality() = "SINR 12 RSRQ -11" }
+fun r(ms: Long, b: Long, t: Int = 16, n: String = "mobile", ad: Map<Char, Long> = emptyMap()) =
+    FluxSpeedLog.Reading(ms, b, t, t, n, 0, 0, 0, 0, 0, false, addresses = ad, signal = FluxSignal(-85, 55))
+val f = FluxSpeedLog.Facts(8, emptyList(), 0, 16, 16, null)
+fun main() {
+    // 1: continued at 3000 MB, then a constant 40 MB/s
+    val l = FluxSpeedLog(startedAt = 1L); l.add(r(0, 0)); for (i in 1..12) l.add(r(i * 5000L, 3_000_000_000L + i * 200_000_000L))
+    println("RESUMED real 40.0: average %.1f".format(l.averageWhileDownloading() / 1e6)); println(l.text(f).lines().takeLast(12).take(2).joinToString("\n"))
+    // 2: reading while completely stopped for one row, not "waiting"
+    val m = FluxSpeedLog(); var b = 0L; m.add(r(0, 0)); for (i in 1..10) { if (i % 2 == 0) b += 200_000_000L; m.add(r(i * 5000L, b)) }
+    println("EVERY SECOND ROW EMPTY real 20.0: average %.1f".format(m.averageWhileDownloading() / 1e6))
+    // 3: end: 5368 MB until 122 s, finishing until 129.7 s
+    val q = FluxSpeedLog(); q.add(r(0, 0)); for (i in 1..24) q.add(r(i * 5000L, i * 220_000_000L)); q.add(r(125000, 5367730000L)); q.add(r(129700, 5367730000L))
+    println("END real during 122.0 s: %.2f, shown %.2f, whole %.2f".format(5367.73/122, q.averageWhileDownloading()/1e6, 5367.73/129.7))
+    // 4: size of a full log
+    val z = FluxSpeedLog(startedAt = 1L); val ad = { i: Int -> ('A'..'D').associateWith { i * 55_000_000L } }
+    for (i in 0..358) z.add(r(i * 5000L, i * 220_000_000L, 16, "wifi+mobile", ad(i))); repeat(200) { z.event(it * 1000L, "16 connections are not faster than 12, back to 12 connections, measured 44.2 MB/s") }
+    val t = z.text(f.copy(families = mapOf('A' to "IPv6", 'B' to "IPv6", 'C' to "IPv4", 'D' to "IPv4"))); println("FULL LOG chars ${t.length}, limit 75000, rows ${z.periods().size}")
+    // 5: copied within the first seconds
+    val k = FluxSpeedLog(startedAt = 1L); k.add(r(0, 0)); println("AFTER 4 s:\n" + k.text(f))
+}

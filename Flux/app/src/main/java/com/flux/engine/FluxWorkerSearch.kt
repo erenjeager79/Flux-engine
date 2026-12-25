@@ -93,6 +93,9 @@ class FluxWorkerSearch(
     // More connections made it slower, so fewer may be faster.
     private var fewerWanted = false
 
+    // The last trial did not help at all.
+    private var useless = false
+
     // A step that was taken back, until the speed after it is known.
     private var rejected = 0
     private var rejectedRate = 0.0
@@ -244,6 +247,8 @@ class FluxWorkerSearch(
 
             waiting.remove(target)
 
+            if (gain > needed + CONVINCING) useless = false
+
             if (more) {
                 keep(now)
             } else {
@@ -283,6 +288,7 @@ class FluxWorkerSearch(
 
         target = steppedFrom
         rollbacks++
+        if (gain < USELESS) useless = true
         if (more) failedSteps++ else fewerWanted = false
 
         if (more && baseline < SLOW) {
@@ -340,6 +346,12 @@ class FluxWorkerSearch(
 
         if (now - measuredSince < MEASURE) return
 
+        // On an uneven line the speed after a trial needs a longer look.
+        if (
+            rejected > 0 && now - measuredSince < MEASURE * 2 &&
+            doubt(rates) > STEADY
+        ) return
+
         val rate = median(rates)
 
         if (rejected > 0) {
@@ -387,7 +399,12 @@ class FluxWorkerSearch(
             fewerWanted = false
         } else {
             if (returnToBest(rate, now)) return
-            if (fewerWanted && tryHalf(now)) return
+
+            // Right after a useless trial another one waits as well. With
+            // few connections it does not, one can be much better there.
+            val may = !useless || target <= FEW || now >= nextTrial
+
+            if (fewerWanted && may && tryHalf(now)) return
         }
 
         // Another speed may need another number of connections.
@@ -734,6 +751,7 @@ class FluxWorkerSearch(
         recent.clear()
         waiting.clear()
         fewerWanted = false
+        useless = false
         failedSteps = 0
         settledRate = 0.0
         pause = FIRST_PAUSE
@@ -763,7 +781,7 @@ class FluxWorkerSearch(
         private const val SECOND = 1_000_000_000L
         private const val SLOW_PAUSE = 45L * SECOND
         private const val LONGEST_PAUSE_ABOVE_USUAL = 240L * SECOND
-        private const val KEPT_WINDOWS = 8
+        private const val KEPT_WINDOWS = 14
         private const val SHIFT_WINDOWS = 5
 
         private const val SETTLE = 2L * SECOND
@@ -776,6 +794,11 @@ class FluxWorkerSearch(
         // less from lost packets and broken connections.
         private const val WORTHWHILE = 0.01
         private const val CLEARLY_BETTER = 0.03
+
+        // Gains above what was needed that chance rarely brings, and
+        // those that are none.
+        private const val CONVINCING = 0.15
+        private const val USELESS = 0.05
 
         // Above this a difference can be chance, see [doubt].
         private const val STEADY = 0.12

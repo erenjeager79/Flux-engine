@@ -90,6 +90,61 @@ class FluxRoutesTest {
         assertEquals(emptyList<String>(), events)
     }
 
+    /** How often one of [speeds] equal or unequal addresses is left. */
+    private fun decisions(speeds: List<Double>): Int = (1..100).count { seed ->
+
+        val random = java.util.Random(seed.toLong())
+        val routes = FluxRoutes { now }
+        val drift = DoubleArray(16) { random.nextGaussian() }
+        val calls = List(16) { call() }
+
+        for (i in calls.indices) {
+            routes.opened(
+                "s$i", "a.example", addresses[i % 4], calls[i]
+            )
+        }
+
+        repeat(320) {
+            now += 500_000_000L
+            for (i in calls.indices) {
+                drift[i] = drift[i] * 0.95 +
+                    kotlin.math.sqrt(1 - 0.95 * 0.95) * random.nextGaussian()
+                routes.received(
+                    "s$i", (speeds[i % 4] * 5e5 *
+                        kotlin.math.exp(0.6 * drift[i])).toLong()
+                )
+            }
+        }
+        routes.preferred("a.example") != null
+    }
+
+    @Test
+    fun equalAddressesAreNotLeftByChance() {
+
+        // Until 0.9.2 it was nearly every download.
+        val wrong = decisions(listOf(1.0, 1.0, 1.0, 1.0))
+        assertTrue("$wrong of 100", wrong <= 10)
+
+        val right = decisions(listOf(0.33, 1.0, 1.0, 1.0))
+        assertTrue("$right of 100", right >= 90)
+    }
+
+    @Test
+    fun allAddressesAreUsedUntilOneIsKnownToBeBetter() {
+
+        open(0, 2)
+        routes.received("c0", 1_000L)
+        routes.received("c1", 1_000L)
+
+        val used = List(8) {
+            now += 1_000L
+            next(spread = true)
+        }
+
+        assertEquals(addresses.toSet(), used.take(4).toSet())
+        assertEquals(addresses.toSet(), used.drop(4).toSet())
+    }
+
     @Test
     fun oneShortComparisonIsNotEnough() {
 
@@ -120,7 +175,7 @@ class FluxRoutesTest {
 
         // Now the preferred address becomes the slow one.
         run(
-            14, mapOf(
+            60, mapOf(
                 "c0" to (0 to 5.0), "c1" to (0 to 5.0),
                 "c2" to (2 to 1.0), "c3" to (2 to 1.0)
             )
@@ -261,12 +316,12 @@ class FluxRoutesTest {
 
         val calls = open(0, 0, 2, 2).toMutableMap()
         val flows = mutableMapOf(
-            "c0" to (0 to 2.0), "c1" to (0 to 2.0),
+            "c0" to (0 to 1.2), "c1" to (0 to 1.2),
             "c2" to (2 to 5.0), "c3" to (2 to 5.0)
         )
 
         // The better address is full already: a third connection
-        // there brings nothing, so the total falls from 14 to 10.
+        // there brings nothing, so the total falls from 12.4 to 10.
         live(40, flows, calls, 2, 0.0)
 
         assertTrue("$events", events.any { "all addresses" in it })

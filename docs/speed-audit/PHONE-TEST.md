@@ -7,7 +7,7 @@ One page, about downloads you already want. **Nothing here needs the same file t
 1. Finish or note your unfinished Flux downloads. **Removing Flux deletes the private ones.**
 2. On the GitHub build page, download `FLUX-APK`, unzip it and open the APK.
 3. If Android says the app was not installed or conflicts with another package, the signature differs. Remove the old Flux, then install. To avoid this in future, follow `SIGNING.md` once.
-4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.9.2**. Allow notifications when Flux asks.
+4. Open **Settings → Apps → FLUX Stability**, the name of the app on the phone. The version must be **0.9.3**. Allow notifications when Flux asks.
 
 ## 2. Normal use
 
@@ -58,14 +58,13 @@ Same phone, place and large file. Only one app downloads at a time.
 
 The log keeps the last five downloads, so one that you forgot is still in the next copy.
 
-**New in 0.9.2:** each row of the log starts like this:
+**New in 0.9.3:**
 
-`15:12:40 | 62.1 MB/s | 6/6 | mobile | -85 dBm, 55 asu`
-
-- The clock is the end of the row, so a screenshot or a walk can be matched with it.
-- The signal belongs to the SIM that is used for mobile data. "LTE" is added when it is no 5G signal. With the screen off, the phone may report an older value.
-- **A strong signal does not always mean fast internet.** The slow 700 MHz band often has a strong signal too. The log cannot show the band: check "NR Frequency" on the Phone info page. HIGH is the fast band, LOW the slow one.
-- "paused by you" is your own pause, "waiting" is an interruption.
+- **Copy speed log:** a tap copies the new logs completely, and those that you copied before as one line. **Hold the button** to copy all of them.
+- The log is made for the analysis, not for reading. The first line has the clock, the size, the average and the likely limit.
+- The signal is on the screen, at the end of the line with the size: `45s left  •  -85 dBm, 55 asu`. After the download it stands beside the place of the file, with its range below.
+- **A strong signal does not always mean fast internet.** The log cannot show the band: check "NR Frequency" on the Phone info page. HIGH is the fast band, LOW the slow one.
+- **"Use mobile data together with Wi-Fi" can really work now, for the first time. It uses your data plan.** The screen shows how much came over mobile data, or why it does not help.
 
 ## 5. Optional: compare with 1DM+
 

@@ -91,6 +91,8 @@ private data class ChunkTask(
         get() = endExclusive - start
 }
 
+private class AnotherFile : RangeRejected("The server sent another file")
+
 private open class RangeRejected(message: String) :
     IOException(message)
 
@@ -371,6 +373,9 @@ class FluxEngine(
         const val UNPROVEN_FROM = 64L * 1024 * 1024
         private const val BUFFER = 131072
         private const val PROBE = 262144L
+
+        // Arrives at once with the headers of the answer.
+        private const val START_PROBE = 8192L
         private const val MIN_SEGMENT = 1048576L
         private const val CHUNK_MEDIUM = 2097152L
         private const val CHUNK_LARGE = 4194304L
@@ -648,6 +653,10 @@ class FluxEngine(
     /** Connections without data while others receive some. */
     val silentConnections: Int
         get() = scheduler?.silent() ?: 0
+
+    /** Data of each connection number, also after the end. */
+    val connectionBytes: List<Long>
+        get() = lastSchedule?.delivered().orEmpty()
 
     // Old speeds mean nothing after a pause.
     @Volatile
@@ -1890,8 +1899,20 @@ class FluxEngine(
 
             if (!equal(from, bytes)) {
                 differentVersions = true
-                throw RangeRejected("The server sent another file")
+                throw AnotherFile()
             }
+        }
+
+        /**
+         * True if it is not known yet whether all stored parts belong
+         * together.
+         */
+        fun isOpen(): Boolean {
+
+            // A difference is remembered in [mixed].
+            runCatching { settle() }
+
+            return synchronized(waiting) { waiting.isNotEmpty() }
         }
 
         /** [bytes] lie behind a part that was accepted. */
@@ -3891,12 +3912,21 @@ class FluxEngine(
                 isTag(saved.validator) == isTag(validator) ->
                 "The new link has a different file version"
 
-            saved.missing.any { it.start < PROBE } ->
+            tooLittle(saved) ->
                 "Too little is saved to compare the new link"
 
             else -> null
         }
     }
+
+    /**
+     * The start is compared first, then random places of the rest. The
+     * first connection can be the slowest one, so the start itself may
+     * be short although much is saved.
+     */
+    private fun tooLittle(saved: FluxSnapshot): Boolean =
+        saved.completed < PROBE ||
+            saved.missing.any { it.start < START_PROBE }
 
     /**
      * Compares the end of the saved data and random positions with
@@ -3920,19 +3950,27 @@ class FluxEngine(
 
         var from = 0L
 
-        // The first part is at least as long as the probe.
-        val stored = saved.missing
+        val parts = saved.missing
             .map { gap ->
                 Segment(from, gap.start).also { from = gap.endExclusive }
             }
             .plus(Segment(from, saved.size))
-            .filter { it.length >= SAMPLE }
+            .filter { it.length > 0L }
 
-        val points = mutableListOf(
-            stored.last().endExclusive - SAMPLE
-        )
+        val stored = parts.filter { it.length >= SAMPLE }
 
-        repeat(samples) {
+        // Stopped in the first moment: then all of it is compared, or
+        // the longest parts of it.
+        val short = if (stored.isEmpty()) {
+            parts.sortedByDescending { it.length }.take(samples + 1)
+        } else {
+            emptyList()
+        }
+
+        val points = stored.takeLast(1)
+            .map { it.endExclusive - SAMPLE }.toMutableList()
+
+        repeat(if (stored.isEmpty()) 0 else samples) {
 
             var offset = kotlin.random.Random
                 .nextLong(stored.sumOf { it.length - SAMPLE + 1 })
@@ -3950,9 +3988,11 @@ class FluxEngine(
             }
         }
 
-        for (point in points) {
-
-            val last = point + SAMPLE - 1
+        for (
+            part in points.map { Segment(it, it + SAMPLE) } + short
+        ) {
+            val point = part.start
+            val last = part.endExclusive - 1
 
             val bytes = withHttpRetry {
                 execute(
@@ -3984,7 +4024,7 @@ class FluxEngine(
             if (
                 bytes == null ||
                 !bytes.contentEquals(
-                    readStored(channel, point, SAMPLE)
+                    readStored(channel, point, part.length.toInt())
                 )
             ) {
                 throw IOException(
@@ -4059,7 +4099,7 @@ class FluxEngine(
 
             if (
                 recovery?.relinked == true &&
-                saved.missing.any { it.start < PROBE }
+                tooLittle(saved)
             ) {
                 throw IOException(
                     "Too little is saved to compare the new link; " +
@@ -4109,8 +4149,18 @@ class FluxEngine(
 
         mode = "Checking server capabilities"
 
+        // Nothing else runs until its answer has arrived completely. So
+        // it is as short as possible: over a slow connection 256 KB take
+        // seconds. Without saved progress there is nothing to compare.
+        val probed = when {
+            recovery == null -> PROBE
+            saved == null -> START_PROBE
+            else -> (saved.missing.firstOrNull()?.start ?: PROBE)
+                .coerceIn(START_PROBE, PROBE)
+        }
+
         val probe = baseRequest.newBuilder()
-            .header("Range", "bytes=0-${PROBE - 1}")
+            .header("Range", "bytes=0-${probed - 1}")
             .build()
 
         var channel: FileChannel? = null
@@ -4181,7 +4231,7 @@ class FluxEngine(
                 ?: return@execute null
 
             size = range.third
-            firstLength = minOf(PROBE, size)
+            firstLength = minOf(probed, size)
 
             if (
                 range.first != 0L ||
@@ -4599,7 +4649,20 @@ class FluxEngine(
                 downloaded.get() >= VALUABLE_BYTES
             ) {
 
+                // The server has two versions, and other connections
+                // may have received the wrong one. Nothing proves the
+                // saved parts any more.
+                if (e is AnotherFile && proof?.isOpen() == true) {
+                    mixed = true
+                }
+
                 if (mixed) {
+
+                    checkpoint(
+                        destination, size, validator,
+                        lastSchedule?.missing().orEmpty()
+                    )
+
                     throw IOException(
                         "$DIFFERENT_VERSIONS. $START_AGAIN", e
                     )

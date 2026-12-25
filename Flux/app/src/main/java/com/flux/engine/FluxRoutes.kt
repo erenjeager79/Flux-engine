@@ -12,8 +12,9 @@ import java.util.Locale
  * another way through the network. No choice here is final:
  *
  * - Addresses are only compared while they are used at the same time.
- * - One is preferred if it was clearly faster in three comparisons,
- *   very much faster in two, or many times faster in one. Connections over the others then move.
+ * - One is preferred only if the difference is larger than chance. TCP
+ *   shares a line very unevenly, so every connection is one vote, and
+ *   not every second. Connections over the others then move.
  * - The connections of one address say little about all of them: two
  *   slower addresses together can be faster than the best one alone.
  *   So leaving an address is a trial. If the total speed falls, the
@@ -34,12 +35,8 @@ class FluxRoutes(
         var bytes = 0L
         var seconds = 0.0
 
-        // Comparisons in a row that it has lost clearly.
-        var losses = 0
+        // The difference to the best one is no chance any more.
         var slow = false
-
-        // It was used beside others for this long.
-        var evidence = 0.0
         var usedAt = Long.MIN_VALUE
 
         // It has delivered data, and has not failed since.
@@ -52,7 +49,6 @@ class FluxRoutes(
 
         val places = LinkedHashMap<InetAddress, Place>()
         var preferred: Place? = null
-        var choices = 0
 
         // The next connection should use another address.
         var other = false
@@ -86,6 +82,31 @@ class FluxRoutes(
 
         val rate: Double
             get() = if (seconds > 0.0) bytes / seconds else 0.0
+
+        // Its speed relative to all others at the same time, so that a
+        // faster or slower moment of the line does not count. The last
+        // minute counts most.
+        private var share = 0.0
+        var weight = 0.0
+            private set
+
+        fun vote(average: Double) {
+            share = share * MEMORY + rate / average * seconds
+            weight = weight * MEMORY + seconds
+        }
+
+        fun forget() {
+            share = 0.0
+            weight = 0.0
+        }
+
+        /** The logarithm of its usual share, or null if unknown. */
+        val vote: Double?
+            get() = if (weight < ENOUGH) {
+                null
+            } else {
+                kotlin.math.ln(maxOf(share / weight, LEAST_SHARE))
+            }
     }
 
     private val gate = Any()
@@ -153,13 +174,10 @@ class FluxRoutes(
         for (server in servers.values) {
             server.preferred = null
             server.other = false
-            for (place in server.places.values) {
-                place.losses = 0
-                place.slow = false
-            }
+            fresh(server)
         }
 
-        onChange?.invoke("that was slower: all addresses are used again")
+        onChange?.invoke("that was slower: new connections use all addresses again")
     }
 
     /** Why the preferred address changed, for the speed log. */
@@ -207,7 +225,21 @@ class FluxRoutes(
             val main = server.preferred?.takeIf { it in alive }
                 ?: alive.first()
 
-            server.choices++
+            // IPv4 or IPv6 can be broken as a whole, and then each try
+            // costs seconds. So only one unknown address of the other
+            // kind is tried at a time.
+            fun usable(place: Place): Boolean {
+
+                val kind = places.filter {
+                    family(it.address) == family(place.address)
+                }
+
+                return main in kind || kind.any { it.works } ||
+                    kind.none {
+                        it.usedAt != Long.MIN_VALUE &&
+                            now - it.usedAt < ANSWER_NS
+                    }
+            }
 
             val others = alive.filter { it !== main }
 
@@ -225,8 +257,11 @@ class FluxRoutes(
                     another
                 }
 
-                spread && server.preferred == null &&
-                    server.choices % 3 == 0 -> another
+                // No address is known to be better, so all are used
+                // equally. The first one can be the slow one.
+                spread && server.preferred == null ->
+                    alive.filter { usable(it) }
+                        .minByOrNull { it.usedAt } ?: main
 
                 else -> main
             }
@@ -360,67 +395,66 @@ class FluxRoutes(
         flows.values.removeAll { it.open == 0 && now - it.since > IDLE_NS }
     }
 
+    /** Everything about its addresses has to be proven again. */
+    private fun fresh(server: Server) {
+        for (place in server.places.values) place.slow = false
+        for (flow in flows.values) if (flow.server === server) flow.forget()
+    }
+
     private fun compare(server: Server, now: Long) {
 
-        class Result(val place: Place, val each: Double, val count: Int)
+        class Result(val place: Place, all: List<Flow>) {
+            val votes = all.mapNotNull { it.vote }
+            val middle = votes.average()
+
+            // Short observations say less, so they need a larger gap.
+            val doubt = maxOf(
+                FULL_VOTE / all.map { it.weight }.average(), 1.0
+            ) / votes.size
+        }
 
         if (now < togetherUntil) return
 
         val busy = flows.values
             .filter { it.server === server && it.seconds >= ENOUGH }
+
+        // Only addresses that are used at the same time.
+        if (busy.distinctBy { it.place }.size < 2) return
+
+        val average = busy.sumOf { it.rate } / busy.size
+
+        if (average <= 0.0) return
+
+        for (flow in busy) flow.vote(average)
+
+        val results = busy.filter { it.vote != null }
             .groupBy { it.place }
+            .map { (place, list) -> Result(place, list) }
 
-        if (busy.size < 2) {
-            for (place in busy.keys) place.evidence = 0.0
-            return
-        }
+        if (results.size < 2) return
 
-        val results = busy.mapNotNull { (place, list) ->
+        // How different connections of the same address are.
+        val votes = results.sumOf { it.votes.size }
+        val spread = kotlin.math.sqrt(
+            (
+                results.sumOf { result ->
+                    result.votes.sumOf {
+                        (it - result.middle) * (it - result.middle)
+                    }
+                } + USUAL_VOTES * USUAL_SPREAD * USUAL_SPREAD
+                ) / (votes - results.size + USUAL_VOTES)
+        )
 
-            place.evidence += list.sumOf { it.seconds }
-
-            // The middle one, because single connections can be odd.
-            val rates = list.map { it.rate }.sorted()
-
-            Result(
-                place,
-                (rates[(rates.size - 1) / 2] + rates[rates.size / 2]) / 2.0,
-                rates.size
-            ).takeIf { it.count >= 2 || place.evidence >= ALONE_SECONDS }
-        }
-
-        val best = results.maxByOrNull { it.each } ?: return
-
-        if (best.each <= 0.0) return
+        val best = results.maxByOrNull { it.middle } ?: return
 
         for (result in results) {
 
-            val place = result.place
+            val chance = spread * kotlin.math.sqrt(
+                result.doubt + best.doubt
+            )
 
-            if (result === best) {
-                place.losses = 0
-                place.slow = false
-                continue
-            }
-
-            // Two connections each say more than one against one.
-            val clearly = if (minOf(result.count, best.count) >= 2) {
-                CLEARLY
-            } else {
-                CLEARLY_ALONE
-            }
-
-            when {
-                // No uneven share of a line looks like this.
-                result.each * ALMOST_DEAD < best.each ->
-                    place.losses += PROVEN
-                result.each * VERY_MUCH < best.each ->
-                    place.losses += VERY_CLEAR
-                result.each * clearly < best.each -> place.losses++
-                else -> place.losses = 0
-            }
-
-            place.slow = place.losses >= PROVEN
+            result.place.slow = result !== best &&
+                best.middle - result.middle > LEAST_GAIN + SURE * chance
         }
 
         val before = server.preferred
@@ -439,6 +473,9 @@ class FluxRoutes(
             server.nextTry = now + TRY_SOON_NS
             server.pause = TRY_NS
             onChange?.invoke("address ${after.letter} is clearly faster")
+
+            // From now on only new observations can say otherwise.
+            for (flow in busy) flow.forget()
         }
     }
 
@@ -506,10 +543,7 @@ class FluxRoutes(
                     it.usedAt == Long.MIN_VALUE && it.deadUntil <= now
                 }
 
-                for (place in server.places.values) {
-                    place.losses = 0
-                    place.slow = false
-                }
+                fresh(server)
 
                 server.other = true
                 server.nextTry = now +
@@ -537,10 +571,7 @@ class FluxRoutes(
                 server.pause = TRY_NS
                 server.nextTry = nanoTime() + TRY_NS
 
-                for (place in server.places.values) {
-                    place.losses = 0
-                    place.slow = false
-                }
+                fresh(server)
             }
         }
     }
@@ -576,13 +607,10 @@ class FluxRoutes(
         synchronized(gate) {
             for (server in servers.values) {
                 server.preferred = null
-                server.choices = 0
                 server.other = false
                 for (place in server.places.values) {
-                    place.losses = 0
                     place.slow = false
                     place.works = false
-                    place.evidence = 0.0
                     place.deadUntil = Long.MIN_VALUE
                     place.usedAt = Long.MIN_VALUE
                 }
@@ -657,17 +685,22 @@ class FluxRoutes(
 
         const val COMPARE_NS = 5L * SECOND
         const val ENOUGH = 1.5
-        const val ALONE_SECONDS = 9.0
 
-        const val CLEARLY = 1.5
-        const val CLEARLY_ALONE = 2.0
-        const val VERY_MUCH = 3.0
 
-        // Losses in a row. TCP shares a line unevenly for seconds, so
-        // one comparison proves nothing.
-        const val PROVEN = 3
-        const val VERY_CLEAR = 2
-        const val ALMOST_DEAD = 6.0
+        // Of a comparison, five seconds later.
+        const val MEMORY = 0.9
+
+        // Seconds until the share of a connection counts fully.
+        const val FULL_VOTE = 7.5
+        const val LEAST_SHARE = 0.02
+
+        // As logarithms. Connections of one address differ this much on
+        // a busy line. It counts like some more connections, because a
+        // few of them can be alike by chance.
+        const val USUAL_SPREAD = 0.45
+        const val USUAL_VOTES = 4
+        const val LEAST_GAIN = 0.2
+        const val SURE = 3.0
 
         const val KEPT_NS = 10L * SECOND
         const val SETTLED_NS = 5L * SECOND
@@ -680,6 +713,9 @@ class FluxRoutes(
         const val TRY_SOON_NS = 10L * SECOND
         const val TRY_NS = 60L * SECOND
         const val LONGEST_TRY_NS = 240L * SECOND
+
+        // As long as a connection may take to open.
+        const val ANSWER_NS = 8L * SECOND
 
         const val DEAD_NS = 300L * SECOND
         const val ALIVE_NS = 5L * SECOND

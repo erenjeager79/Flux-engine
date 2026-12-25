@@ -78,17 +78,25 @@ class FluxSpeedLogTest {
         val log = log(periods = 17_280)
         val lines = log.periods()
 
-        assertTrue("${lines.size}", lines.size <= 360)
+        assertTrue("${lines.size}", lines.size <= 720)
         assertEquals(17_280 * 200_000_000L, lines.sumOf { it.bytes })
         assertEquals(17_280 * 5_000L, lines.sumOf { it.durationMs })
         assertEquals(1_728, lines.sumOf { it.retries })
+
+        val rows = log.rows()
+
+        assertTrue("${rows.size}", rows.size in 10..40)
+        assertEquals(17_280 * 200_000_000L, rows.sumOf { it.bytes })
+        assertEquals(17_280 * 5_000L, rows.sumOf { it.durationMs })
+        assertEquals(1_728, rows.sumOf { it.retries })
     }
 
     @Test
     fun theTextNamesNoAddress() {
         val text = log().text(facts(8 to 24e6, 16 to 45e6))
-        assertTrue(text.startsWith("Likely limit: "))
-        assertTrue(text.contains("40.0 MB/s | 16/16 | wifi"))
+        assertTrue(text, "limit: speed of each conn" in text.lines()[0])
+        assertTrue(text, "average 40.0 MB/s" in text.lines()[0])
+        assertTrue(text, "conn 16/16, net wifi" in text)
         assertFalse(text.contains("http"))
     }
 
@@ -158,18 +166,18 @@ class FluxSpeedLogTest {
             )
         )
 
-        assertTrue(text, text.startsWith("Likely limit: weak network"))
-        assertTrue(text, text.contains("slept 100 s and was woken 2 times"))
-        assertTrue(text, text.contains("chosen by hand: 16"))
+        assertTrue(text, "limit: weak network" in text)
+        assertTrue(text, text.contains("slept 100 s, woken 2x"))
+        assertTrue(text, text.contains("chosen by hand 16"))
         assertTrue(
             text,
             text.contains(
-                "Retries: 9 server answered 503; 3 no data in time"
+                "retries: 9 server answered 503; 3 no data in time"
             )
         )
         assertTrue(
             text,
-            text.contains("With 8 connections the speed was mostly 10.0")
+            text.contains("with 8 conn mostly 10.0")
         )
     }
 
@@ -198,10 +206,10 @@ class FluxSpeedLogTest {
             )
         )
 
-        assertTrue(text, "| A100 B20 | 1.0 | 0" in text)
-        assertTrue(text, "| A1 B70 | 0.0 | 3" in text)
-        assertTrue(text, "7.4 | speed collapsed" in text)
-        assertTrue(text, "New connections repaired it 1 times" in text)
+        assertTrue(text, "|A100B20|1.0|0" in text)
+        assertTrue(text, "|A1B70|0|3" in text)
+        assertTrue(text, "7.4s speed collapsed" in text)
+        assertTrue(text, "new connections repaired it 1x" in text)
         assertTrue(text, "Flux 1" in text)
     }
 
@@ -221,7 +229,7 @@ class FluxSpeedLogTest {
         }
 
         assertEquals(40e6, log.averageWhileDownloading(), 1.0)
-        assertTrue("total time 300 s" in log.text(facts()))
+        assertTrue("300 s, average 40.0" in log.text(facts()))
     }
 
     @Test
@@ -272,8 +280,9 @@ class FluxSpeedLogTest {
         val log = log()
         repeat(5_000) { log.event(it * 10L, "event $it") }
         val text = log.text(facts())
-        assertEquals(200, text.lines().count { "| event " in it })
-        assertTrue("event 4999" in text && "event 0" in text)
+        assertTrue(text, text.lines().count { "s event " in it } in 20..40)
+        assertTrue(text, "event 4999" in text && "event 0" in text)
+        assertTrue(text, "other events are left out" in text)
     }
 
     private val india = java.time.ZoneId.of("Asia/Kolkata")
@@ -312,17 +321,17 @@ class FluxSpeedLogTest {
 
         assertTrue(
             text,
-            "15:12:40 | 62.1 MB/s | 6/6 | mobile | -85 dBm, 55 asu |" in text
+            "15:12:40|5|62.1|62.1-62.1|-85|14/-11|" in text
         )
-        assertTrue(text, "-101 dBm, 39 asu LTE" in text)
-        assertTrue(text, "| SINR 14 RSRQ -11" in text)
-        assertTrue(text, "| IPv6 A100, IPv4 B100 |" in text)
-        assertTrue(text, "15:12:40 | 10.2 | speed collapsed" in text)
-        assertTrue(text, "Started: 24 Dec 2026, 15:12:30" in text)
+        assertTrue(text, "|-101LTE|" in text)
+        assertTrue(text, "|A155B155" in text)
+        assertTrue(text, "15:12:40 speed collapsed" in text)
+        assertTrue(text, text.startsWith("24 Dec 2026 15:12:30"))
+        assertTrue(text, "signal -101 to -85 dBm, middle -85" in text)
         assertTrue(
             text,
             "A strong signal does not always mean fast internet." in text &&
-                "HIGH is the fast band, LOW the slow one." in text
+                "HIGH is the fast band" in text
         )
     }
 
@@ -330,7 +339,7 @@ class FluxSpeedLogTest {
     fun wifiNeedsNoNoteAboutTheSignal() {
         val text = log().text(facts())
         assertFalse(text, "A strong signal" in text)
-        assertTrue(text, "| wifi | - |" in text)
+        assertFalse(text, "dBm" in text)
     }
 
     @Test
@@ -361,9 +370,9 @@ class FluxSpeedLogTest {
 
         val text = log.text(facts(1 to 30e6, 6 to 30e6))
 
-        assertTrue(text, text.startsWith("Likely limit: network"))
-        assertTrue(text, "You paused it for 2340 s" in text)
-        assertTrue(text, "| paused by you |" in text)
+        assertTrue(text, "limit: network" in text)
+        assertTrue(text, "paused by you 2340 s" in text)
+        assertTrue(text, "|paused" in text)
         assertFalse(text, "interruptions:" in text)
         assertEquals(30e6, log.averageWhileDownloading(), 1e6)
     }
@@ -377,10 +386,12 @@ class FluxSpeedLogTest {
 
         val part = FluxSignal.of("", -85, 55, unknown, unknown)!!
         assertEquals("-85 dBm, 55 asu", part.strength())
-        assertEquals("-", part.quality())
-        assertEquals(
-            "RSRQ -12", FluxSignal.of("LTE", -99, 41, unknown, -12)!!.quality()
-        )
+        assertEquals(null, part.sinr)
+        assertEquals(null, part.rsrq)
+
+        val lte = FluxSignal.of("LTE", -99, 41, unknown, -12)!!
+        assertEquals(null, lte.sinr)
+        assertEquals(-12, lte.rsrq)
     }
 
     /** The clipboard of Android takes less than 1 MB for all logs. */
@@ -403,7 +414,211 @@ class FluxSpeedLogTest {
             )
         )
 
-        assertTrue("${text.length}", text.length < 75_000)
+        assertTrue("${text.length}", text.length <= 5_000)
         assertTrue("connections move 299" in text)
+    }
+
+    /** 160 s on a weak line, with a reading every second. */
+    private fun weakLine(): FluxSpeedLog {
+
+        val log = FluxSpeedLog(startedAt = start, zone = india)
+        val random = java.util.Random(4)
+        var bytes = 0L
+        var others = 7_000_000_000L
+
+        for (i in 0..165) {
+
+            val second = when {
+                i < 4 -> 100_000L
+                i in 60..66 -> 0L
+                i in 100..125 -> 1_300_000L
+                i > 160 -> 0L
+                else -> 9_000_000L
+            }
+
+            bytes += (second * (0.7 + random.nextDouble() * 0.6)).toLong()
+            if (i in 100..125) others += 6_000_000L
+
+            log.add(
+                FluxSpeedLog.Reading(
+                    i * 1_000L, bytes, if (i < 80) 8 else 16,
+                    if (i < 80) 8 else 15, "mobile", i / 40, i * 12L,
+                    i * 9L, i * 250L, i / 100, false,
+                    addresses = mapOf('A' to bytes * 2 / 3, 'B' to bytes / 3),
+                    silent = if (i in 60..66) 5 else 0,
+                    signal = FluxSignal(-99 - i % 6, 41, "", 9 - i % 7, -12),
+                    receivedBytes = bytes + bytes / 50, otherBytes = others,
+                    opened = 8 + i / 9, openMs = (8 + i / 9) * 180L,
+                    answers = 10 + i / 4, answerMs = (10 + i / 4) * 95L
+                )
+            )
+        }
+
+        for (i in 1..14) {
+            log.event(i * 11_000L, "address ${"AB"[i % 2]} is clearly faster")
+        }
+
+        log.event(80_000L, "you chose 16 connections")
+        return log
+    }
+
+    @Test
+    fun aWeakDownloadIsCompleteAndShort() {
+
+        val log = weakLine()
+        val text = log.text(
+            facts(8 to 9e6, 16 to 6e6).copy(
+                header = "Flux 0.9.3, Android 34",
+                start = "first answer 310 ms", end = "last byte 160500 ms",
+                connections = listOf(120_000_000L, 0L, 90_000_000L, 0L),
+                link = "5G SA Jio SIM 1", problem = "2x SecurityException"
+            )
+        )
+
+        assertTrue("${text.length}", text.length < 4_000)
+
+        // The collapse and the seconds without data stay visible.
+        val rows = log.rows()
+        assertTrue("$rows", rows.any { it.bytes == 0L && it.silent == 5 })
+        assertTrue(
+            "$rows",
+            rows.filter { it.bytesPerSecond in 1e6..1.7e6 }
+                .sumOf { it.durationMs } in 24_000L..28_000L
+        )
+        // So does the change by hand.
+        assertTrue(rows.any { it.untilMs in 79_000L..80_000L })
+
+        assertTrue(text, "without data " in text)
+        assertTrue(text, "other apps" in text)
+        assertTrue(text, "start: first answer 310 ms; MB/s each second 0.1" in text)
+        assertTrue(text, "MB/s each second to the last byte " in text)
+        assertTrue(text, "MB of connection 1, 2, ...: 120 0 90\n" in text)
+        assertTrue(text, "5G SA Jio SIM 1" in text)
+        assertTrue(text, "(7x) address B is clearly faster" in text)
+        assertTrue(text, "you chose 16 connections" in text)
+        assertTrue(text, "NOT RECORDED: 2x SecurityException" in text)
+    }
+
+    @Test
+    fun secondsWithoutDataLowerTheAverage() {
+
+        val log = FluxSpeedLog()
+
+        // 10 s with data, 10 s without, 10 s with; then it is checked.
+        for (i in 0..60) {
+            val with = minOf(i, 10) + (minOf(i, 30) - 20).coerceAtLeast(0)
+            log.add(
+                FluxSpeedLog.Reading(
+                    i * 1_000L, with * 9_000_000L, 8, 8, "wifi",
+                    0, 0, 0, 0, 0, false
+                )
+            )
+        }
+
+        assertEquals(6e6, log.averageWhileDownloading(), 1.0)
+    }
+
+    /** Single seconds jump more than periods of 5 s. */
+    @Test
+    fun jumpingSecondsAreStillAnEvenSpeed() {
+
+        val log = FluxSpeedLog()
+        var bytes = 0L
+
+        for (i in 0..100) {
+            log.add(
+                FluxSpeedLog.Reading(
+                    i * 1_000L, bytes, 8, 8, "wifi", 0, 0, 0, 0, 0, false
+                )
+            )
+            bytes += if (i % 5 == 0) 1_000_000L else 12_000_000L
+        }
+
+        assertTrue(log.isSteady(8))
+    }
+
+    private fun inDirectory(test: (java.io.File) -> Unit) {
+
+        val directory = java.nio.file.Files
+            .createTempDirectory("flux-logs").toFile()
+
+        try {
+            test(directory)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun copiedLogsBecomeOneLine() = inDirectory { directory ->
+
+        val store = FluxSpeedLog.Store(directory)
+
+        store.add("one\nrows 1", 1L)
+        store.add("two\nrows 2", 2L)
+
+        assertEquals(listOf("two\nrows 2", "one\nrows 1"), store.fresh(false))
+
+        // The newest is complete each time, in case it was lost.
+        val again = store.fresh(false)
+        assertEquals("two\nrows 2", again[0])
+        assertTrue(again[1], again[1].startsWith("one | (copied before"))
+        assertFalse("rows" in again[1])
+
+        store.add("three\nrows 3", 3L)
+
+        val next = store.fresh(false)
+        assertEquals("three\nrows 3", next[0])
+        assertTrue(next[1], next[1].startsWith("two | (copied before"))
+
+        assertTrue(store.fresh(true).none { "rows" in it })
+        assertEquals("one\nrows 1", store.all().last())
+    }
+
+    @Test
+    fun aLogSurvivesTheEndOfTheApp() = inDirectory { directory ->
+
+        val store = FluxSpeedLog.Store(directory)
+
+        store.recover()
+        assertEquals(emptyList<String>(), store.all())
+
+        store.keep("first")
+        store.keep("second")
+
+        // The next start of the app.
+        val later = FluxSpeedLog.Store(directory)
+        later.recover()
+        later.recover()
+
+        assertEquals(1, later.all().size)
+        assertTrue(later.all()[0].startsWith("second\nThe app was ended"))
+
+        // A download that ends normally leaves nothing behind.
+        later.keep("third")
+        later.add("third complete")
+        later.recover()
+        assertEquals("third complete", later.all()[0])
+        assertEquals(2, later.all().size)
+    }
+
+    @Test
+    fun theNetworkIsNamedWithoutAPlace() {
+
+        assertEquals("5G SA", FluxLink.kind(20, true, false))
+        assertEquals("5G beside LTE", FluxLink.kind(13, true, true))
+        assertEquals("LTE", FluxLink.kind(13, false, true))
+        assertEquals("5G, probably SA", FluxLink.kind(0, true, false))
+        assertEquals("", FluxLink.kind(0, false, false))
+
+        assertEquals("5 GHz", FluxLink.band(5_180))
+        assertEquals("2.4 GHz", FluxLink.band(2_437))
+        assertEquals(null, FluxLink.band(0))
+
+        assertEquals("", FluxLink().strength())
+        assertEquals(
+            "Wi-Fi -54 dBm + -85 dBm, 55 asu",
+            FluxLink(FluxSignal(-85, 55), -54).strength()
+        )
     }
 }

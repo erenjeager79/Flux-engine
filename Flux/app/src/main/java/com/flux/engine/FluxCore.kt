@@ -208,12 +208,71 @@ class FluxTransportStats : EventListener() {
     private val used = java.util.concurrent.ConcurrentHashMap
         .newKeySet<java.net.InetAddress>()
 
+    /** How often something took place, and its time together. */
+    class Times {
+
+        private val begun =
+            java.util.concurrent.ConcurrentHashMap<Call, Long>()
+
+        val count = AtomicInteger(0)
+        private val nanos = AtomicLong(0L)
+
+        val millis: Long
+            get() = nanos.get() / 1_000_000L
+
+        fun begin(call: Call) {
+            begun[call] = System.nanoTime()
+        }
+
+        fun end(call: Call) {
+            val since = begun.remove(call) ?: return
+            nanos.addAndGet(System.nanoTime() - since)
+            count.incrementAndGet()
+        }
+
+        fun forget(call: Call) {
+            begun.remove(call)
+        }
+    }
+
+    val lookups = Times()
+
+    /** New connections, until they are ready and encrypted. */
+    val opened = Times()
+
+    /** From the request to the first byte of the answer. */
+    val answers = Times()
+
+    override fun dnsStart(call: Call, domainName: String) =
+        lookups.begin(call)
+
     override fun dnsEnd(
         call: Call,
         domainName: String,
         inetAddressList: List<java.net.InetAddress>
     ) {
+        lookups.end(call)
         offered.addAll(inetAddressList)
+    }
+
+    override fun connectEnd(
+        call: Call,
+        inetSocketAddress: InetSocketAddress,
+        proxy: Proxy,
+        protocol: okhttp3.Protocol?
+    ) = opened.end(call)
+
+    override fun requestHeadersEnd(call: Call, request: okhttp3.Request) =
+        answers.begin(call)
+
+    override fun callEnd(call: Call) = forget(call)
+
+    override fun callFailed(call: Call, ioe: IOException) = forget(call)
+
+    private fun forget(call: Call) {
+        lookups.forget(call)
+        opened.forget(call)
+        answers.forget(call)
     }
 
     fun addresses(): String = "${used.size} used of ${offered.size}"
@@ -236,6 +295,8 @@ class FluxTransportStats : EventListener() {
         protocol: okhttp3.Protocol?,
         ioe: IOException
     ) {
+        opened.forget(call)
+
         // Flux ended this attempt itself.
         if (call.isCanceled()) return
 
@@ -258,6 +319,7 @@ class FluxTransportStats : EventListener() {
         proxy: Proxy
     ) {
         connections.incrementAndGet()
+        opened.begin(call)
         inetSocketAddress.address?.let { used.add(it) }
     }
 
@@ -274,6 +336,8 @@ class FluxTransportStats : EventListener() {
     }
 
     override fun responseHeadersStart(call: Call) {
+
+        answers.end(call)
 
         if (firstHeadersMs < 0) {
 
@@ -412,9 +476,18 @@ class FluxScheduler(
         const val LONGEST_WINDOW = 10L * SECOND
 
         // Second requests for slow ends: at most 32 MiB more data.
-        const val MOST_COPIES = 8
-        const val COPIES_AT_ONCE = 3
+        const val MOST_COPIED = 32L * 1024 * 1024
+        const val COPIES_AT_ONCE = 6
         const val LARGEST_COPY = 4L * 1024 * 1024
+
+        // At the end a connection without data for this long counts as
+        // stuck.
+        const val STUCK = 1L * SECOND
+
+        // The smallest part at the end that is divided, and how small
+        // it may be if its connection still needs a second for it.
+        const val SMALL_END = 768L * 1024
+        const val SMALLEST_END = 256L * 1024
 
         const val GENTLE_NS = 3L * SECOND
         const val SILENCE = 10L * SECOND
@@ -890,6 +963,11 @@ class FluxScheduler(
                 it.owner, workerBytes[it.owner], it.call != null
             )
         }
+    }
+
+    /** Data of each connection number, for the speed log. */
+    fun delivered(): List<Long> = synchronized(gate) {
+        workerBytes.toList()
     }
 
     /** What is still missing. */
@@ -1455,7 +1533,7 @@ class FluxScheduler(
 
     // Second requests for the last parts, see [slowest].
     private val copies = mutableSetOf<FluxLease>()
-    private var copiesLeft = MOST_COPIES
+    private var copiesLeft = MOST_COPIED
 
     // Average speed of whole ranges, including their requests. Slow
     // connections finish few of them, so it shows what is normal.
@@ -1482,7 +1560,7 @@ class FluxScheduler(
         }
 
         fun seconds(lease: FluxLease): Double = when {
-            now - lease.lastData >= 3L * SECOND / 2 -> 1e9
+            now - lease.lastData >= STUCK -> 1e9
             lease.rate > 0.0 -> lease.remaining / lease.rate
             else -> 0.0
         }
@@ -1499,9 +1577,9 @@ class FluxScheduler(
         val normal = maxOf(finishedRate, workerRate, 1.0)
         val again = 0.3 + (slow.end - from) / normal
 
-        if (seconds(slow) < again * 1.5 + 0.7) return null
+        if (seconds(slow) < again * 1.3 + 0.3) return null
 
-        copiesLeft--
+        copiesLeft -= slow.end - from
 
         return FluxLease(++nextId, worker, from, slow.end).also {
             it.copyOf = slow
@@ -1525,8 +1603,8 @@ class FluxScheduler(
     ) {
         synchronized(gate) {
             forgetCopy(copy)
-            if (refused) copiesLeft = 0
-            if (unused) copiesLeft++
+            if (refused) copiesLeft = 0L
+            if (unused) copiesLeft += copy.remaining
             gate.notifyAll()
         }
     }
@@ -1757,10 +1835,11 @@ class FluxScheduler(
                                 estimatedRemaining <=
                                 endExclusive * 0.15
 
-                            val threshold = if (tail) {
-                                768L * 1024
-                            } else {
-                                2L * 1024 * 1024
+                            val threshold = when {
+                                !tail -> 2L * 1024 * 1024
+                                it.rate > 0.0 && it.remaining > it.rate ->
+                                    SMALLEST_END
+                                else -> SMALL_END
                             }
 
                             it.remaining >= threshold &&

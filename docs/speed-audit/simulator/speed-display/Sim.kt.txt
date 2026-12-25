@@ -1,0 +1,44 @@
+package com.flux.engine
+import java.net.*
+import java.util.concurrent.atomic.*
+import kotlin.concurrent.thread
+class FluxLease
+// server: 16 connections, together a constant 45 MB/s. Storage stops for STALL ms every 10 s.
+fun main(a: Array<String>) {
+    val stall = a[0].toLong(); val conns = 16; val rate = 45e6 / conns; val secs = a[1].toInt()
+    val srv = ServerSocket(0, 64, InetAddress.getLoopbackAddress())
+    val end = System.nanoTime() + secs * 1_000_000_000L
+    val t0 = System.nanoTime()
+    thread(isDaemon = true) { while (true) { val s = srv.accept(); thread(isDaemon = true) {
+        s.sendBufferSize = 65536
+        val b = ByteArray(16384); var sent = 0L; val st = System.nanoTime()
+        try { while (true) { val due = ((System.nanoTime() - st) / 1e9 * rate).toLong()
+            if (sent < due) { s.getOutputStream().write(b); sent += b.size } else Thread.sleep(2) } } catch (_: Exception) {}
+    } } }
+    val stored = AtomicLong(); val got = AtomicLong()
+    val wb = FluxWriteBehind(24L * 1024 * 1024) { _, _, _, n ->
+        val t = (System.nanoTime() - t0) / 1_000_000L
+        val into = t % 20_000L
+        if (t > 19_000 && into < stall) Thread.sleep(stall - into)
+        stored.addAndGet(n.toLong())
+    }
+    repeat(conns) { thread(isDaemon = true) {
+        val s = Socket(); s.receiveBufferSize = 8 * 1024 * 1024; s.connect(srv.localSocketAddress)
+        val l = FluxLease(); val b = ByteArray(FluxWriteBehind.BLOCK); val i = s.getInputStream()
+        while (true) { val n = i.read(b); if (n < 0) break; got.addAndGet(n.toLong()); wb.put(l, 0, b, n) } } }
+    var pt = System.nanoTime(); var pb = 0L; var pg = 0L; var peak = 0.0; var gpeak = 0.0
+    val hist = ArrayList<Pair<Long, Long>>(); val wp = HashMap<Int, Double>(); val worst = HashMap<Int, Double>()
+    val shown = ArrayList<Int>()
+    while (System.nanoTime() < end) { Thread.sleep(500)
+        val now = System.nanoTime(); val b = stored.get(); val g = got.get(); val d = (now - pt) / 1_000_000L
+        val c = FluxSessionSpeed.current(b, pb, d); peak = maxOf(peak, c); gpeak = maxOf(gpeak, FluxSessionSpeed.current(g, pg, d))
+        shown.add((c / 1e6).toInt()); hist.add(now to b)
+        for (w in listOf(5, 10, 20)) { val o = hist.lastOrNull { now - it.first >= w * 990_000_000L } ?: continue
+            val r = (b - o.second) * 1e9 / (now - o.first) / 1e6; wp[w] = maxOf(wp[w] ?: 0.0, r); worst[w] = minOf(worst[w] ?: 1e9, r) }
+        pt = now; pb = b; pg = g }
+    println("stall $stall ms: average %.1f | Flux current peak %.0f | received-counter peak %.0f | window peak %s | window lowest %s".format(
+        stored.get() * 1e9 / (System.nanoTime() - t0) / 1e6, peak / 1e6, gpeak / 1e6,
+        wp.toSortedMap().entries.joinToString { "${it.key}s=%.0f".format(it.value) }, worst.toSortedMap().entries.joinToString { "${it.key}s=%.0f".format(it.value) }))
+    println("   shown each 0.5 s from 19 s: " + shown.drop(38).take(14))
+    System.exit(0)
+}

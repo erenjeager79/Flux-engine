@@ -324,3 +324,57 @@ Average MB/s in 90 s, the same conditions for both versions.
 - **In the simulator, two cases with much noise are 4% slower than 0.9.1** (L2n 20.3 to 19.5, L3n 16.4 to 15.8): there one or two connections are best, and 0.9.2 tests more of them sooner. The older profiles together did not change (0.01%).
 - Android's own signal value cannot be tested here. If a phone gives none, the column shows "-".
 - 0.9.2 has not run on a phone yet.
+
+## Version 0.9.3
+
+A new speed log, the signal on the screen, and five repairs of the 25 Dec evidence. Plan: `docs/prompts/FLUX-0.9.3-PLAN.md`.
+
+### The speed log
+
+- One reading each second instead of every five. Neighbouring rows that say the same become one row, so a log has at most 40 rows and 5,000 characters. Totals stay exact. A change of the speed, network or number of connections keeps its own row as long as there is room.
+- New: speed of each of the first and last ten seconds, every step of the start and of the end in ms, time to open a connection and to the first byte, traffic of other apps, data received but not stored, data of each connection, slowest and fastest second of each row.
+- New about the network: 5G alone or beside LTE, operator, SIM slot, roaming, Android's estimate, Wi-Fi band and signal.
+- Columns that say the same in every row are named once. An event is named once, with all its times.
+- Logs that were copied before are one line. A long press on the button copies everything.
+- The log is written to a file every 30 s, so it survives the end of the app.
+- Saved data of a continued download no longer counts as speed. Seconds without data now lower the average.
+- New permission `READ_BASIC_PHONE_STATE`, only to know the kind of the mobile network. Android grants it without a question.
+
+### The five repairs
+
+| Repair | Before | Now | Evidence |
+|---|---|---|---|
+| Wi-Fi + mobile data | Android refused every request, because two forbidden conditions were in it | Only the allowed ones. Roaming and a missing internet connection are checked in the answer, and the reason is on the screen | Android's source, tests. **Never run on a phone** |
+| Address by chance | With equal addresses a wrong decision in 34–100% of the runs | 0–5%, but **19–31% on a very uneven line**, above the limit of 10% of the plan | Simulated, 200 runs for each case |
+| Frequent changes of connections | 3.1 in a minute | 2.75, only 12% fewer. Weak lines 1% faster on average, worst case 1.2% slower | Simulated, 15 weak and 32 older cases |
+| Slow start | 256 KB over one connection before the others start | 8 KB | Real engine, slow local server, table below |
+| Slow end | See the table below | Small pieces are divided, a silent connection counts as stuck after 1 instead of 1.5 s, 6 instead of 3 second requests at once | Simulated, 60 runs for each case |
+
+**The price of the address repair:** an address that is really three times slower is now left in 75–100% of the runs instead of 100%, and later.
+
+Start, seconds until this much has arrived, mean of 3 runs:
+
+| Each connection | 0.9.2: 1 MiB | 0.9.3: 1 MiB | 0.9.2: 12 MiB | 0.9.3: 12 MiB |
+|---|---|---|---|---|
+| 60 KB/s, 300 ms | 8.2 | **5.1** | 55.2 | 52.0 |
+| 150 KB/s, 300 ms | 3.6 | **2.4** | 22.5 | 21.1 |
+
+End, seconds in which not all connections had work, mean (longest run), file of 1.5 GB:
+
+| Line | 0.9.2 | 0.9.3 |
+|---|---|---|
+| 10 MB/s, 16 uneven connections | 0.54 (0.82) | **0.37** (0.56) |
+| 10 MB/s, 8 connections, stops of 4 s | 0.69 (3.9) | **0.42** (3.9) |
+| Server with 0.6 MB/s for each connection | 1.54 (3.1) | **0.96** (1.9) |
+| 60 MB/s, even | 0.12 | 0.12 |
+
+### File safety, found while testing
+
+A test failed in about 4% of the runs, in 0.9.2 as well (11 of 300). If a server mixes two versions of a file without a version tag, Flux stopped correctly, but could save the parts as if they belonged together. Now such progress is marked, and only the user can start it again. After the change: 0 of 360.
+
+### Limits
+
+- **Nothing here has run on a phone yet.** The simulated ends are shorter than the one on the phone (about 7 s), so its cause may be another one.
+- The slow start on the phone was about 5 s with 0.1 MB/s. The repair explains it only if the server was slow at first.
+- "One save shortly before the end" was planned and is **not** included: there is no measurement that saving is slow. The log now measures it ("saved +… ms").
+- Whether Flux beats aria2 on a slow network is still unknown.

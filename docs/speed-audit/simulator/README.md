@@ -20,3 +20,11 @@ For 0.9.2, `tcp/`: the real engine and the TCP of Linux over a weak line between
 - `link2.c`: the line, with queue, delay, loss, a speed that follows a trace, and a limit or loss for each of four addresses. `srv.c`: the server.
 - `Cli.kt.txt`: runs the engine. `one2.sh`: one run, `matrix2.sh`: a list of runs. The paths in them are those of the laboratory.
 - `jump.trace`: 2 MB/s, and 30 MB/s after 50 s.
+
+For 0.9.3:
+
+- `equal-addresses/`: how often an address wins by chance.
+- `slow-server/`: a server that limits each connection.
+- `start-end/StartTime.kt.txt`: the real engine and a slow local server, time until 1, 4 and 12 MiB have arrived.
+- `start-end/Tail.kt.txt`: the last seconds of a file with uneven connections. `tailb.sh` compiles it with a copy of the scheduler in which `acquire()` does not wait, because the clock is simulated.
+- `speed-display/`: how the number on the screen follows the real speed.

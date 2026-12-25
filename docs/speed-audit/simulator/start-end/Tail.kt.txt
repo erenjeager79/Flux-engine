@@ -1,0 +1,42 @@
+package com.flux.engine
+import java.util.Random
+import kotlin.math.*
+/** The last seconds of a file: connections of very different speed share a line. */
+class TC { var l: FluxLease? = null; var ready = 0.0; var w = 1.0; var got = 0L; var carry = 0.0; var z = 0.0 }
+class TO(val total: Double, val tail: Double, val waste: Double, val maxTail: Double)
+fun tail(n: Int, line: Double, per: Double, spread: Double, tau: Double, sizeMb: Double, lat: Double, stuck: Double, seed: Long): TO {
+    val r = Random(seed); val clock = longArrayOf(1L); val size = (sizeMb * 1e6).toLong(); val dt = 0.02
+    val s = FluxScheduler(0L, size, n, n, false, { clock[0] })
+    val cs = List(n) { TC().also { it.z = r.nextGaussian() } }; val call = okhttp3.OkHttpClient().newCall(okhttp3.Request.Builder().url("https://a.b/").build())
+    var t = 0.0; var done = 0L; var waste = 0L; var tailAt = -1.0; val stall = DoubleArray(n)
+    while (done < size && t < 2000) {
+        t += dt; clock[0] = (t * 1e9).toLong() + 1
+        for (i in 0 until n) { val c = cs[i]; c.z += -c.z * dt / tau + sqrt(2 * dt / tau) * r.nextGaussian(); c.w = exp(spread * c.z)
+            if (stuck > 0 && r.nextDouble() < dt * stuck) stall[i] = t + 4.0
+            if (c.l != null && c.l!!.taken) c.l = null
+            if (c.l == null) { val l = s.tryAcquire(i); if (l != null) { c.l = l; c.got = 0; c.ready = t + lat; c.carry = 0.0; if (l.copyOf == null) { l.call = call } } } }
+        val on = cs.indices.filter { cs[it].l != null && t >= cs[it].ready && t >= stall[it] }
+        if (tailAt < 0 && cs.count { it.l != null } < n) tailAt = t
+        val sw = on.sumOf { cs[it].w }
+        for (i in on) { val c = cs[i]; val l = c.l!!; if (l.taken) { c.l = null; continue }; c.carry += min(per * c.w, line * c.w / sw) * 1e6 * dt; var b = c.carry.toLong(); c.carry -= b
+            if (l.copyOf != null) {
+                if (!s.isUseful(l)) { waste += c.got; s.dropCopy(l); c.l = null; continue }
+                c.got += b
+                if (c.got >= l.end - l.cursor) { val full = l.end - l.cursor; val x = s.takeOver(l); if (x == null) { waste += full } else { val m = x.remaining; waste += full - m; var q = m; while (q > 0) { val y = s.reserve(x, min(q, 1L shl 20).toInt()); if (y.second <= 0) break; q -= y.second; done += y.second; s.committed(x, y.second, done) }; s.complete(x) }; c.l = null }
+            } else { while (b > 0) { val y = s.reserve(l, min(b, 1L shl 20).toInt()); if (y.second <= 0) break; b -= y.second; done += y.second; s.committed(l, y.second, done) }
+                if (l.remaining <= 0) { s.complete(l); c.l = null } } }
+    }
+    return TO(t, if (tailAt < 0) 0.0 else t - tailAt, waste / 1e6, 0.0)
+}
+fun main() {
+    for ((name, a) in listOf(
+        "wifi 10 MB/s, 16 uneven" to doubleArrayOf(16.0, 10.0, 99.0, 0.6, 10.0, 0.15, 0.0),
+        "wifi 10 MB/s, 16 very uneven" to doubleArrayOf(16.0, 10.0, 99.0, 1.0, 25.0, 0.15, 0.0),
+        "wifi 10, 8 uneven, 4 s stalls" to doubleArrayOf(8.0, 10.0, 99.0, 0.6, 10.0, 0.15, 0.05),
+        "server 0.6 each, 16, very uneven" to doubleArrayOf(16.0, 99.0, 0.6, 1.0, 25.0, 0.3, 0.0),
+        "weak 3 MB/s, 4, uneven" to doubleArrayOf(4.0, 3.0, 99.0, 0.8, 10.0, 0.3, 0.02),
+        "fast 60, 16, even" to doubleArrayOf(16.0, 60.0, 99.0, 0.3, 5.0, 0.1, 0.0),
+        "fast 60, 16, uneven" to doubleArrayOf(16.0, 60.0, 99.0, 0.8, 10.0, 0.1, 0.0)))
+        for (mb in listOf(100.0, 1500.0)) { val x = (1L..60L).map { tail(a[0].toInt(), a[1], a[2], a[3], a[4], mb, a[5], a[6], it) }; val e = x.map { it.tail }.sorted()
+            println("%-34s %5.0f MB: total %7.2f s, end mean %.2f median %.2f 90%% %.2f worst %.2f s, again %.1f MB".format(name, mb, x.map { it.total }.average(), e.average(), e[30], e[54], e[59], x.map { it.waste }.average())) }
+}
