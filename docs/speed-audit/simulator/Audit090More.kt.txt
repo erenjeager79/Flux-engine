@@ -1,0 +1,31 @@
+import com.flux.engine.*
+import java.util.Random
+object More { @JvmStatic fun main(x: Array<String>) {
+    // E: fewer than the start is best
+    println("E) one connection is best (25), 2: 20, 4: 10, 8: 5, 16: 3, 32: 2; start 4, 10 min")
+    val f = { c: Int -> when { c <= 1 -> 25.0; c <= 2 -> 20.0; c <= 4 -> 10.0; c <= 8 -> 5.0; c <= 16 -> 3.0; else -> 2.0 } }
+    val r = Random(5)
+    println("   " + runs(drive(4, 600) { _, c -> f(c) * Math.exp(r.nextGaussian() * 0.2) }))
+    // F: network change keeps the count
+    val w = FluxWorkerSearch(4, 32); var t = 0
+    while (t < 60) { w.window(t * S, (t + 1) * S, w.target * 2e6, w.target, 0, true); t++ }
+    val a = w.target; w.networkChanged(t * S); println("F) before the network change $a, after it ${w.target}, known counts ${w.measured().size}")
+    // G: what would be remembered after the phone log
+    val m = listOf(FluxWorkerSearch.Measured(4, 22.6e6, 3.0), FluxWorkerSearch.Measured(8, 6.1e6, 35.0), FluxWorkerSearch.Measured(16, 9.2e6, 3.0))
+    println("G) remembered start after the log of the phone: ${FluxBestStart.of(m)}")
+    // H: collapse for everybody, recovery after 60 s: how long until good again
+    println("H) signal: 25 MB/s, from 20 s to 80 s only 3, then 25 again if at most 8 connections, else 8. start 4, noise 30%, 200 runs of 300 s")
+    val q = Random(6); var sum = 0.0; var best = 0.0; val end = HashMap<Int, Int>()
+    repeat(200) { val l = drive(4, 300) { s, c -> val v = (if (s in 20..79) 3.0 else if (c <= 8) 25.0 else 8.0) * Math.exp(q.nextGaussian() * 0.3); if (s >= 80) { sum += v; best += 25.0 * 1.046 }; v }; end.merge(l.last(), 1, Int::plus) }
+    println("   after the signal came back Flux had ${"%.0f".format(100 * sum / best)}% of the possible speed; count at the end: ${end.toSortedMap()}")
+    // I: normal: four strong profiles against best fixed
+    println("I) share of the best fixed count over 120 s, noise 40%, 300 runs, start 4")
+    val shapes = linkedMapOf<String, (Int) -> Double>(
+        "best with 1" to f,
+        "best with 2" to { c -> when { c == 1 -> 14.0; c <= 2 -> 20.0; c <= 4 -> 14.0; c <= 8 -> 9.0; c <= 16 -> 6.0; else -> 4.0 } },
+        "best with 4" to { c -> when { c == 1 -> 7.0; c == 2 -> 13.0; c <= 4 -> 20.0; c <= 8 -> 13.0; c <= 16 -> 8.0; else -> 5.0 } },
+        "best with 8" to { c -> when { c == 1 -> 4.0; c == 2 -> 8.0; c <= 4 -> 14.0; c <= 8 -> 20.0; c <= 16 -> 13.0; else -> 8.0 } },
+        "count does not matter" to { _ -> 3.0 })
+    for ((n, g) in shapes) { val z = Random(7); var got = 0.0; repeat(300) { drive(4, 120) { _, c -> (g(c) * Math.exp(z.nextGaussian() * 0.4)).also { v -> got += v } } }
+        println("   $n: ${"%.0f".format(100 * got / (300 * 120 * (1..32).maxOf { g(it) } * Math.exp(0.08)))}%") }
+} }

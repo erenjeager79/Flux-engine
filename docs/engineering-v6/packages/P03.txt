@@ -1,0 +1,580 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P03  title: FLUX BURST — STARTUP CRITICAL-PATH ENGINEERING, BLUEPRINT V6.0 (T01)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized (source was
+#           double-spaced, collapsed to single spacing). No content removed.
+# delivery note: P03 arrived with a second embedded copy starting mid-section 13;
+#           this file holds ONE canonical copy.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 03 ================
+
+FLUX BURST
+STARTUP CRITICAL-PATH ENGINEERING
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T01
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Minimize:
+- User initiation to first useful payload.
+- User initiation to first successfully written byte.
+- User initiation to productive parallel transfer.
+- User initiation to sustained useful throughput.
+- Total verified completion time.
+
+Preserve existing HTTP validation, resource identity, storage safety and cancellation guarantees.
+
+========================================================
+02. INVESTIGATE EXISTING STARTUP PATH
+========================================================
+
+Trace actual execution from the user's explicit action.
+
+Historically observed sequence:
+
+User action.
+Learning profile selection.
+Client selection.
+Engine creation.
+Temporary storage preparation.
+Initial range request.
+Response header validation.
+Initial response body transfer.
+Initial response completion.
+Parallel scheduler initialization.
+Parallel worker startup.
+Additional connections.
+Sustained transfer.
+
+Inspect whether the entire probe response body currently must complete before additional ranges can start.
+
+Measure every relevant stage before modifying behavior.
+
+Identify unnecessary sequential dependencies.
+
+Do not assume every sequential operation is unnecessary.
+
+========================================================
+03. PROPOSED STARTUP DEPENDENCY GRAPH
+========================================================
+
+At explicit initiation:
+
+A. Capture monotonic initiation timestamp.
+B. Validate URL and request policy.
+C. Prepare authorized request context.
+
+Where independent, overlap:
+- Destination capability inspection.
+- Temporary storage preparation.
+- Local profile lookup.
+- Reusable client selection.
+- Task registration.
+- Initial capability request preparation.
+
+Do not start conflicting storage operations.
+
+The initial useful range request should:
+- Authenticate correctly.
+- Follow safe redirects.
+- Request identity representation.
+- Request a bounded useful prefix.
+- Validate the final resource.
+- Validate actual 206 behavior.
+- Validate Content-Range.
+- Validate expected total size.
+- Establish acceptable resource identity.
+
+Initial response headers may establish that parallel downloading is eligible before the entire initial body has been consumed.
+
+Investigate allowing parallel activation at that point.
+
+========================================================
+04. HEADER-GATED PARALLEL ACTIVATION
+========================================================
+
+Existing conceptual behavior:
+
+Probe headers.
+Probe body fully consumed.
+Parallel worker startup.
+
+Proposed experimental behavior:
+
+Probe headers validated.
+Reserve exclusive prefix ownership.
+Prepare validated storage.
+Permit additional nonoverlapping worker ranges.
+Consume prefix concurrently with additional workers.
+
+Example:
+
+Resource size = 2 GiB.
+
+Initial requested prefix:
+[0, 262144)
+
+Additional parallel ownership begins at:
+[262144, 2147483648)
+
+The initial response remains solely responsible for the prefix unless its unfinished portion is safely reassigned.
+
+Never allow another worker to write inside a prefix with an unresolved reservation.
+
+Never count unreceived prefix bytes as progress.
+
+Never assume successful response headers prove successful body completion.
+
+========================================================
+05. REFERENCE KOTLIN RANGE MODEL
+========================================================
+
+The following is proposed reference Kotlin.
+
+Adapt it to actual repository types and coding conventions.
+
+Do not duplicate existing equivalent range structures.
+
+package com.flux.engine
+
+data class BurstInterval(
+    val startInclusive: Long,
+    val endExclusive: Long
+) {
+    init {
+        require(startInclusive >= 0L)
+        require(endExclusive >= startInclusive)
+    }
+
+    val length: Long
+        get() = endExclusive - startInclusive
+
+    val isEmpty: Boolean
+        get() = startInclusive == endExclusive
+
+    fun httpRange(): String {
+        require(!isEmpty)
+        return "bytes=$startInclusive-${endExclusive - 1L}"
+    }
+}
+
+data class BurstActivationPlan(
+    val prefix: BurstInterval,
+    val remaining: BurstInterval,
+    val totalWorkerBudget: Int,
+    val additionalWorkerBudget: Int
+) {
+    init {
+        require(!prefix.isEmpty)
+        require(prefix.startInclusive == 0L)
+        require(prefix.endExclusive == remaining.startInclusive)
+        require(totalWorkerBudget >= 1)
+        require(additionalWorkerBudget >= 0)
+        require(additionalWorkerBudget < totalWorkerBudget)
+    }
+}
+
+object BurstActivationPlanner {
+
+    fun plan(
+        totalBytes: Long,
+        validatedPrefixBytes: Long,
+        totalWorkerBudget: Int,
+        minimumAdditionalRangeBytes: Long
+    ): BurstActivationPlan {
+
+        require(totalBytes > 0L)
+        require(validatedPrefixBytes in 1L..totalBytes)
+        require(totalWorkerBudget in 1..16)
+        require(minimumAdditionalRangeBytes > 0L)
+
+        val remainingBytes = totalBytes - validatedPrefixBytes
+
+        val usefulAdditionalWorkers = remainingBytes / minimumAdditionalRangeBytes
+
+        val additionalWorkers = minOf(
+            usefulAdditionalWorkers,
+            (totalWorkerBudget - 1).toLong()
+        ).toInt()
+
+        return BurstActivationPlan(
+            prefix = BurstInterval(0L, validatedPrefixBytes),
+            remaining = BurstInterval(validatedPrefixBytes, totalBytes),
+            totalWorkerBudget = totalWorkerBudget,
+            additionalWorkerBudget = additionalWorkers
+        )
+    }
+}
+
+This planner only determines candidate ownership and worker eligibility.
+
+It does not authorize HTTP requests.
+It does not establish resource identity.
+It does not allocate leases.
+It does not establish durability.
+It must operate under existing scheduler/controller ownership guarantees.
+
+========================================================
+06. REFERENCE UNIT TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BurstActivationPlannerTest {
+
+    @Test
+    fun prefixAndRemainingAreExactlyAdjacent() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = 2147483648L,
+            validatedPrefixBytes = 262144L,
+            totalWorkerBudget = 8,
+            minimumAdditionalRangeBytes = 1048576L
+        )
+        assertEquals(plan.prefix.endExclusive, plan.remaining.startInclusive)
+        assertEquals(2147483648L, plan.prefix.length + plan.remaining.length)
+        assertEquals(7, plan.additionalWorkerBudget)
+    }
+
+    @Test
+    fun completePrefixNeedsNoAdditionalWorkers() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = 100L,
+            validatedPrefixBytes = 100L,
+            totalWorkerBudget = 16,
+            minimumAdditionalRangeBytes = 1L
+        )
+        assertTrue(plan.remaining.isEmpty)
+        assertEquals(0, plan.additionalWorkerBudget)
+    }
+
+    @Test
+    fun singleWorkerBudgetCannotLaunchExtraWorkers() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = 10000000L,
+            validatedPrefixBytes = 1024L,
+            totalWorkerBudget = 1,
+            minimumAdditionalRangeBytes = 1024L
+        )
+        assertEquals(0, plan.additionalWorkerBudget)
+    }
+
+    @Test
+    fun oneRemainingByteCanHaveOneEligibleOwner() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = 101L,
+            validatedPrefixBytes = 100L,
+            totalWorkerBudget = 16,
+            minimumAdditionalRangeBytes = 1L
+        )
+        assertEquals(1, plan.additionalWorkerBudget)
+        assertEquals("bytes=100-100", plan.remaining.httpRange())
+    }
+
+    @Test
+    fun tinyRemainderDoesNotWasteNewConnections() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = 262145L,
+            validatedPrefixBytes = 262144L,
+            totalWorkerBudget = 16,
+            minimumAdditionalRangeBytes = 1048576L
+        )
+        assertEquals(0, plan.additionalWorkerBudget)
+        assertEquals(1L, plan.remaining.length)
+    }
+
+    @Test
+    fun supportsOffsetsBeyondFourGiB() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = 10737418240L,
+            validatedPrefixBytes = 262144L,
+            totalWorkerBudget = 16,
+            minimumAdditionalRangeBytes = 1048576L
+        )
+        assertEquals(10737418240L, plan.remaining.endExclusive)
+        assertEquals("bytes=262144-10737418239", plan.remaining.httpRange())
+    }
+
+    @Test
+    fun supportsLongMaximumWithoutAdditionOverflow() {
+        val plan = BurstActivationPlanner.plan(
+            totalBytes = Long.MAX_VALUE,
+            validatedPrefixBytes = 262144L,
+            totalWorkerBudget = 16,
+            minimumAdditionalRangeBytes = 1L
+        )
+        assertEquals(Long.MAX_VALUE, plan.remaining.endExclusive)
+        assertEquals(15, plan.additionalWorkerBudget)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsPrefixBeyondResource() {
+        BurstActivationPlanner.plan(
+            totalBytes = 100L,
+            validatedPrefixBytes = 101L,
+            totalWorkerBudget = 4,
+            minimumAdditionalRangeBytes = 1L
+        )
+    }
+}
+
+These are proposed tests, not executed results.
+
+Add tests for zero and negative parameters, invalid worker budgets and empty interval HTTP conversion.
+
+========================================================
+07. NON-NEGOTIABLE INTEGRATION REQUIREMENTS
+========================================================
+
+The prefix is an active transfer lease.
+
+Count it against:
+- Per-task worker permits.
+- Per-host concurrency.
+- Global concurrency.
+- Buffer ownership.
+- Transport activity.
+- Cancellation tracking.
+
+Do not launch eight additional workers while already consuming a prefix if the total permitted budget is eight.
+
+The initial request and additional requests must use the same validated representation identity.
+
+Do not derive validatedPrefixBytes from the requested range length alone.
+
+Derive it from fully validated response metadata.
+
+Do not activate parallel mode if:
+- Response is HTTP 200.
+- Content-Range is malformed.
+- Total resource length is unknown.
+- Resource identity is unsuitable.
+- Response encoding is unsafe.
+- Redirect behavior is unacceptable.
+- Storage is unavailable.
+- Task generation is stale.
+- Task cancellation is pending.
+- Server backoff is active.
+- Required request authorization is unavailable.
+
+HTTP 200 should follow the validated full-response streaming path where appropriate.
+
+An empty file requires its own legitimate zero-byte handling outside this positive-length planner.
+
+When additionalWorkerBudget is zero, the remaining range must still be downloaded through a safe sequential continuation or another valid fallback.
+
+Never abandon a small remainder.
+
+========================================================
+08. PREFIX FAILURE RECOVERY
+========================================================
+
+If the prefix fails after additional workers start:
+
+1. Classify the failure.
+2. Determine whether resource identity remains valid.
+3. Identify exactly successfully written prefix bytes.
+4. Determine whether any positional writes are in flight.
+5. Release ownership only through scheduler coordination.
+6. Requeue only safe unfinished intervals.
+7. Preserve valid additional ranges when justified.
+
+If identity changes or cannot be established:
+- Invalidate the affected resource generation.
+- Cancel outstanding calls for that generation.
+- Stop all writers.
+- Reconcile reservations.
+- Discard incompatible coverage.
+- Restart through a validated safe path.
+
+Do not combine workers from different representations.
+
+Do not let asynchronous cancellation leave stale writers.
+
+========================================================
+09. STARTUP INSTRUMENTATION
+========================================================
+
+Use one monotonic origin.
+
+On Android prefer an appropriate monotonic elapsed clock.
+
+Inject clock behavior for deterministic local testing.
+
+Measure:
+
+initiatedNs
+requestPreparedNs
+firstCallStartedNs
+firstDnsStartedNs
+firstDnsFinishedNs
+firstConnectStartedNs
+firstConnectFinishedNs
+firstHeadersNs
+identityValidatedNs
+storageReadyNs
+firstPayloadNs
+firstSuccessfulWriteNs
+parallelActivationNs
+secondProductiveWorkerNs
+fourthProductiveWorkerNs
+eighthProductiveWorkerNs
+firstMiBWrittenNs
+firstTenMiBWrittenNs
+firstHundredMiBWrittenNs
+transferFinishedNs
+verificationFinishedNs
+publicationFinishedNs
+
+Unavailable milestones remain unavailable.
+
+Do not convert unavailable events into zero-duration measurements.
+
+Connection reuse may legitimately omit DNS and connection establishment events.
+
+Do not infer separate physical connections from worker counts.
+
+========================================================
+10. REQUIRED CONTROLLED INTEGRATION TESTS
+========================================================
+
+Use MockWebServer or equivalent controlled infrastructure.
+
+Test A:
+Initial response immediately returns valid 206 headers.
+Initial body transfer is deliberately delayed.
+Verify whether a permitted additional range request starts before the prefix body completes.
+
+Test B:
+Same resource with malformed Content-Range.
+No unsafe parallel activation permitted.
+
+Test C:
+Valid prefix response but subsequent workers receive different ETags.
+No mixed-version file may be published.
+
+Test D:
+Prefix fails following partial successful storage.
+Additional ranges remain committed only if identity and ownership guarantees remain valid.
+
+Test E:
+User cancels immediately after headers.
+No new generation starts.
+No leaked responses.
+No stale writes.
+
+Test F:
+Initial request receives HTTP 200.
+No duplicate full-file append.
+No inappropriate parallel activation.
+
+Test G:
+Workers receive 429 or 503 during activation.
+Respect global server backoff.
+Prevent delayed startup tasks from bypassing it.
+
+Test H:
+Storage initialization fails.
+Cancel or close outstanding responses.
+Preserve correct task state.
+
+Test I:
+Small remainder below parallel threshold.
+Complete the entire expected resource.
+
+Test J:
+Repeated randomized activation and cancellation ordering.
+Prove:
+No overlapping ownership.
+No missing ranges.
+No duplicate useful progress.
+No publication before complete verified coverage.
+
+All successful controlled resources must match their known contents and expected SHA-256.
+
+========================================================
+11. EXPERIMENTAL COMPARISON
+========================================================
+
+Compare:
+A. Existing sequential useful-prefix implementation.
+B. Header-gated parallel activation.
+C. Alternative safe initial prefix sizes.
+
+Candidate prefix sizes:
+16 KiB.
+32 KiB.
+64 KiB.
+128 KiB.
+256 KiB.
+512 KiB.
+
+Avoid testing every combination through expensive real-world downloads.
+
+Use controlled network conditions first.
+
+Evaluate:
+- Very low latency.
+- High latency.
+- Slow first response.
+- Slow initial response body.
+- Fast broadband.
+- Per-connection throttling.
+- Shared aggregate bandwidth.
+- Expensive TLS connection establishment.
+- HTTP/1.1.
+- HTTP/2.
+- Small resources.
+- Large resources.
+
+Retain improvements only when justified.
+
+========================================================
+12. ACCEPTANCE
+========================================================
+
+Correctness:
+No regression in existing HTTP or scheduler tests.
+No duplicate or missing ownership.
+No mixed-resource data.
+No incorrect successful completion.
+No cancellation or resource leaks.
+
+Performance:
+Measure startup and verified completion independently.
+
+Header-gated activation is a hypothesis.
+
+Reject it if complexity, error rates or completion performance are materially worse.
+
+Do not claim a speed improvement solely because additional requests started sooner.
+
+========================================================
+13. IMPLEMENTATION ORDER
+========================================================
+
+T01.01 Inspect actual startup dependency graph.
+T01.02 Add common initiation timestamp.
+T01.03 Add deterministic timing regression tests.
+T01.04 Establish existing startup baseline.
+T01.05 Implement validated activation planning.
+T01.06 Add range-planning tests.
+T01.07 Introduce coordinated prefix ownership.
+T01.08 Add delayed-prefix integration fixture.
+T01.09 Implement experimental header-gated activation.
+T01.10 Verify cancellation and identity failure.
+T01.11 Compare against baseline.
+T01.12 Retain, revise or reject using evidence.
+
+Apply the mandatory fourteen-step micro-task cycle to every implementation task.
+
+Do not replace the existing engine wholesale.
+
+================= END FLUX PACKAGE 03 =================

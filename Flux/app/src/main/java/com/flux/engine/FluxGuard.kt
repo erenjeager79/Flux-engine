@@ -11,10 +11,14 @@ data class IntegrityResult(
     val signature: String
 )
 
+/** The stored bytes are not the requested file, so discard them. */
+class FluxRejectedException(message: String) :
+    IOException(message)
+
 object FluxGuard {
 
     private const val BUFFER = 262144
-    private const val HEADER = 4096
+    const val HEADER = 4096
 
     private val hex =
         "0123456789abcdef".toCharArray()
@@ -67,7 +71,7 @@ object FluxGuard {
             text.startsWith("<script")
 
         if (html) {
-            throw IOException(
+            throw FluxRejectedException(
                 "HTML webpage received instead of file"
             )
         }
@@ -121,13 +125,13 @@ object FluxGuard {
             extension in setOf("mp4", "m4v", "m4a") &&
             !mp4
         ) {
-            throw IOException(
+            throw FluxRejectedException(
                 "Missing expected MP4 signature"
             )
         }
 
         if (extension == "apk" && !zip) {
-            throw IOException(
+            throw FluxRejectedException(
                 "Missing expected APK signature"
             )
         }
@@ -143,23 +147,50 @@ object FluxGuard {
         }
     }
 
+    /**
+     * Round 13 (Task 32): the publication expectation must
+     * be the server total captured at probe/open time,
+     * never the engine's own byte accounting — expecting
+     * `result.bytes` would bless a truncated transfer as
+     * complete (the engine grading its own homework).
+     * Both publication branches verify the WHOLE stored
+     * file, so the server total is the right expectation
+     * in fresh and resumed transfers alike. Falls back to
+     * the engine figure only when no server total exists
+     * (unknown-length response).
+     */
+    fun publicationExpectedSize(
+        serverTotalBytes: Long,
+        engineBytes: Long
+    ): Long =
+        if (serverTotalBytes > 0L) {
+            serverTotalBytes
+        } else {
+            engineBytes
+        }
+
     fun verify(
         input: InputStream,
         filename: String,
         expectedSize: Long,
         expectedHash: String,
         output: java.io.OutputStream? = null,
+
+        // The beginning that was read before. [input] continues there.
+        early: FluxEarlyHash.Part? = null,
         cancelled: () -> Boolean
     ): IntegrityResult {
 
-        val digest =
-            MessageDigest.getInstance("SHA-256")
+        val digest = early?.digest
+            ?: MessageDigest.getInstance("SHA-256")
 
         val buffer = ByteArray(BUFFER)
         val header = ByteArray(HEADER)
 
-        var bytes = 0L
-        var headerSize = 0
+        var bytes = early?.bytes ?: 0L
+        var headerSize = early?.header?.size ?: 0
+
+        early?.header?.copyInto(header)
 
         while (true) {
 
@@ -200,14 +231,14 @@ object FluxGuard {
                 expectedSize >= 0 &&
                 bytes > expectedSize
             ) {
-                throw IOException(
+                throw FluxRejectedException(
                     "Unexpected extra stored bytes"
                 )
             }
         }
 
         if (bytes != expectedSize) {
-            throw IOException(
+            throw FluxRejectedException(
                 "Integrity failure: incorrect file size"
             )
         }
@@ -224,6 +255,8 @@ object FluxGuard {
             expectedHash.isNotEmpty() &&
             !hash.equals(expectedHash, true)
         ) {
+            // Not a rejection of the stored bytes: the expected
+            // value may simply have been typed incorrectly.
             throw IOException(
                 "SHA-256 mismatch: file rejected"
             )

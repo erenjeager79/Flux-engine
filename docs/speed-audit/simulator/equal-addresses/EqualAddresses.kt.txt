@@ -1,0 +1,34 @@
+package com.flux.engine
+import okhttp3.Call
+import java.net.InetAddress
+import java.util.Random
+import kotlin.math.*
+class Cn(val addr: InetAddress, val at: Double, r: Random) : Call { var z = r.nextGaussian(); var end = 0.0; val key = Any() }
+/** Shared line. [speed] = quality of each address (1 = equal). Returns decisions, "slower" results, share of time with data on fewer than all. */
+class Res(val decided: Int, val slower: Int, val moves: Int, val mb: Double)
+fun one(seed: Long, n: Int, sigma: Double, tau: Double, noise: Double, secs: Int, q: List<Double>, perConn: Double, use: Boolean = true): Res {
+    var now = 0L; val r = Random(seed); val rt = FluxRoutes { now }
+    val ad = listOf("2606::1", "2606::2", "1.1.1.1", "1.1.1.2").map { InetAddress.getByName(it) }
+    var dec = 0; var slow = 0; var moves = 0; rt.onChange = { if ("clearly" in it) dec++; if ("slower" in it) slow++ }
+    val dt = 0.25; val a = exp(-dt / tau); var lz = 0.0; val la = exp(-dt / 20.0); var sum = 0.0
+    fun open(t: Double): Cn { val x = if (use) rt.order("h", ad, true)[0] else ad[r.nextInt(4)]; return Cn(x, t + 1.5, r).also { it.end = t + 15 + 10 * r.nextDouble() } }
+    val cs = MutableList(n) { open(0.0) }; val started = HashSet<Cn>()
+    var i = 0
+    while (i * dt < secs) { val t = i * dt; now = (t * 1e9).toLong() + 1
+        lz = la * lz + sqrt(1 - la * la) * r.nextGaussian(); val line = 10e6 * exp(noise * lz)
+        for (k in cs.indices) { val c = cs[k]; if (c.at <= t && started.add(c)) rt.opened(c.key, "h", c.addr, c)
+            if (t > c.end) { if (c in started) rt.closed(c.key)
+                if (use && rt.isLeaving("h", c.addr)) { cs[k] = open(t) } else if (c in started) { rt.opened(c.key, "h", c.addr, c); c.end = t + 20 } else c.end = t + 20 } }
+        val live = cs.filter { it in started }
+        for (c in live) c.z = a * c.z + sqrt(1 - a * a) * r.nextGaussian()
+        val w = live.map { exp(sigma * it.z) * q[ad.indexOf(it.addr)] }; val W = w.sum()
+        live.forEachIndexed { j, c -> val v = min(line * w[j] / max(W, 1e-9), perConn * w[j]); sum += v * dt; rt.received(c.key, (v * dt).toLong()) }
+        if (i % 2 == 0) { val l = rt.leaving(); if (l != null && use) { moves++; val k = cs.indexOf(l as Cn); rt.closed(l.key); cs[k] = open(t) } }
+        i++ }
+    return Res(dec, slow, moves, sum / secs / 1e6) }
+fun main() { for (n in listOf(8, 12)) for ((s, tau) in listOf(0.4 to 10.0, 0.6 to 10.0, 0.8 to 10.0, 0.6 to 25.0, 0.8 to 25.0)) {
+    val x = (0 until 300).map { one(it.toLong(), n, s, tau, 0.4, 160, listOf(1.0, 1.0, 1.0, 1.0), 1e12) }
+    println("$n connections, EQUAL addresses, unevenness $s for $tau s: runs with a wrong 'clearly faster' ${x.count { it.decided > 0 } / 3}%%, decisions per run %.1f, 'that was slower' %.1f, connections closed %.1f".format(x.map { it.decided }.average(), x.map { it.slower }.average(), x.map { it.moves }.average())) }
+  for (s in listOf(0.6, 0.8)) { val eq = listOf(1.0, 1.0, 1.0, 1.0)
+    val on = (0 until 300).map { one(it.toLong(), 8, s, 25.0, 0.4, 160, eq, 0.9e6).mb }.average(); val off = (0 until 300).map { one(it.toLong(), 8, s, 25.0, 0.4, 160, eq, 0.9e6, false).mb }.average()
+    println("speed set by each connection, equal addresses, unevenness $s: Flux %.2f, never moving %.2f MB/s (%.1f%%)".format(on, off, (on / off - 1) * 100)) } }

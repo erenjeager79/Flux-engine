@@ -1,0 +1,462 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P10  title: FLUX BENCH — SCIENTIFIC PERFORMANCE MEASUREMENT SYSTEM (T10)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 10 ================
+
+FLUX BENCH
+SCIENTIFIC PERFORMANCE MEASUREMENT SYSTEM
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T10
+
+========================================================
+01. PRIMARY PERFORMANCE METRIC
+========================================================
+
+VerifiedUsefulThroughput =
+    VerifiedUsefulFileBytes /
+    ElapsedTimeFromInitiationToUsablePublishedFile
+
+Include every required operation.
+
+For controlled benchmarks:
+Initiation begins at the explicit download action.
+Completion occurs only after relevant integrity checks and successful usable-file publication.
+
+Capture one consistent monotonic origin.
+
+On Android evaluate:
+SystemClock.elapsedRealtimeNanos()
+
+Use injectable monotonic clocks for local tests.
+
+Do not combine unrelated clock origins.
+
+Do not use wall-clock time for ordinary duration measurement.
+
+Device restart requires appropriate persisted timing semantics because elapsed realtime resets across reboot.
+
+========================================================
+02. SEPARATE ALL SPEED DEFINITIONS
+========================================================
+
+Expose:
+
+CURRENT USEFUL SPEED:
+Useful written byte delta over a rolling window.
+
+SMOOTHED LIVE SPEED:
+A stable display-oriented estimate.
+
+ACTIVE TRANSFER AVERAGE:
+Useful transfer bytes divided by eligible active time.
+
+END-TO-END AVERAGE:
+Verified useful bytes divided by complete elapsed time.
+
+PAYLOAD RATE:
+Application response-body bytes received per second.
+
+PEAK SUSTAINED SPEED:
+Highest qualified rolling observation over a specified window duration.
+
+Do not assign the same name to these quantities.
+
+For incomplete transfers, label useful throughput as provisional rather than verified completion performance.
+
+========================================================
+03. MEASUREMENT TIMELINE
+========================================================
+
+Record:
+Explicit action.
+Task registration.
+Resolution start.
+Request preparation.
+DNS.
+Connection initialization.
+TLS.
+Request headers.
+Response headers.
+First payload.
+First useful write.
+Second productive worker.
+Fourth productive worker.
+Eighth productive worker.
+First 1 MiB.
+First 10 MiB.
+First 100 MiB.
+25 percent.
+50 percent.
+75 percent.
+85 percent.
+90 percent.
+95 percent.
+99 percent.
+Transfer completion.
+Verification completion.
+Publication completion.
+
+Unknown total length must not generate fake percentage milestones.
+
+Missing events must remain unavailable.
+
+========================================================
+04. REFERENCE ROLLING RATE METER
+========================================================
+
+package com.flux.engine
+
+import java.util.ArrayDeque
+
+class FluxRollingRate(
+    private val windowNs: Long,
+    private val maximumSamples: Int = 128
+) {
+
+    init {
+        require(windowNs > 0L)
+        require(maximumSamples >= 2)
+    }
+
+    private data class Point(
+        val timeNs: Long,
+        val usefulBytes: Long
+    )
+
+    private val points = ArrayDeque<Point>()
+
+    @Synchronized
+    fun reset() {
+        points.clear()
+    }
+
+    @Synchronized
+    fun record(nowNs: Long, usefulBytes: Long) {
+
+        require(usefulBytes >= 0L)
+
+        val previous = points.peekLast()
+
+        if (previous != null) {
+            require(nowNs >= previous.timeNs)
+            require(usefulBytes >= previous.usefulBytes)
+
+            if (nowNs == previous.timeNs) {
+                points.removeLast()
+            }
+        }
+
+        points.addLast(Point(nowNs, usefulBytes))
+
+        while (points.size > 2) {
+
+            val first = points.removeFirst()
+            val second = points.peekFirst()
+
+            if (second != null && nowNs - second.timeNs >= windowNs) {
+                continue
+            }
+
+            points.addFirst(first)
+            break
+        }
+
+        while (points.size > maximumSamples) {
+            points.removeFirst()
+        }
+    }
+
+    @Synchronized
+    fun bytesPerSecond(): Double? {
+
+        if (points.size < 2) return null
+
+        val first = points.peekFirst() ?: return null
+        val last = points.peekLast() ?: return null
+
+        val elapsed = last.timeNs - first.timeNs
+
+        if (elapsed <= 0L) return null
+
+        val bytes = last.usefulBytes - first.usefulBytes
+
+        return bytes.toDouble() * 1_000_000_000.0 / elapsed.toDouble()
+    }
+
+    @Synchronized
+    fun observationDurationNs(): Long {
+
+        val first = points.peekFirst() ?: return 0L
+        val last = points.peekLast() ?: return 0L
+
+        return last.timeNs - first.timeNs
+    }
+}
+
+This reference meter uses bounded sample retention and an approximate rolling window.
+
+Feed it from a serialized monotonic sampling authority.
+
+Do not feed concurrently reordered cumulative counters directly from independent workers.
+
+Use a periodic sample even during inactivity so that displayed speed can decay to zero.
+
+Reset explicitly on incompatible generation changes.
+
+Use appropriate sampling frequency and maximum sample capacity for the configured window.
+
+For exact fixed-duration benchmark windows evaluate interpolation or dedicated bucket accounting.
+
+Do not accept a 100 ms startup burst as a sustained five-second peak.
+
+========================================================
+05. DISPLAY SPEED CONVENTIONS
+========================================================
+
+Support explicit unit conventions.
+
+Decimal:
+1 MB = 1,000,000 bytes.
+1 GB = 1,000,000,000 bytes.
+
+Binary:
+1 MiB = 1,048,576 bytes.
+1 GiB = 1,073,741,824 bytes.
+
+Network conversion:
+Mbps = BytesPerSecond * 8 / 1,000,000
+
+Example:
+50 MB/s = 400 Mbps.
+
+A transfer sustaining 50 MB/s for 60 seconds would receive approximately 3 GB in decimal units.
+
+A 1.87 GB transfer in 60 seconds corresponds to approximately 31.17 MB/s under decimal assumptions.
+
+Investigate whether competitor displays use:
+Rolling speed.
+Burst speed.
+Recent average.
+Lifetime average.
+Binary units.
+Different initialization origin.
+Received rather than committed bytes.
+
+Do not accuse another application of falsifying speed without evidence.
+
+========================================================
+06. REQUIRED PERFORMANCE WINDOWS
+========================================================
+
+Capture approximate useful rate for:
+0-1 second.
+0-5 seconds.
+5-10 seconds.
+10-20 seconds.
+20-30 seconds.
+30-60 seconds.
+
+Also record:
+Current rolling 1-second rate.
+Current rolling 5-second rate.
+Best qualified 5-second rate.
+Best qualified 10-second rate.
+Last 10 seconds of active transfer.
+First 10 MiB completion.
+First 100 MiB completion.
+
+Do not fabricate windows when the transfer is too short.
+
+Measure startup acceleration:
+TimeTo90PercentOfBestSustainedRate
+
+Define precisely how the sustained reference and first qualifying window are selected.
+
+Avoid misleading conclusions from short noisy samples.
+
+========================================================
+07. WORKER PRODUCTIVITY METRICS
+========================================================
+
+For each observation window:
+Target workers.
+Active workers.
+Productive workers.
+Workers awaiting headers.
+Workers between assignments.
+Workers waiting for storage.
+Workers in retry.
+Useful bytes.
+Payload bytes.
+Server backoff.
+Range turnaround.
+
+Compute:
+
+ProductiveWorkerRatio = ProductiveWorkerTime / ActiveWorkerTime
+
+AssignmentIdleRatio = EligibleUnassignedWorkerTime / EligibleWorkerTime
+
+Avoid dividing by zero.
+
+Do not classify intentional server backoff as scheduler starvation.
+
+========================================================
+08. BYTE ACCOUNTING
+========================================================
+
+Track separately:
+Response payload bytes observed.
+Bytes accepted for writing.
+Successfully written useful bytes.
+Durably checkpointed unique bytes.
+Verified useful bytes.
+Published useful bytes.
+Explicitly discarded payload.
+Retry payload.
+Duplicate payload where identifiable.
+
+Never equate response payload with wire bytes.
+
+Do not assume every difference between network payload and final file size can be attributed to duplication without examining failed attempts and fallback history.
+
+Maintain accounting across fallback generations.
+
+Do not reset lifetime network cost merely because useful progress restarted.
+
+========================================================
+09. BENCHMARK REPORT FORMAT
+========================================================
+
+Produce a redacted machine-readable report.
+
+Suggested fields:
+
+schemaVersion
+applicationVersion
+versionCode
+sourceCommit
+buildType
+deviceModelCategory
+androidApiLevel
+transport
+negotiatedProtocol
+requestedWorkers
+maximumAllowedWorkers
+peakActiveWorkers
+dominantProductiveWorkers
+workerHistory
+fileBytes
+payloadBytes
+discardedBytes
+verifiedBytes
+retryCount
+backoffDuration
+dnsDuration
+connectionDuration
+firstHeadersDuration
+firstPayloadDuration
+firstUsefulWriteDuration
+firstTenMiBDuration
+firstHundredMiBDuration
+transferDuration
+verificationDuration
+publicationDuration
+totalDuration
+averageEndToEndRate
+averageActiveRate
+bestFiveSecondRate
+bestTenSecondRate
+rangeCount
+rangeSizeDistribution
+tailSplitCount
+completionStatus
+integrityStatus
+errorCategory
+
+Never export sensitive URLs, private headers or tokens.
+
+Do not record unavailable metrics as measured zeros.
+
+========================================================
+10. COMPETITIVE TEST PROCEDURE
+========================================================
+
+Use permitted stable resources.
+
+Prefer:
+Known exact size.
+Known checksum.
+Reliable identity.
+Controlled range support.
+Repeatable server behavior.
+
+Compare FLUX and DMPro under equivalent conditions.
+
+Example ABBA order:
+A FLUX.
+B DMPro.
+B DMPro.
+A FLUX.
+
+Repeat blocks with randomized order where possible.
+
+Separate cold and warm trials.
+
+Only one active test download unless intentionally testing simultaneous tasks.
+
+Measure:
+Time from explicit initiation.
+Actual usable file availability.
+Exact final bytes.
+Checksum.
+Completion status.
+Failures.
+Relevant network changes.
+Thermal and storage conditions.
+
+Test progression:
+Small fixture validation.
+100 MB class.
+500 MB class.
+1 GB qualification.
+2 GB competitive comparison when permitted.
+5 GB sustained/thermal evaluation.
+10 GB endurance with owner approval.
+
+Do not waste mobile data on unnecessary exploratory runs before laboratory testing.
+
+Report median, dispersion and success rate.
+
+Do not report P95 based on an inadequate sample size without explicitly describing its limitations.
+
+========================================================
+11. REQUIRED TIMING TESTS
+========================================================
+
+Deterministic injected-clock testing:
+Zero elapsed duration.
+Repeated timestamp.
+Out-of-order samples.
+Unchanged progress.
+Long stalls.
+Rapid startup.
+Worker completion reordering.
+Pause and resume.
+Backoff.
+Fallback.
+Changed transfer generation.
+Cancelled task.
+Unsuccessful publication.
+Zero-length resource.
+Large Long counters.
+
+Ensure end-to-end measurement begins before learning, client selection and all other initialization.
+
+Ensure successful timing ends after actual publication.
+
+================= END FLUX PACKAGE 10 =================

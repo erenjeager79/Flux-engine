@@ -1,0 +1,21 @@
+package com.flux.engine
+import java.net.*
+val ips = listOf("2a02::1", "2a02::2", "1.1.1.1", "1.1.1.2").map { InetAddress.getByName(it) }
+class FluxNew(clock: () -> Long) : Side {
+    override val s = FluxScheduler(262144L, 200_000_000_000L, 4, 32, true, clock, fastStart = true)
+    val r = FluxRoutes(clock); val slow = FluxSlowConnections(); val rescue = FluxRescue(); val open = HashSet<Int>(); var tk = 0
+    init { rescue.onTest = { r.tryAnother() }; rescue.onFaster = { w -> r.follow(s.callOf(w)) } }
+    val log = ArrayList<String>()
+    override fun pick(id: Int) = ips.indexOf(r.order("h", ips, true).first())
+    override fun opened(id: Int, address: Int, call: okhttp3.Call) { if (open.add(id)) r.opened(id, "h", ips[address], call) else { r.closed(id); r.opened(id, "h", ips[address], call) } }
+    override fun received(id: Int, bytes: Long) { r.received(id, bytes) }
+    override fun closed(id: Int) { if (open.remove(id)) r.closed(id) }
+    override fun tick(nowNs: Long, cancel: (Int) -> Unit) {
+        val x = rescue.inspect(nowNs, s.connections(), s.recentlyLimited(), s.left()); s.repairing(rescue.busy)
+        x.forEach { cancel(it) }
+        if (!rescue.busy) { val c = r.leaving(); if (c != null) { val w = (0 until 32).firstOrNull { s.callOf(it) === c }; if (w != null) cancel(w) } 
+        else slow.inspect(nowNs / 1_000_000, s.workers(), s.recentlyLimited())?.let { cancel(it) } }
+    }
+    override fun note() = "pref " + (r.preferred("h")?.let { ips.indexOf(it).toString() } ?: "-") + " resc ${rescue.started}/${rescue.helped}"
+}
+fun flux(c: () -> Long, seed: Int): Side = FluxNew(c)

@@ -1,0 +1,16 @@
+package com.flux.engine
+import okhttp3.*
+import java.io.*
+import java.net.InetAddress
+import java.util.concurrent.TimeUnit
+fun main(a: Array<String>) { // secs workers(0=auto) out start [verbose]
+    val secs = a[0].toInt(); val w = a[1].toInt(); val f = File(a[2]); val start = a[3].toInt(); val naddr = a[4].toInt()
+    val adr = (1..naddr).map { InetAddress.getByName("10.9.0.$it") }
+    val choice = FluxAddressChoice("big.example", 8099, object : Dns { override fun lookup(hostname: String) = adr })
+    val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES)).dns(choice).addNetworkInterceptor(choice).build()
+    val e = FluxEngine(client, start, maximumAuto = 32, adjustableFrom = 1L shl 28, writeBehind = 24L shl 20, routes = choice.routes)
+    e.onEvent = { println("E %.1f $it".format(e.downloaded.get() / 1e6)) }; choice.routes.onChange = { println("E $it") }
+    Thread { var last = 0L; for (i in 1..secs) { Thread.sleep(1000); val d = e.downloaded.get(); println("C $i %.2f ${e.workerLimit} ${e.activeWorkers.get()} ${e.silentConnections}".format((d - last) / 1e6)); last = d }
+        println("G %.1f".format(last / 1e6)); println("M " + e.measured.joinToString { "${it.workers}:%.1f/%.0fs".format(it.bytesPerSecond / 1e6, it.seconds) }); println("A " + choice.report()); f.delete(); System.out.flush(); Runtime.getRuntime().halt(0) }.start()
+    RandomAccessFile(f, "rw").use { x -> x.setLength(0); try { e.download(Request.Builder().url("http://big.example:8099/f").build(), w) { _, _ -> x.channel } } catch (t: Throwable) { println("X $t") } }
+}

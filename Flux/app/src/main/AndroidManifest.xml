@@ -2,6 +2,25 @@
 
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <!-- Only for the switch "Also use mobile data". -->
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
+
+    <!-- Only the kind of the mobile network (5G alone or beside LTE),
+         for the speed log. Android grants it without a question. It
+         gives no phone number, no IMEI and no place. -->
+    <uses-permission android:name="android.permission.READ_BASIC_PHONE_STATE"/>
+
+    <!-- F4.7 (P14): foreground-service execution host. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
+    <!-- F4.9 (P14 SS13): boot receiver only reconciles
+         persisted state; it never starts foreground work. -->
+    <!-- Only while a download moves data; see FluxHostPolicy. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
+
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
 
     <application
         android:label="FLUX Stability"
@@ -11,6 +30,7 @@
 
         <activity
             android:name="com.flux.engine.MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true">
 
             <intent-filter>
@@ -18,7 +38,46 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
 
+            <!-- F5.5 (P16 SS10): shared text intake.
+                 ACTION_SEND text/plain only; content is
+                 validated as HTTPS URLs by FluxPasteParser
+                 before anything is enqueued or started. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:name="android.mimeType" android:mimeType="text/plain"/>
+            </intent-filter>
+
         </activity>
+
+        <!-- P16 hosting step: Compose downloads list,
+             reached from the legacy UI. Launcher flips
+             after owner round-7 retest. -->
+        <activity
+            android:name="com.flux.engine.FluxDownloadsActivity"
+            android:exported="false"/>
+
+        <service
+            android:name="com.flux.engine.FluxTransferService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync"/>
+
+        <!-- Its own alarm during a download without data. -->
+        <receiver
+            android:name="com.flux.engine.FluxWakeReceiver"
+            android:exported="false"/>
+
+        <receiver
+            android:name="com.flux.engine.FluxBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.QUICKBOOT_POWERON"/>
+            </intent-filter>
+
+        </receiver>
 
     </application>
 

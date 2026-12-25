@@ -1,0 +1,28 @@
+package com.flux.engine
+import java.util.Random
+import kotlin.math.*
+const val S = 1_000_000_000L
+// speed with n connections -> MB/s ; noise: correlated log-normal
+fun run(start: Int, max: Int, secs: Int, noise: Double, seed: Long, f: (Int) -> Double): Triple<Double, Int, Int> {
+    val r = Random(seed); val w = FluxWorkerSearch(start, max); var z = r.nextGaussian(); var sum = 0.0; var reach = -1
+    val best = f(max); var n = start; var fresh = 0
+    for (i in 0 until secs) { z = 0.7 * z + sqrt(1 - 0.49) * r.nextGaussian()
+        val t = w.target; val opening = if (t > n) t - n else 0
+        val v = f(n) * exp(noise * z - noise * noise / 2); sum += v
+        if (reach < 0 && f(t) >= best * 0.9) reach = i
+        w.window(i * S, (i + 1) * S, v * 1e6, n, opening, true)
+        n = t }
+    return Triple(sum / secs, reach, w.target) }
+fun main() {
+    fun show(name: String, max: Int, secs: Int, noise: Double, others: List<Int>, f: (Int) -> Double) {
+        val a = (0 until 200).map { run(4, max, secs, noise, it.toLong(), f) }
+        val t = a.map { if (it.second < 0) secs else it.second }.sorted()
+        println("%-52s noise %2.0f%% %4d s: Flux %.2f | fixed %s | 90%% after median %d s, never %d%%".format(name, noise * 100, secs, a.map { it.first }.average(),
+            others.joinToString { "$it=%.2f".format(f(it)) }, t[100], a.count { it.second < 0 } / 2)) }
+    for (nz in listOf(0.0, 0.2, 0.4)) for (sec in listOf(60, 300)) {
+        show("server 0.3 MB/s per connection, max 32", 32, sec, nz, listOf(1, 4, 8, 16, 32)) { min(it * 0.3, 40.0) }
+        show("server 0.3 per connection, max 8 (file < 1 GB)", 8, sec, nz, listOf(8, 16, 32)) { min(it * 0.3, 40.0) }
+        show("server 1.0 per connection, line 20, max 32", 32, sec, nz, listOf(4, 16)) { min(it * 1.0, 20.0) }
+        show("shared line: always 3 MB/s", 32, sec, nz, listOf(1, 4)) { 3.0 }
+        show("weak: share against other users 1-e^-n/6 of 6", 32, sec, nz, listOf(1, 4, 8, 16)) { 6 * (1 - exp(-it / 6.0)) }
+    } }

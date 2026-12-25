@@ -1,0 +1,25 @@
+package big
+import java.net.*
+import java.util.concurrent.atomic.AtomicLong
+val PAT = ByteArray(1_000_003) { (1 + (it * 31L + it / 257) % 251).toByte() }
+val SIZE = 6_000_000_000L
+fun main(a: Array<String>) {
+    val sent = AtomicLong(0); val nextBreak = AtomicLong(150_000_000L); val breaks = AtomicLong(0); val t0 = System.nanoTime(); val start = AtomicLong(0)
+    val perConn = a[0].toDouble() * 1e6
+    for (n in 1..4) Thread {
+        val ss = ServerSocket(8099, 100, InetAddress.getByName("127.0.0.$n"))
+        while (true) { val s = ss.accept(); Thread { try { s.tcpNoDelay = true; val i = s.getInputStream().bufferedReader(); val o = s.getOutputStream()
+            while (true) { var from = 0L; var to = SIZE - 1; var range = false; val first = i.readLine() ?: break
+                while (true) { val l = i.readLine() ?: return@Thread; if (l.isEmpty()) break; if (l.startsWith("Range:", true)) { range = true; val x = l.substringAfter('=').split('-'); from = x[0].trim().toLong(); if (x[1].isNotBlank()) to = x[1].trim().toLong() } }
+                start.compareAndSet(0, System.nanoTime())
+                val len = to - from + 1
+                o.write("HTTP/1.1 ${if (range) "206 Partial Content" else "200 OK"}\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: $len\r\n${if (range) "Content-Range: bytes $from-$to/$SIZE\r\n" else ""}\r\n".toByteArray())
+                var p = from; val b0 = System.nanoTime(); var mine = 0L
+                while (p <= to) { val off = (p % PAT.size).toInt(); val c = minOf(65536L, to - p + 1, (PAT.size - off).toLong()).toInt(); o.write(PAT, off, c); p += c; mine += c
+                    val slow = n == 1 && System.nanoTime() - start.get() > 15e9
+                    val all = sent.addAndGet(c.toLong()); val nb = nextBreak.get()
+                    if (all >= nb && nextBreak.compareAndSet(nb, nb + 150_000_000L)) { breaks.incrementAndGet(); s.setSoLinger(true, 0); s.close(); return@Thread }
+                    if (slow) Thread.sleep(65) else { val due = mine / perConn * 1e9 - (System.nanoTime() - b0); if (due > 2e6) Thread.sleep((due / 1e6).toLong()) } }
+                o.flush() } } catch (e: Exception) {} finally { runCatching { s.close() } } }.start() }
+    }.start()
+}

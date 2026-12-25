@@ -1,0 +1,410 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P07  title: FLUX TRANSPORT — CONNECTION, HTTP AND NETWORK PERFORMANCE ENGINEERING (T07)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 07 ================
+
+FLUX TRANSPORT
+CONNECTION, HTTP AND NETWORK PERFORMANCE ENGINEERING
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T07
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Maximize productive network throughput while minimizing:
+- DNS delays.
+- Connection establishment.
+- TLS initialization.
+- Unnecessary requests.
+- Connection churn.
+- Worker starvation.
+- Protocol-specific bottlenecks.
+- Retry amplification.
+- Resource leaks.
+
+Preserve HTTP correctness and resource identity.
+
+========================================================
+02. INVESTIGATE TRANSPORT REALITY
+========================================================
+
+Inspect existing OkHttp configuration and execution.
+
+Distinguish:
+Logical workers.
+HTTP requests.
+Queued requests.
+Running calls.
+Physical TCP connections.
+HTTP/2 multiplexed streams.
+Connection attempts.
+Successfully acquired connections.
+Reused connections.
+Negotiated protocol.
+
+Never assume these quantities are equal.
+
+Existing FLUX historically used synchronous:
+Call.execute()
+
+OkHttp Dispatcher asynchronous request limits do not control synchronous execute() worker concurrency in the same manner as enqueue().
+
+Inspect actual library version and source.
+
+Avoid ineffective optimization through arbitrary Dispatcher configuration.
+
+The scheduler must own explicit concurrency limits where synchronous execution is used.
+
+========================================================
+03. TRANSPORT COMPARISON MATRIX
+========================================================
+
+Investigate supported configurations:
+
+A. HTTP/1.1 single productive connection.
+B. HTTP/1.1 multiple independently productive connections.
+C. Negotiated HTTP/2 multiplexing.
+D. Negotiated HTTP/2 with different stream counts.
+E. Learned protocol configuration.
+F. Cronet HTTP/3 in later experimental development.
+
+Do not assume HTTP/2 is faster merely because it is newer.
+
+Do not assume HTTP/1.1 is universally better because of previous FLUX measurements.
+
+Consider:
+- Shared congestion control.
+- Server-specific behavior.
+- Higher latency.
+- Stream competition.
+- Per-connection capacity.
+- Connection initialization cost.
+- Existing connection reuse.
+- Server limits.
+- Network changes.
+
+Do not manufacture multiple HTTP/2 connection pools without demonstrated justification.
+
+========================================================
+04. CLIENT AND CONNECTION REUSE
+========================================================
+
+Inspect whether the application creates new clients, connection pools or unnecessary executors per transfer.
+
+Prefer long-lived appropriately configured clients.
+
+Reuse compatible OkHttp components where safe.
+
+Preserve distinct experimental configurations when needed for meaningful protocol comparisons.
+
+Remember:
+ConnectionPool maximum idle connections is not the same as active connection concurrency.
+
+Do not set connection pool limits to enormous values without measurement.
+
+Do not evict the connection pool after every file.
+
+Do not intentionally preserve unusable connections following network changes.
+
+Benchmark cold and warm client behavior separately.
+
+========================================================
+05. COMMON TRANSPORT CONTRACT
+========================================================
+
+Proposed reference interface.
+
+Adapt to actual architecture.
+
+package com.flux.engine
+
+import java.io.Closeable
+
+data class FluxHttpRequest(
+    val url: String,
+    val headers: List<Pair<String, String>>,
+    val rangeStart: Long?,
+    val rangeEndExclusive: Long?
+) {
+    init {
+        require((rangeStart == null) == (rangeEndExclusive == null))
+        if (rangeStart != null && rangeEndExclusive != null) {
+            require(rangeStart >= 0L)
+            require(rangeEndExclusive > rangeStart)
+        }
+    }
+
+    override fun toString(): String = "FluxHttpRequest(redacted)"
+}
+
+interface FluxTransportCall : Closeable {
+    fun execute(): FluxTransportResponse
+    fun cancel()
+}
+
+interface FluxTransportResponse : Closeable {
+    val statusCode: Int
+    val negotiatedProtocol: String
+    val effectiveUrl: String
+    fun headers(name: String): List<String>
+    fun read(buffer: ByteArray, offset: Int, length: Int): Int
+}
+
+interface FluxHttpTransport {
+    fun createCall(request: FluxHttpRequest): FluxTransportCall
+}
+
+Contract requirements:
+- Streaming responses.
+- Read returns -1 only at EOF.
+- Explicit cancellation.
+- Deterministic response cleanup.
+- Safe sensitive-header ownership.
+- No implicit scheduler decisions.
+- No full-response buffering.
+- No logging of private request data.
+
+This blocking interface is an initial compatibility option for the existing worker engine.
+
+Evaluate a suspending or bounded asynchronous streaming contract before Cronet integration.
+
+Never block Cronet callback threads awaiting consumers.
+
+Never perform blocking network operations on the UI thread.
+
+Coroutines must propagate cancellation to actual calls.
+
+========================================================
+06. HTTP RANGE VALIDATION
+========================================================
+
+For a bounded requested interval:
+[startInclusive, endExclusive)
+
+Expected HTTP header:
+Range: bytes=startInclusive-(endExclusive-1)
+
+Use identity representation where appropriate.
+
+Validate:
+- Status code.
+- Content-Range syntax.
+- Returned start.
+- Returned end.
+- Total resource length.
+- Declared payload length where available.
+- Resource validator.
+- Final effective URL under identity policy.
+- Representation encoding.
+
+Never use Accept-Ranges as proof of working ranges.
+
+Reference strict parser for satisfied byte ranges:
+
+package com.flux.engine
+
+data class FluxSatisfiedRange(
+    val start: Long,
+    val endExclusive: Long,
+    val total: Long
+)
+
+object FluxContentRangeParser {
+
+    private val pattern = Regex(
+        """bytes[ \t]+([0-9]+)-([0-9]+)/([0-9]+)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun parse(value: String): FluxSatisfiedRange? {
+
+        if (value.length > 128) return null
+
+        val match = pattern.matchEntire(value.trim()) ?: return null
+
+        val start = match.groupValues[1].toLongOrNull() ?: return null
+        val endInclusive = match.groupValues[2].toLongOrNull() ?: return null
+        val total = match.groupValues[3].toLongOrNull() ?: return null
+
+        if (total <= 0L) return null
+        if (endInclusive < start) return null
+        if (endInclusive >= total) return null
+
+        return FluxSatisfiedRange(start, endInclusive + 1L, total)
+    }
+}
+
+This parser deliberately handles only satisfied ranges with known total length.
+
+Handle unsatisfied 416 Content-Range separately.
+
+Do not weaken validation merely to accept more servers.
+
+========================================================
+07. ERROR CLASSIFICATION
+========================================================
+
+Use a typed error model.
+
+Suggested categories:
+
+USER_CANCELLED
+TASK_PAUSED
+STALE_GENERATION
+NETWORK_UNAVAILABLE
+TRANSIENT_NETWORK
+SERVER_BACKOFF
+RESOURCE_CHANGED
+RANGE_UNSUPPORTED
+INVALID_RESPONSE
+AUTHORIZATION_REQUIRED
+STORAGE_FULL
+STORAGE_PERMISSION
+STORAGE_IO
+INTEGRITY_FAILURE
+TLS_FAILURE
+RETRY_EXHAUSTED
+INTERNAL_FAILURE
+
+Do not classify every IOException as retryable.
+
+Examples:
+
+HTTP 429:
+Respect Retry-After and reduce pressure.
+
+HTTP 503:
+Respect applicable Retry-After and transient policy.
+
+HTTP 416:
+Revalidate current resource size and identity.
+
+HTTP 200 during range resume:
+Never append the complete representation to partial data.
+
+HTTP 401/403:
+Avoid blind retry loops.
+
+TLS validation failure:
+Never disable certificate validation.
+
+User cancellation:
+Never consume network retry budget.
+
+Internal generation cancellation:
+Never misrepresent as ordinary server failure.
+
+Preserve original exception causes.
+
+========================================================
+08. RETRY AMPLIFICATION PROTECTION
+========================================================
+
+Maintain separate budgets for:
+Individual request attempts.
+Range recovery.
+Task-wide retries.
+Repeated server backoff.
+Total elapsed recovery time.
+
+A task with 16 workers must not independently generate 16 retry storms after one host-wide throttle event.
+
+Coordinate server backoff centrally.
+
+The longest applicable active deadline wins.
+
+Do not shorten Retry-After because a local retry strategy prefers a shorter maximum delay.
+
+If the requested delay exceeds policy limits, persist a waiting state or report the condition rather than retrying earlier.
+
+Use bounded exponential backoff with jitter for suitable transient failures.
+
+Never retry nonrecoverable HTTP or integrity problems without establishing a valid recovery path.
+
+========================================================
+09. TRANSPORT TIMING
+========================================================
+
+Collect request-level metrics through supported OkHttp EventListener callbacks and actual body events.
+
+Capture where available:
+DNS duration.
+Connection attempt duration.
+TLS duration.
+Request headers duration.
+Response headers latency.
+First useful payload latency.
+Connection acquisition.
+Connection release.
+Protocol.
+Response status.
+Payload bytes.
+Cancellation reason.
+Exception category.
+
+Connection attempts may include failed attempts.
+
+Acquisition events are not proof of new connections.
+
+Connection identity observability should be bounded and scoped appropriately.
+
+Avoid retaining unlimited connection references.
+
+Never fabricate unavailable wire-level measurements.
+
+========================================================
+10. NETWORK PERFORMANCE EXPERIMENTS
+========================================================
+
+Compare:
+Cold single HTTP/1.1.
+Warm single HTTP/1.1.
+HTTP/1.1 fixed 4.
+HTTP/1.1 fixed 8.
+HTTP/1.1 fixed 16.
+Negotiated HTTP/2 fixed configurations.
+Existing AUTO.
+New AUTO.
+Learned AUTO.
+
+Test controlled conditions including:
+Per-connection capacity.
+Aggregate capacity.
+Short RTT.
+Long RTT.
+Connection reset.
+Slow headers.
+Slow response body.
+Connection reuse.
+Range rejection.
+Identity replacement.
+Server throttling.
+Network transition.
+
+Measure verified end-to-end completion.
+
+Do not attempt to circumvent server limits, access controls or explicit request restrictions.
+
+========================================================
+11. OFFICIAL RESEARCH
+========================================================
+
+Inspect actual supported APIs and implementation:
+
+https://github.com/square/okhttp
+https://square.github.io/okhttp/
+https://developer.android.com/develop/connectivity/cronet
+https://www.rfc-editor.org/rfc/rfc9110
+https://www.rfc-editor.org/rfc/rfc9111
+https://www.rfc-editor.org/rfc/rfc9113
+
+Record relevant findings and exact dependency versions.
+
+Never claim research that was not performed.
+
+================= END FLUX PACKAGE 07 =================

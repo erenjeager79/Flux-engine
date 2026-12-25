@@ -1,0 +1,19 @@
+package com.flux.engine
+import java.net.*
+val ips = listOf("2a02::1", "2a02::2", "1.1.1.1", "1.1.1.2").map { InetAddress.getByName(it) }
+class Flux090(clock: () -> Long) : Side {
+    override val s = FluxScheduler(262144L, 200_000_000_000L, 4, 32, true, clock, fastStart = true)
+    val a = FluxAddressChoice("h", 443, object : okhttp3.Dns { override fun lookup(hostname: String) = ips }, nanoTime = clock, connects = { _, _ -> true })
+    val slow = FluxSlowConnections(); val kinds = HashMap<Int, Any>(); val open = HashSet<Int>()
+    fun f(n: String) = FluxAddressChoice::class.java.getDeclaredField(n).also { it.isAccessible = true }
+    val four = f("old").get(a); val six = f("new").get(a)
+    val rec = FluxAddressChoice::class.java.declaredMethods.first { it.name.startsWith("received") }.also { it.isAccessible = true }
+    fun ch(o: Any, d: Int) { val c = o.javaClass; c.getMethod("update").also { it.isAccessible = true }.invoke(o); c.getDeclaredField("open").also { it.isAccessible = true }.let { it.setInt(o, it.getInt(o) + d) } }
+    override fun pick(id: Int) = ips.indexOf(a.lookup("h").first())
+    override fun opened(id: Int, address: Int, call: okhttp3.Call) { val k = if (address < 2) six else four; if (open.add(id)) { kinds[id] = k; ch(k, 1) } }
+    override fun received(id: Int, bytes: Long) { rec.invoke(a, kinds[id], bytes) }
+    override fun closed(id: Int) { if (open.remove(id)) ch(kinds[id]!!, -1) }
+    override fun tick(nowNs: Long, cancel: (Int) -> Unit) { slow.inspect(nowNs / 1_000_000, s.workers(), s.recentlyLimited())?.let { cancel(it) } }
+    override fun note() = "route " + when (a.result) { null -> "none"; true -> "6"; else -> "4" }
+}
+fun flux(c: () -> Long, seed: Int): Side = Flux090(c)

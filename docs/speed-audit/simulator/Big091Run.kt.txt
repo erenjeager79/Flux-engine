@@ -1,0 +1,21 @@
+package com.flux.engine
+import okhttp3.*
+import java.io.*
+import java.net.InetAddress
+import java.util.concurrent.TimeUnit
+fun main(a: Array<String>) {
+    val adr = (1..4).map { InetAddress.getByName("127.0.0.$it") }; val f = File("/tmp/jt/big-${a[0]}.bin")
+    val choice = FluxAddressChoice("big.example", 8099, object : Dns { override fun lookup(hostname: String) = adr })
+    val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES)).dns(choice).addNetworkInterceptor(choice).build()
+    val e = mk(client, choice); val t0 = System.nanoTime(); fun t() = (System.nanoTime() - t0) / 1e9
+    var peak = 0L; var curve = StringBuilder(); var done = false
+    Thread { var last = 0L; var n = 0; while (!done) { Thread.sleep(500); System.gc().let { }; val r = Runtime.getRuntime(); peak = maxOf(peak, r.totalMemory() - r.freeMemory()); if (++n % 4 == 0) { val d = e.downloaded.get(); curve.append("%.0f:%d/%.0f ".format(t(), e.workerLimit, (d - last) / 2e6)); last = d } } }.also { it.isDaemon = true }.start()
+    Thread { while (e.downloaded.get() < 3_500_000_000L) Thread.sleep(5); e.pause(); Thread.sleep(3000); e.resume(); while (e.downloaded.get() < 4_500_000_000L) Thread.sleep(5); choice.networkChanged(); e.networkChanged() }.also { it.isDaemon = true }.start()
+    RandomAccessFile(f, "rw").use { x -> x.setLength(0); e.download(Request.Builder().url("http://big.example:8099/f").build(), 0) { _, _ -> x.channel }; done = true }
+    val s = t(); val os = java.lang.management.ManagementFactory.getOperatingSystemMXBean() as com.sun.management.OperatingSystemMXBean
+    println("${a[0]}: %.1f s, cpu %.1f s, heap peak %d MB, retries %d, payload %.1f MB extra, requests %d".format(s, os.processCpuTime / 1e9, peak / 1000000, e.retries.get(), (e.metrics.payloadBytes.get() - 6e9) / 1e6, e.metrics.rangeRequests.get()))
+    println("  $curve"); println("  " + choice.report())
+    val pat = ByteArray(1_000_003) { (1 + (it * 31L + it / 257) % 251).toByte() }; var p = 0L; var bad = 0L; val b = ByteArray(1_000_003)
+    DataInputStream(BufferedInputStream(FileInputStream(f), 1 shl 20)).use { i -> while (p < 6_000_000_000L) { val c = minOf(b.size.toLong(), 6_000_000_000L - p).toInt(); i.readFully(b, 0, c); if (java.util.Arrays.mismatch(b, 0, c, pat, 0, c) >= 0) bad++; p += c } }
+    println("  length ${f.length()}, wrong blocks $bad"); f.delete(); System.exit(0)
+}

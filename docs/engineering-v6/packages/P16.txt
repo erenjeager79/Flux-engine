@@ -1,0 +1,1103 @@
+================ BEGIN FLUX PACKAGE 16 ================
+
+FLUX INTERFACE
+
+PROFESSIONAL ANDROID USER EXPERIENCE
+
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+
+T17 + T18
+
+========================================================
+
+01. OBJECTIVE
+
+========================================================
+
+Create a lightweight, professional, responsive Android
+
+download manager interface.
+
+The interface must make FLUX practical for everyday use
+
+without compromising download performance.
+
+The interface is a client of the engine.
+
+It must not own active downloads.
+
+The application must remain functional when:
+
+The Activity is recreated.
+
+The screen rotates.
+
+The user navigates between screens.
+
+The application goes into the background.
+
+A notification action changes the task state.
+
+========================================================
+
+02. DESIGN SYSTEM
+
+========================================================
+
+Use Kotlin and Jetpack Compose Material 3.
+
+Original color palette:
+
+Background:
+
+#090B10
+
+Cards:
+
+#151922
+
+Primary:
+
+#4388FF
+
+Current speed:
+
+#42D6A4
+
+Primary text:
+
+#F1F5F9
+
+Secondary text:
+
+#97A5BC
+
+Additional proposed semantic colors:
+
+Warning:
+
+#F5B942
+
+Error:
+
+#FF647C
+
+Completed:
+
+#42D6A4
+
+Use adequate contrast and accessibility semantics.
+
+Design characteristics:
+
+Professional.
+
+Dark.
+
+Minimal.
+
+Information-dense without clutter.
+
+Comfortable touch targets.
+
+Responsive layouts.
+
+Consistent numerical formatting.
+
+Clear task controls.
+
+Avoid unnecessary gradients, animations, blur effects,
+
+large images and continuous decorative rendering.
+
+========================================================
+
+03. INFORMATION ARCHITECTURE
+
+========================================================
+
+Three primary destinations:
+
+DOWNLOADS
+
+SETTINGS
+
+DIAGNOSTICS
+
+DOWNLOADS:
+
+Application title.
+
+Explicit URL input.
+
+Paste & Download.
+
+Manual Download action.
+
+Batch URL entry.
+
+Active downloads.
+
+Queued downloads.
+
+Paused downloads.
+
+Completed downloads.
+
+Failed downloads.
+
+SETTINGS:
+
+Automatic performance.
+
+Maximum worker configuration.
+
+Manual configuration.
+
+Simultaneous downloads.
+
+Destination.
+
+Wi-Fi-only behavior.
+
+Speed limits.
+
+Retry settings.
+
+Notifications.
+
+Learning.
+
+Transport.
+
+Reset learned profiles.
+
+DIAGNOSTICS:
+
+Live performance.
+
+Connection information.
+
+Worker information.
+
+Storage information.
+
+Transfer timeline.
+
+Benchmark history.
+
+Redacted report export.
+
+Do not build browser or unrelated media functionality.
+
+========================================================
+
+04. PRIMARY DOWNLOAD CARD
+
+========================================================
+
+Each active download card should show:
+
+Filename.
+
+Current state.
+
+Current useful speed.
+
+Downloaded bytes / Total bytes.
+
+Progress bar.
+
+Average speed.
+
+Estimated time remaining.
+
+Active worker count.
+
+Pause or resume.
+
+Cancel.
+
+Expandable technical details.
+
+Completed cards:
+
+Filename.
+
+Final size.
+
+Completion duration.
+
+Verified average useful speed.
+
+Integrity status.
+
+Open.
+
+Share.
+
+Remove record.
+
+Delete file with confirmation.
+
+Failed cards:
+
+Filename or safe fallback.
+
+Understandable failure category.
+
+Recoverable action.
+
+Retry.
+
+Change destination when applicable.
+
+Replace expired URL where appropriate.
+
+Do not expose sensitive URLs in filenames, screenshots
+
+of diagnostic content or notification text.
+
+========================================================
+
+05. REFERENCE THEME FOUNDATION
+
+========================================================
+
+package com.flux.engine.ui
+
+import androidx.compose.material3.darkColorScheme
+
+import androidx.compose.ui.graphics.Color
+
+object FluxPalette {
+
+    val Background = Color(0xFF090B10)
+
+    val Card = Color(0xFF151922)
+
+    val Primary = Color(0xFF4388FF)
+
+    val Speed = Color(0xFF42D6A4)
+
+    val Text = Color(0xFFF1F5F9)
+
+    val SecondaryText = Color(0xFF97A5BC)
+
+    val Warning = Color(0xFFF5B942)
+
+    val Error = Color(0xFFFF647C)
+
+}
+
+val FluxDarkColors = darkColorScheme(
+
+    primary = FluxPalette.Primary,
+
+    background = FluxPalette.Background,
+
+    surface = FluxPalette.Card,
+
+    onBackground = FluxPalette.Text,
+
+    onSurface = FluxPalette.Text,
+
+    error = FluxPalette.Error
+
+)
+
+Verify Compose dependencies, compiler compatibility
+
+and Material 3 API availability before integration.
+
+Do not blindly upgrade existing Kotlin and Gradle
+
+versions to introduce Compose.
+
+Perform controlled build migrations.
+
+========================================================
+
+06. IMMUTABLE UI MODEL
+
+========================================================
+
+package com.flux.engine.ui
+
+data class FluxDownloadCardModel(
+
+    val id: String,
+
+    val displayName: String,
+
+    val stateLabel: String,
+
+    val downloadedBytes: Long,
+
+    val totalBytes: Long?,
+
+    val currentBytesPerSecond: Double?,
+
+    val averageBytesPerSecond: Double?,
+
+    val etaSeconds: Long?,
+
+    val activeWorkers: Int,
+
+    val canPause: Boolean,
+
+    val canResume: Boolean,
+
+    val canCancel: Boolean,
+
+    val canRetry: Boolean,
+
+    val canOpen: Boolean
+
+)
+
+Build UI models from authoritative controller snapshots.
+
+Do not independently infer command eligibility from
+
+whether a button happens to be visible.
+
+The controller must validate command eligibility again
+
+at execution time.
+
+Use stable task identifiers as LazyColumn keys.
+
+Do not rebuild the complete screen for every buffer.
+
+========================================================
+
+07. DISPLAY MATHEMATICS
+
+========================================================
+
+package com.flux.engine.ui
+
+import kotlin.math.ceil
+
+object FluxDisplayMath {
+
+    fun progress(
+
+        completedBytes: Long,
+
+        totalBytes: Long?
+
+    ): Float? {
+
+        if (totalBytes == null) return null
+
+        if (totalBytes <= 0L) return null
+
+        if (completedBytes < 0L) return null
+
+        if (completedBytes > totalBytes) return null
+
+        return (
+
+            completedBytes.toDouble() /
+
+                totalBytes.toDouble()
+
+        ).toFloat().coerceIn(0f, 1f)
+
+    }
+
+    fun etaSeconds(
+
+        completedBytes: Long,
+
+        totalBytes: Long?,
+
+        stableBytesPerSecond: Double?
+
+    ): Long? {
+
+        if (totalBytes == null) return null
+
+        if (totalBytes < 0L) return null
+
+        if (completedBytes < 0L) return null
+
+        if (completedBytes > totalBytes) return null
+
+        val remaining = totalBytes - completedBytes
+
+        if (remaining == 0L) return 0L
+
+        val rate = stableBytesPerSecond
+
+            ?: return null
+
+        if (!rate.isFinite() || rate <= 0.0) {
+
+            return null
+
+        }
+
+        val estimate =
+
+            remaining.toDouble() / rate
+
+        if (!estimate.isFinite()) return null
+
+        if (estimate >= Long.MAX_VALUE.toDouble()) {
+
+            return null
+
+        }
+
+        return ceil(estimate).toLong()
+
+    }
+
+}
+
+This ETA estimates remaining transfer time only.
+
+Do not present zero remaining transfer time as proof
+
+that verification or publication is complete.
+
+Use explicit labels:
+
+Resolving.
+
+Connecting.
+
+Downloading.
+
+Waiting for network.
+
+Waiting for storage.
+
+Retrying.
+
+Verifying.
+
+Saving.
+
+Completed.
+
+For unknown-length downloads, use indeterminate progress
+
+and actual downloaded bytes.
+
+For legitimate zero-byte downloads, use task state
+
+rather than a division-based progress calculation.
+
+========================================================
+
+08. REFERENCE COMPOSE DOWNLOAD CARD
+
+========================================================
+
+package com.flux.engine.ui
+
+import androidx.compose.foundation.layout.Arrangement
+
+import androidx.compose.foundation.layout.Column
+
+import androidx.compose.foundation.layout.Row
+
+import androidx.compose.foundation.layout.fillMaxWidth
+
+import androidx.compose.foundation.layout.padding
+
+import androidx.compose.material3.Card
+
+import androidx.compose.material3.CardDefaults
+
+import androidx.compose.material3.Text
+
+import androidx.compose.material3.TextButton
+
+import androidx.compose.runtime.Composable
+
+import androidx.compose.ui.Modifier
+
+import androidx.compose.ui.text.style.TextOverflow
+
+import androidx.compose.ui.unit.dp
+
+@Composable
+
+fun FluxDownloadCard(
+
+    model: FluxDownloadCardModel,
+
+    sizeLabel: String,
+
+    speedLabel: String,
+
+    onPause: () -> Unit,
+
+    onResume: () -> Unit,
+
+    onCancel: () -> Unit,
+
+    onRetry: () -> Unit,
+
+    onOpen: () -> Unit
+
+) {
+
+    Card(
+
+        modifier = Modifier.fillMaxWidth(),
+
+        colors = CardDefaults.cardColors(
+
+            containerColor = FluxPalette.Card
+
+        )
+
+    ) {
+
+        Column(
+
+            modifier = Modifier.padding(16.dp),
+
+            verticalArrangement =
+
+                Arrangement.spacedBy(8.dp)
+
+        ) {
+
+            Text(
+
+                text = model.displayName,
+
+                color = FluxPalette.Text,
+
+                maxLines = 2,
+
+                overflow = TextOverflow.Ellipsis
+
+            )
+
+            Text(
+
+                text = model.stateLabel,
+
+                color = FluxPalette.SecondaryText
+
+            )
+
+            Text(
+
+                text = speedLabel,
+
+                color = FluxPalette.Speed
+
+            )
+
+            Text(
+
+                text = sizeLabel,
+
+                color = FluxPalette.SecondaryText
+
+            )
+
+            Row(
+
+                horizontalArrangement =
+
+                    Arrangement.spacedBy(4.dp)
+
+            ) {
+
+                if (model.canPause) {
+
+                    TextButton(onClick = onPause) {
+
+                        Text("Pause")
+
+                    }
+
+                }
+
+                if (model.canResume) {
+
+                    TextButton(onClick = onResume) {
+
+                        Text("Resume")
+
+                    }
+
+                }
+
+                if (model.canRetry) {
+
+                    TextButton(onClick = onRetry) {
+
+                        Text("Retry")
+
+                    }
+
+                }
+
+                if (model.canOpen) {
+
+                    TextButton(onClick = onOpen) {
+
+                        Text("Open")
+
+                    }
+
+                }
+
+                if (model.canCancel) {
+
+                    TextButton(onClick = onCancel) {
+
+                        Text("Cancel")
+
+                    }
+
+                }
+
+            }
+
+        }
+
+    }
+
+}
+
+This is a partial reference component, not the complete
+
+production card.
+
+Complete it with:
+
+Verified compatible progress indicator API.
+
+Average speed.
+
+ETA.
+
+Workers.
+
+Accessibility.
+
+Localization through Android resources.
+
+Adaptive control layout.
+
+Share action.
+
+Removal and deletion confirmations.
+
+Do not ship incomplete or fake controls.
+
+========================================================
+
+09. UI PERFORMANCE ENGINEERING
+
+========================================================
+
+Keep transfer event frequency independent of display
+
+update frequency.
+
+Example:
+
+Network writes:
+
+Potentially hundreds or thousands per second.
+
+Internal measurement:
+
+Appropriately sampled or aggregated.
+
+UI:
+
+Approximately 2-4 useful updates per second initially.
+
+Notification:
+
+Approximately 1-2 useful updates per second initially.
+
+Important state transitions:
+
+Immediate.
+
+Benchmark actual responsiveness and overhead.
+
+Use:
+
+StateFlow where appropriate.
+
+Lifecycle-aware collection.
+
+Immutable snapshots.
+
+Stable LazyColumn keys.
+
+Distinct state handling.
+
+Bounded diagnostic histories.
+
+Appropriate derived state.
+
+Do not:
+
+Collect every transfer buffer on the UI thread.
+
+Write formatted speed strings into Room continuously.
+
+Recalculate all historical graphs on every generation.
+
+Perform storage queries for every visible frame.
+
+Use unnecessary continuous progress animation.
+
+A minimized UI should not consume rendering resources
+
+for invisible charts.
+
+========================================================
+
+10. PASTE AND DOWNLOAD
+
+========================================================
+
+Explicit user action:
+
+Paste & Download
+
+Required behavior:
+
+Read clipboard once following the explicit action.
+
+Validate supported URL.
+
+Populate the field if useful.
+
+Immediately enqueue the valid download.
+
+Avoid requiring a second download button press.
+
+Do not continuously monitor clipboard content.
+
+Do not automatically begin downloading arbitrary shared
+
+content without appropriate user intent and validation.
+
+Support:
+
+Manual URL entry.
+
+Shared text.
+
+Multiple URLs separated by lines.
+
+Duplicate detection policy.
+
+Clear invalid input feedback.
+
+Do not open arbitrary unsupported URI schemes.
+
+========================================================
+
+11. SETTINGS PERSISTENCE
+
+========================================================
+
+Use DataStore or a verified compatible equivalent
+
+consistent with the original specification.
+
+Reference settings model:
+
+package com.flux.engine
+
+enum class FluxTransportPreference {
+
+    AUTO,
+
+    HTTP_1_1,
+
+    NEGOTIATED,
+
+    CRONET_EXPERIMENTAL
+
+}
+
+data class FluxSettings(
+
+    val automaticPerformance: Boolean = true,
+
+    val requestedWorkers: Int = 0,
+
+    val maximumAutoWorkers: Int = 16,
+
+    val simultaneousDownloads: Int = 1,
+
+    val wifiOnly: Boolean = false,
+
+    val learningEnabled: Boolean = true,
+
+    val retryEnabled: Boolean = true,
+
+    val globalLimitBytesPerSecond: Long? = null,
+
+    val transport: FluxTransportPreference =
+
+        FluxTransportPreference.AUTO
+
+) {
+
+    init {
+
+        require(
+
+            requestedWorkers in
+
+                setOf(0, 1, 2, 4, 8, 16)
+
+        )
+
+        require(maximumAutoWorkers in 1..16)
+
+        require(simultaneousDownloads >= 1)
+
+        require(
+
+            globalLimitBytesPerSecond == null ||
+
+            globalLimitBytesPerSecond > 0L
+
+        )
+
+    }
+
+}
+
+MaximumAutoWorkers is a user-permitted ceiling,
+
+not an unconditional startup configuration.
+
+Runtime budgets may impose lower limits.
+
+Do not expose Cronet settings as functional before
+
+the transport actually exists.
+
+========================================================
+
+12. SPEED LIMIT ENGINEERING
+
+========================================================
+
+Support global and per-file throughput limits.
+
+Use a coordinated monotonic token-bucket or paced
+
+admission system.
+
+Definitions:
+
+R = Configured bytes per second.
+
+C = Maximum burst capacity.
+
+D = Elapsed seconds.
+
+T = Available tokens.
+
+Refill:
+
+T_new = min(C, T + R * D)
+
+A transfer of B approved bytes consumes B tokens.
+
+If insufficient tokens exist, calculate a bounded
+
+cancellable eligibility delay.
+
+Avoid:
+
+Thread.sleep inside scheduler ownership locks.
+
+One independent unrestricted bucket per worker.
+
+Sixteen workers each receiving the complete global limit.
+
+Unbounded library prefetch.
+
+Charging failed bytes as verified throughput.
+
+Coordinate global and task-level eligibility through
+
+one authority or an atomic reservation protocol.
+
+Do not hold global permits indefinitely while waiting
+
+for per-task eligibility.
+
+Limit read sizes to available grants where practical.
+
+Account for bounded buffering below the application.
+
+Application payload limiting cannot guarantee exact
+
+instantaneous wire-level traffic.
+
+Speed-limited transfers must not contaminate automatic
+
+maximum-performance learning.
+
+========================================================
+
+13. DIAGNOSTICS SCREEN
+
+========================================================
+
+Display:
+
+Current state.
+
+Transport implementation.
+
+Selected protocol policy.
+
+Negotiated protocol.
+
+Target workers.
+
+Active workers.
+
+Productive workers.
+
+Observed connections.
+
+Useful current speed.
+
+Useful lifetime average.
+
+Payload rate.
+
+Estimated duplicate or discarded bytes.
+
+First useful byte time.
+
+Range count.
+
+Range size distribution.
+
+Worker activity.
+
+Retries.
+
+Server backoff.
+
+Storage latency.
+
+Verification time.
+
+Publication time.
+
+Total completion time.
+
+Learning confidence.
+
+Adaptive decision reasons.
+
+Include:
+
+Current session.
+
+Benchmark history.
+
+Redacted export.
+
+Clear diagnostic history.
+
+Keep advanced information expandable.
+
+Ordinary usage must not require understanding
+
+network engineering.
+
+========================================================
+
+14. ADAPTIVE LAYOUT AND ACCESSIBILITY
+
+========================================================
+
+Test:
+
+Small phones.
+
+Large phones.
+
+Tablets.
+
+Portrait.
+
+Landscape.
+
+Large font scaling.
+
+Long filenames.
+
+Unknown total bytes.
+
+Very large byte values.
+
+RTL layouts where supported.
+
+TalkBack.
+
+Keyboard interaction.
+
+Multiple active cards.
+
+Avoid fixed widths that cause clipping.
+
+Use localized strings.
+
+Use appropriate minimum touch target sizes.
+
+Create a professional appearance without sacrificing
+
+accessibility.
+
+========================================================
+
+15. ACCEPTANCE
+
+========================================================
+
+A real URL can be pasted and started immediately.
+
+Progress reflects real engine state.
+
+No fake buttons.
+
+No duplicate execution following rotation.
+
+No download cancellation solely due to navigation.
+
+Settings survive restart.
+
+Notification and UI actions remain consistent.
+
+Completed files can be opened and shared.
+
+Failure actions work.
+
+Diagnostics correspond to actual execution.
+
+UI overhead is measured against baseline.
+
+================= END FLUX PACKAGE 16 =================

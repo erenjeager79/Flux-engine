@@ -1,0 +1,691 @@
+# RECONSTRUCTION NOTICE (added by agent; not part of the package text)
+# package: P11  title: FLUX LAB — AUTONOMOUS ALGORITHM RESEARCH AND SIMULATION SYSTEM (T11)
+# source: delivered conversation message, received 2026-12-20
+# status: RECONSTRUCTED from the delivered message — NOT original bytes
+# fidelity: wording reproduced as delivered; whitespace normalized.
+# delivery note: P11 was delivered twice in full (identical). This file holds ONE copy.
+# =============================================================================
+
+================ BEGIN FLUX PACKAGE 11 ================
+
+FLUX LAB
+AUTONOMOUS ALGORITHM RESEARCH AND SIMULATION SYSTEM
+TECHNICAL IMPLEMENTATION BLUEPRINT V6.0
+T11
+
+========================================================
+01. OBJECTIVE
+========================================================
+
+Create a deterministic engineering laboratory capable of comparing FLUX scheduling policies without requiring large internet downloads.
+
+Use local JVM tests and controlled network fixtures.
+
+No paid infrastructure.
+No remote telemetry.
+No external network dependency for deterministic tests.
+
+Keep laboratory code outside the production APK.
+
+Do not introduce an unnecessary permanent Gradle module.
+
+Use existing test source sets where practical.
+
+========================================================
+02. THREE LEVELS OF PERFORMANCE EVIDENCE
+========================================================
+
+LEVEL 1: MATHEMATICAL SIMULATION
+
+Synthetic bandwidth, latency, request turnaround, worker and storage models.
+
+Useful for:
+Rejecting weak policies.
+Discovering edge cases.
+Comparing theoretical behavior.
+Exploring large parameter spaces.
+
+LEVEL 2: CONTROLLED INTEGRATION
+
+Actual OkHttp execution against MockWebServer or a controlled local HTTP fault-injection server.
+
+Useful for:
+HTTP correctness.
+Response handling.
+Cancellation behavior.
+Real scheduler integration.
+Storage interactions.
+Timeout and retry handling.
+
+LEVEL 3: REAL ANDROID DEVICE
+
+Actual installed APK.
+Real storage providers.
+Actual network behavior.
+Screen-off transfers.
+Physical performance measurements.
+Competitor comparisons.
+
+Never represent Level 1 as Level 3 evidence.
+
+========================================================
+03. LABORATORY DESIGN
+========================================================
+
+Develop a deterministic discrete-event simulation.
+
+Potential events:
+
+TASK_STARTED
+REQUEST_ASSIGNED
+CONNECTION_STARTED
+HEADERS_RECEIVED
+WORKER_PRODUCTIVE
+PAYLOAD_PROGRESS
+RANGE_COMPLETED
+WORKER_FAILED
+RETRY_ALLOWED
+SERVER_BACKOFF
+NETWORK_CHANGED
+STORAGE_DELAY
+STORAGE_COMPLETED
+WORK_STOLEN
+TASK_PAUSED
+TASK_RESUMED
+TASK_CANCELLED
+TRANSFER_COMPLETED
+
+Use a virtual monotonic clock.
+
+Avoid Thread.sleep for simulation.
+
+Use seeded random generators.
+
+Preserve failing seed and minimal reproduction steps.
+
+========================================================
+04. FIRST EXECUTABLE REFERENCE SIMULATOR
+========================================================
+
+The following pure Kotlin simulator is intentionally small.
+
+Its purpose is to provide an initial comparative model for fixed-concurrency saturation, startup and range turnaround.
+
+It is not a TCP, HTTP/2 or Android filesystem emulator.
+
+package com.flux.engine
+
+import kotlin.math.min
+
+data class FluxLabScenario(
+    val fileBytes: Long,
+    val networkBytesPerSecond: Double,
+    val perWorkerBytesPerSecond: Double,
+    val storageBytesPerSecond: Double,
+    val requestLatencySeconds: Double,
+    val initialConnectionSeconds: Double,
+    val rangeBytes: Long,
+    val workers: Int
+) {
+    init {
+        require(fileBytes >= 0L)
+        require(networkBytesPerSecond.isFinite())
+        require(networkBytesPerSecond > 0.0)
+        require(perWorkerBytesPerSecond.isFinite())
+        require(perWorkerBytesPerSecond > 0.0)
+        require(storageBytesPerSecond.isFinite())
+        require(storageBytesPerSecond > 0.0)
+        require(requestLatencySeconds.isFinite())
+        require(requestLatencySeconds >= 0.0)
+        require(initialConnectionSeconds.isFinite())
+        require(initialConnectionSeconds >= 0.0)
+        require(rangeBytes > 0L)
+        require(workers in 1..64)
+    }
+}
+
+data class FluxLabResult(
+    val elapsedSeconds: Double,
+    val completedBytes: Long,
+    val requests: Long,
+    val usefulBytesPerSecond: Double
+)
+
+object FluxReferenceSimulator {
+
+    private class Worker {
+        var remaining = 0.0
+        var readyAt = 0.0
+        var connected = false
+    }
+
+    fun run(scenario: FluxLabScenario): FluxLabResult {
+
+        val s = scenario
+
+        if (s.fileBytes == 0L) {
+            return FluxLabResult(0.0, 0L, 0L, 0.0)
+        }
+
+        val workers = Array(s.workers) { Worker() }
+
+        var unassigned = s.fileBytes
+        var now = 0.0
+        var requests = 0L
+        var iterations = 0L
+
+        while (true) {
+
+            iterations++
+
+            check(iterations <= 10_000_000L) {
+                "Simulation event budget exhausted"
+            }
+
+            for (worker in workers) {
+
+                if (worker.remaining <= 0.0 && unassigned > 0L) {
+
+                    val bytes = min(unassigned, s.rangeBytes)
+
+                    unassigned -= bytes
+
+                    worker.remaining = bytes.toDouble()
+
+                    val startup = if (worker.connected) 0.0 else s.initialConnectionSeconds
+
+                    worker.readyAt = now + startup + s.requestLatencySeconds
+
+                    worker.connected = true
+
+                    requests++
+                }
+            }
+
+            if (unassigned == 0L && workers.all { it.remaining <= 0.0 }) {
+                break
+            }
+
+            var productive = 0
+
+            for (worker in workers) {
+                if (worker.remaining > 0.0 && worker.readyAt <= now) {
+                    productive++
+                }
+            }
+
+            var nextReady = Double.POSITIVE_INFINITY
+
+            for (worker in workers) {
+                if (worker.remaining > 0.0 && worker.readyAt > now) {
+                    nextReady = min(nextReady, worker.readyAt)
+                }
+            }
+
+            if (productive == 0) {
+                check(nextReady.isFinite())
+                now = nextReady
+                continue
+            }
+
+            val aggregateCapacity = min(s.networkBytesPerSecond, s.storageBytesPerSecond)
+
+            val rate = min(s.perWorkerBytesPerSecond, aggregateCapacity / productive)
+
+            check(rate.isFinite() && rate > 0.0)
+
+            var duration = nextReady - now
+
+            for (worker in workers) {
+                if (worker.remaining > 0.0 && worker.readyAt <= now) {
+                    duration = min(duration, worker.remaining / rate)
+                }
+            }
+
+            check(duration.isFinite() && duration > 0.0)
+
+            for (worker in workers) {
+                if (worker.remaining > 0.0 && worker.readyAt <= now) {
+                    val used = duration * rate
+                    worker.remaining = maxOf(0.0, worker.remaining - used)
+                    if (worker.remaining < 0.000001) {
+                        worker.remaining = 0.0
+                    }
+                }
+            }
+
+            val advanced = now + duration
+
+            check(advanced > now) {
+                "Simulation clock lost precision"
+            }
+
+            now = advanced
+        }
+
+        return FluxLabResult(
+            elapsedSeconds = now,
+            completedBytes = s.fileBytes,
+            requests = requests,
+            usefulBytesPerSecond = s.fileBytes.toDouble() / now
+        )
+    }
+}
+
+IMPORTANT LIMITATIONS:
+
+This initial reference model:
+- Assumes fair shared aggregate capacity.
+- Assumes stable independent worker limits.
+- Simplifies connection reuse.
+- Does not model congestion-control dynamics.
+- Does not model packet loss.
+- Does not independently verify file content.
+- Does not include publication.
+- Does not prove actual network throughput.
+- Is intended for practical bounded synthetic sizes.
+
+Do not confuse its completedBytes field with verified real file integrity.
+
+Compile and test before relying on it.
+
+========================================================
+05. REFERENCE LABORATORY TESTS
+========================================================
+
+package com.flux.engine
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class FluxReferenceSimulatorTest {
+
+    private val base = FluxLabScenario(
+        fileBytes = 1_000_000_000L,
+        networkBytesPerSecond = 62_500_000.0,
+        perWorkerBytesPerSecond = 5_000_000.0,
+        storageBytesPerSecond = 200_000_000.0,
+        requestLatencySeconds = 0.0,
+        initialConnectionSeconds = 0.0,
+        rangeBytes = 1_000_000L,
+        workers = 4
+    )
+
+    @Test
+    fun deterministicSingleWorker() {
+        val result = FluxReferenceSimulator.run(base.copy(workers = 1))
+        assertEquals(200.0, result.elapsedSeconds, 0.0001)
+    }
+
+    @Test
+    fun independentWorkerCapacityScales() {
+        val four = FluxReferenceSimulator.run(base)
+        val eight = FluxReferenceSimulator.run(base.copy(workers = 8))
+        assertTrue(eight.elapsedSeconds < four.elapsedSeconds)
+    }
+
+    @Test
+    fun cannotExceedNetworkCapacity() {
+        val result = FluxReferenceSimulator.run(base.copy(workers = 16))
+        assertTrue(result.usefulBytesPerSecond <= base.networkBytesPerSecond + 1.0)
+    }
+
+    @Test
+    fun storageLimitsThroughput() {
+        val result = FluxReferenceSimulator.run(
+            base.copy(workers = 16, storageBytesPerSecond = 10_000_000.0)
+        )
+        assertTrue(result.elapsedSeconds >= 99.999)
+    }
+
+    @Test
+    fun requestTurnaroundHasACost() {
+        val fast = FluxReferenceSimulator.run(base)
+        val delayed = FluxReferenceSimulator.run(base.copy(requestLatencySeconds = 0.1))
+        assertTrue(delayed.elapsedSeconds > fast.elapsedSeconds)
+    }
+
+    @Test
+    fun largerRangesReduceRequests() {
+        val small = FluxReferenceSimulator.run(base)
+        val large = FluxReferenceSimulator.run(base.copy(rangeBytes = 8_000_000L))
+        assertTrue(large.requests < small.requests)
+    }
+
+    @Test
+    fun repeatRunsAreDeterministic() {
+        val a = FluxReferenceSimulator.run(base)
+        val b = FluxReferenceSimulator.run(base)
+        assertEquals(a, b)
+    }
+}
+
+These are proposed unexecuted reference tests.
+
+Add analytical validation cases before extending the model.
+
+========================================================
+06. EXPERIMENT MATRIX
+========================================================
+
+Explore synthetic workloads:
+
+Network:
+10 Mbps.
+25 Mbps.
+50 Mbps.
+100 Mbps.
+250 Mbps.
+500 Mbps.
+1000 Mbps.
+
+Worker capacity:
+0.5 MB/s.
+1 MB/s.
+2 MB/s.
+5 MB/s.
+10 MB/s.
+25 MB/s.
+Unconstrained relative to aggregate.
+
+Request latency:
+5 ms.
+20 ms.
+50 ms.
+100 ms.
+250 ms.
+500 ms.
+1000 ms.
+
+Range sizes:
+256 KiB.
+512 KiB.
+1 MiB.
+2 MiB.
+4 MiB.
+8 MiB.
+16 MiB.
+32 MiB.
+64 MiB.
+
+Workers:
+1.
+2.
+4.
+6.
+8.
+12.
+16.
+
+32 and 64 only as synthetic experimental comparisons.
+
+Resource sizes:
+1 MB.
+10 MB.
+100 MB.
+500 MB.
+1 GB.
+2 GB.
+5 GB.
+10 GB.
+
+Do not blindly execute the entire Cartesian product on every CI run.
+
+Use representative deterministic subsets for pull requests and broader scheduled or manual experiments within available free execution budgets.
+
+========================================================
+07. AUTONOMOUS POLICY TOURNAMENT
+========================================================
+
+Develop a common simulation policy interface.
+
+Compare:
+P01 Existing FLUX scheduler.
+P02 Fixed concurrency.
+P03 Geometric exploration.
+P04 Conservative exploration.
+P05 Confidence-guided discovery.
+P06 Duration-targeted ranges.
+P07 Weighted heterogeneous allocation.
+P08 Long-lived ranges.
+P09 Predictive tail splitting.
+P10 Hybrid policy.
+
+Avoid reimplementing production algorithms differently inside the simulator where possible.
+
+Extract pure production policy logic and exercise the same implementation in tests.
+
+For each scenario:
+Execute competing policies under identical conditions.
+
+Record:
+Completion duration.
+Useful rate.
+Request count.
+Idle worker time.
+Retry cost.
+Tail duration.
+Peak memory estimate.
+Worker-seconds.
+Failure status.
+Invariant violations.
+
+========================================================
+08. REGRET-BASED PERFORMANCE EVALUATION
+========================================================
+
+For a synthetic scenario:
+
+T_best = Best valid completion time among compared policies.
+T_policy = Completion time of the evaluated policy.
+
+PerformanceRegret = (T_policy - T_best) / T_best
+
+Example:
+Best policy: 40 seconds.
+AUTO: 44 seconds.
+Regret = 10 percent.
+
+Record:
+Median regret.
+Worst relevant scenario regret.
+High-percentile regret where sample size permits.
+Failure rate.
+Correctness violations.
+
+A configuration that wins a few extreme scenarios but performs badly elsewhere may be inferior to a robust configuration.
+
+Do not optimize only for the historical owner benchmark.
+
+========================================================
+09. PREVENT SIMULATOR OVERFITTING
+========================================================
+
+Partition deterministic scenarios into:
+Development scenarios.
+Validation scenarios.
+Previously unseen holdout scenarios.
+
+Use different random seeds.
+
+Keep acceptance conditions separate from tuning data.
+
+Do not repeatedly adjust an algorithm using holdout results and continue calling them unseen evidence.
+
+Do not select parameters solely because the simplified simulator favors them.
+
+Validate finalists through actual controlled HTTP tests.
+
+========================================================
+10. FAULT-INJECTION EXTENSION
+========================================================
+
+Add deterministic scenario events for:
+Connection initialization failure.
+Unexpected disconnect.
+Slow response headers.
+One worker becomes slow.
+Multiple workers become slow.
+Sudden bandwidth reduction.
+Sudden bandwidth increase.
+HTTP 429.
+HTTP 503.
+Retry-After.
+Changed resource identity.
+Storage latency spike.
+Storage full.
+Network loss.
+Task pause.
+Task cancellation.
+Stale worker callback.
+Delayed write completion.
+Application process interruption.
+
+Use a reproducible seed.
+
+When a failure occurs record:
+Seed.
+Scenario.
+Policy.
+Virtual timestamp.
+Available permits.
+Active leases.
+Pending intervals.
+Committed intervals.
+Durable intervals.
+Controller state.
+Last event sequence.
+
+Implement reduced reproduction procedures.
+
+========================================================
+11. RANGE OWNERSHIP PROPERTY TESTING
+========================================================
+
+Generate thousands of randomized operations against the real scheduler or extracted ownership model.
+
+After every operation assert the ledger conserves the complete expected resource.
+
+For a known resource:
+
+ExpectedResource =
+    Pending +
+    ActiveUnreserved +
+    ReservedInFlight +
+    CommittedUnique
+
+These sets must be logically disjoint.
+
+Durable coverage must be a subset of suitable successfully written coverage.
+
+Completed publication requires full verified coverage.
+
+Simulate:
+Repeated allocation.
+Boundary splitting.
+Partial writes.
+Out-of-order completion.
+Failure.
+Reassignment.
+Cancellation.
+Pause and resume.
+Generation replacement.
+Simultaneous completion.
+
+Never rely exclusively on total byte counters.
+
+A missing interval and duplicate interval can cancel numerically while corrupting the file.
+
+========================================================
+12. CONTROLLED HTTP LABORATORY
+========================================================
+
+Build an actual local HTTP fixture supporting:
+Known deterministic file contents.
+Known checksum.
+Strong ETag.
+Byte ranges.
+Configurable latency.
+Configurable transfer rate.
+HTTP 200 fallback.
+Malformed Content-Range.
+Changed identity.
+Unexpected encoding.
+Delayed headers.
+Truncated body.
+Connection termination.
+HTTP 416.
+HTTP 429.
+HTTP 503.
+Retry-After.
+Redirect chains.
+
+Generate large synthetic content incrementally where appropriate.
+
+Do not allocate a 10 GB byte array in memory.
+
+Keep large actual transfer testing opt-in.
+
+Ensure local fixtures do not expose sensitive data or unnecessarily listen on public interfaces.
+
+========================================================
+13. ENGINEERING REPORT
+========================================================
+
+Generate machine-readable CSV or JSON reports.
+
+Include:
+Scenario ID.
+Policy ID.
+Seed.
+Source commit.
+Model version.
+Configuration.
+Simulated duration.
+Useful throughput.
+Requests.
+Retries.
+Tail cost.
+Regret.
+Failure.
+Invariant violations.
+
+Keep test results separate from device benchmarks.
+
+Suggested repository location:
+docs/engineering-v6/lab/
+
+Store concise summaries in Git.
+
+Use CI artifacts for larger generated reports.
+
+Avoid committing enormous generated datasets.
+
+========================================================
+14. SELF-IMPROVEMENT LOOP
+========================================================
+
+Repeat:
+1. Discover a measurable weakness.
+2. Reproduce it in a controlled workload.
+3. Generate competing engineering hypotheses.
+4. Implement candidate policy changes.
+5. Run deterministic tests.
+6. Reject correctness failures immediately.
+7. Compare simulated outcomes.
+8. Run controlled integration tests.
+9. Inspect real implementation overhead.
+10. Select candidate for Android benchmarking.
+11. Accept or reject using actual evidence.
+12. Preserve results and lessons.
+
+Do not automatically merge a candidate solely because it wins a synthetic simulation.
+
+Do not permit unbounded autonomous experimentation.
+
+Maintain finite experiment budgets and meaningful delivery progress.
+
+The laboratory exists to accelerate real engineering, not replace delivery of the application.
+
+================= END FLUX PACKAGE 11 =================
