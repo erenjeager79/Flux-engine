@@ -432,7 +432,9 @@ function switchTab(which){
   document.getElementById('tabGuess').classList.toggle('on',!ask);
   document.getElementById('askPanel').classList.toggle('hidden',!ask);
   document.getElementById('guessPanel').classList.toggle('hidden',ask);
-  document.getElementById('guessFor').textContent = state.players[+document.getElementById('guessTarget').value].name;
+  if(state){ // only valid once a game has started
+    document.getElementById('guessFor').textContent = state.players[+document.getElementById('guessTarget').value].name;
+  }
   renderBoard();
 }
 document.getElementById('guessTarget').addEventListener('change',()=>{
